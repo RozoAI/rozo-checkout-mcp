@@ -1,6 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { UpstreamError, type Api } from './api';
+import { UpstreamError, type Api, type FetchLike } from './api';
 import { isBlacklisted } from './blacklist';
 import { alphaFailure, alphaOptionFromBody, alphaStatusPhase, canonicalLinkId, capabilityPairs, ALPHA_DECIMALS, type AlphaNetwork } from './alpha';
 import {
@@ -27,7 +27,7 @@ import {
 import { InputError, assertRozoPaymentId, parseCoinbaseLink, type ParsedLink } from './ids';
 import { SUPPORT, normalizeContactEmail } from './support';
 import { comparePaymentMethods } from './compare';
-import { findMerchant, listMerchants } from './merchants';
+import { findMerchant, listMerchants, loadDirectory } from './merchants';
 
 /** Minimum time left on both the Rozo order and the Coinbase link before we hand out a deposit. */
 export const MIN_REMAINING_MS = 10 * 60 * 1000;
@@ -36,6 +36,8 @@ export interface ToolContext {
   api: Api;
   src: string;
   now?: () => number;
+  /** Used to read the public services.json directory. */
+  fetchFn?: FetchLike;
 }
 
 type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
@@ -390,6 +392,7 @@ const linkUrlSchema = z
 
 export function registerTools(server: McpServer, ctx: ToolContext): void {
   const now = ctx.now ?? (() => Date.now());
+  const fetchFn: FetchLike = ctx.fetchFn ?? ((u, i) => fetch(u, i));
 
   server.registerTool(
     'supported_coins',
@@ -750,11 +753,11 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     {
       title: 'List crypto merchants',
       description:
-        'Lists the services in the public ROZO Checkout directory (checkout.rozo.ai/services) and how each is paid with crypto: the kind of payment link the service issues and whether this server can pay it. Optional category filter ("Model provider" or "other"). Static list, no network call.',
+        'Lists the services in the public ROZO Checkout directory (checkout.rozo.ai/services) and how each is paid with crypto: the kind of payment link the service issues and whether this server can pay it. Optional category filter ("Model provider" or "other"). Reads checkout.rozo.ai/services.json; source says "live" or "snapshot" (bundled copy used when it is unreachable).',
       inputSchema: { category: z.string().max(64).optional().describe('Filter: "Model provider" or "other".') },
-      annotations: { title: 'List crypto merchants', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { title: 'List crypto merchants', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ category }) => ok(listMerchants(category)),
+    async ({ category }) => ok(listMerchants(await loadDirectory(fetchFn, now), category)),
   );
 
   server.registerTool(
@@ -762,10 +765,10 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     {
       title: 'Find a crypto merchant',
       description:
-        'Looks up one service by name, slug or domain in the public ROZO Checkout directory and returns how it is paid with crypto. A service not in the directory may still be payable if its checkout issues a Coinbase payment link. Static list, no network call.',
+        'Looks up one service by name, slug, alias or domain in the public ROZO Checkout directory and returns how it is paid with crypto. A service not in the directory may still be payable if its checkout issues a Coinbase payment link. Reads checkout.rozo.ai/services.json; source says "live" or "snapshot".',
       inputSchema: { query: z.string().min(1).max(200).describe('Service name, slug or domain, e.g. "Porkbun" or "porkbun.com".') },
-      annotations: { title: 'Find a crypto merchant', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { title: 'Find a crypto merchant', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ query }) => ok(findMerchant(query)),
+    async ({ query }) => ok(findMerchant(await loadDirectory(fetchFn, now), query)),
   );
 }

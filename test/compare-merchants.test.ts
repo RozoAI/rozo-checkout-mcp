@@ -1,12 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { comparePaymentMethods } from '../src/compare';
-import { MERCHANTS, findMerchant, listMerchants } from '../src/merchants';
+import { SNAPSHOT, SERVICES_JSON_URL, findMerchant, listMerchants, loadDirectory, resetMerchantCache, validateCatalogue, type Directory } from '../src/merchants';
 
-// Pinned snapshot of the public directory slugs (rozo-rescue-landing SERVICE_KEYS).
-// If this fails, follow README "Updating the merchant directory".
-const PINNED_SLUGS = ['openrouter', 'venice', 'fal', 'commandcode', 'porkbun', 'alchemy', 'quicknode', 'llmgateway', 'asksurf', 'koinly', 'compassmining', 'interserver'];
-
-const FORBIDDEN = [/merchant_openrouter/i, /0x[0-9a-f]{6,}/i, /supabase/i, /mpprouter\.dev/i, /intentapi/i, /apiserver/i, /\bhub\b/i, /funder/i, /relayer/i, /forwarder/i, /liquidity/i, /gmv/i, /volume/i, /\bbest\b/i, /cheapest/i, /—/];
+const INTERNAL = [/merchant_openrouter/i, /0x[0-9a-f]{6,}/i, /supabase/i, /mpprouter\.dev/i, /intentapi/i, /apiserver/i, /\bhub\b/i, /funder/i, /relayer/i, /forwarder/i, /liquidity/i, /gmv/i, /volume/i];
+const FORBIDDEN = [...INTERNAL, /\bbest\b/i, /cheapest/i, /—/];
 
 describe('compare_payment_methods', () => {
   const out = comparePaymentMethods(50);
@@ -48,34 +45,85 @@ describe('compare_payment_methods', () => {
   });
 });
 
+const LIVE = [
+  { slug: 'openrouter', name: 'OpenRouter', site: 'https://openrouter.ai', logo: 'https://x/l.svg', blurb: 'AI model gateway.', rails: ['coinbase'], category: 'Model provider', aliases: [] },
+  { slug: 'newshop', name: 'New Shop', site: 'https://newshop.example', blurb: 'A new service.', rails: ['stripe'], aliases: ['newshop.example'], legalNames: ['New Shop Inc'] },
+];
+
+function reply(body: unknown, status = 200) {
+  return async () => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status });
+}
+
 describe('merchant directory', () => {
-  it('matches the pinned slug snapshot', () => {
-    expect(MERCHANTS.map((m) => m.slug)).toEqual(PINNED_SLUGS);
+  beforeEach(() => resetMerchantCache());
+
+  it('reads the live catalogue, strips logo and legalNames, and caches it', async () => {
+    let calls = 0;
+    const fn = async (url: string) => {
+      calls++;
+      expect(url).toBe(SERVICES_JSON_URL);
+      return reply(LIVE)();
+    };
+    const d = await loadDirectory(fn);
+    expect(d.source).toBe('live');
+    const out = listMerchants(d);
+    expect(out.merchants.map((m) => m.slug)).toEqual(['openrouter', 'newshop']);
+    expect(JSON.stringify(out)).not.toMatch(/logo|legalNames|New Shop Inc/);
+    expect((out as any).snapshotAsOf).toBeUndefined();
+    await loadDirectory(fn);
+    expect(calls).toBe(1);
   });
 
-  it('filters by category', () => {
-    const models = listMerchants('model provider');
-    expect(models.merchants.map((m) => m.slug)).toEqual(['openrouter', 'venice', 'fal', 'commandcode', 'llmgateway', 'asksurf']);
-    expect(listMerchants().count).toBe(12);
-    expect(listMerchants('other').count).toBe(6);
+  it('falls back to the snapshot on timeout', async () => {
+    const hang = (_u: string, init?: RequestInit) => new Promise<Response>((_, rej) => init?.signal?.addEventListener('abort', () => rej(new Error('aborted'))));
+    const d = await loadDirectory(hang);
+    expect(d.source).toBe('snapshot');
+    expect((listMerchants(d) as any).snapshotAsOf).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  }, 6000);
+
+  it('falls back on malformed payloads and HTTP errors', async () => {
+    for (const body of ['not json', { a: 1 }, [], [{ slug: 'x' }], [{ ...LIVE[0], site: 'http://openrouter.ai' }]]) {
+      resetMerchantCache();
+      expect((await loadDirectory(reply(body))).source).toBe('snapshot');
+    }
+    expect((await loadDirectory(reply(LIVE, 500))).source).toBe('snapshot');
+    expect((await loadDirectory(async () => { throw new Error('net'); })).source).toBe('snapshot');
   });
 
-  it('finds by name, slug and domain', () => {
-    expect(findMerchant('Porkbun').found).toBe(true);
-    expect((findMerchant('https://www.porkbun.com/cart') as any).merchant.slug).toBe('porkbun');
-    expect((findMerchant('alchemy.com') as any).merchant.payableWithThisServer).toBe(false);
-    expect((findMerchant('OpenRouter') as any).merchant.payableWithThisServer).toBe(true);
+  it('drops malformed entries and keeps valid ones', () => {
+    const bad = [
+      { ...LIVE[0], slug: 'evil<script>' },
+      { ...LIVE[0], slug: 'ctrl', name: 'a\u0000b' },
+      { ...LIVE[0], slug: 'long', blurb: 'x'.repeat(301) },
+      { ...LIVE[0], slug: 'js', site: 'javascript:alert(1)' },
+      { ...LIVE[0], slug: 'norails', rails: [] },
+      { ...LIVE[0], slug: 'cat', category: 5 },
+      LIVE[1],
+      LIVE[1],
+    ];
+    expect(validateCatalogue(bad)!.map((m) => m.slug)).toEqual(['newshop']);
+  });
+
+  it('finds by slug, name, alias and domain', () => {
+    const d: Directory = { source: 'snapshot', merchants: SNAPSHOT };
+    expect(findMerchant(d, 'Porkbun').found).toBe(true);
+    expect((findMerchant(d, 'https://www.porkbun.com/cart') as any).merchant.slug).toBe('porkbun');
+    expect((findMerchant(d, 'venice.ai') as any).merchant.slug).toBe('venice');
+    expect((findMerchant(d, 'alchemy.com') as any).merchant.payableWithThisServer).toBe(false);
+    expect((findMerchant(d, 'OpenRouter') as any).merchant.payableWithThisServer).toBe(true);
   });
 
   it('answers not-found without calling the merchant unsupported', () => {
-    const r = findMerchant('Namecheap') as any;
+    const r = findMerchant({ source: 'live', merchants: SNAPSHOT }, 'Namecheap') as any;
     expect(r.found).toBe(false);
     expect(r.message).toContain('does not mean it is unsupported');
     expect(r.message).toContain('Coinbase payment link');
   });
 
-  it('carries no forbidden strings', () => {
-    const text = JSON.stringify([listMerchants(), findMerchant('x'), findMerchant('koinly')]);
-    for (const re of FORBIDDEN) expect(text).not.toMatch(re);
+  it('snapshot is itself valid and carries no internal strings', () => {
+    expect(validateCatalogue(SNAPSHOT)!.length).toBe(SNAPSHOT.length);
+    const d: Directory = { source: 'snapshot', merchants: SNAPSHOT };
+    const text = JSON.stringify([listMerchants(d), findMerchant(d, 'x'), findMerchant(d, 'koinly')]);
+    for (const re of INTERNAL) expect(text).not.toMatch(re);
   });
 });

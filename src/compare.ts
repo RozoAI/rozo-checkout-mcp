@@ -54,7 +54,7 @@ function rozoRows(credits: number): CompareRow[] {
       const tron = s.network === 'tron';
       const minFee = tron ? ROZO_TRON_FEE_MIN_USD : null;
       const fee = Math.max(ceilCents(invoice * ROZO_FEE_PCT / 100), minFee ?? 0);
-      const excludes = ['blockchain network fee paid by the sender'];
+      const excludes = ['blockchain network fee paid by the sender', 'bridge and network fees added to the order amount (exact figure in create_deposit_order)'];
       if (native || lightning) excludes.push('FX spread on the coin price, built into the exact coin amount of the order');
       const nativeMin = s.native === token ? NATIVE_MIN_USD_FALLBACK[s.chainId] : undefined;
       rows.push({
