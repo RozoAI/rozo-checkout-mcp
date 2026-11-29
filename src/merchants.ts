@@ -228,16 +228,21 @@ function host(s: string): string {
   return (s.trim().toLowerCase().replace(/^[a-z]+:\/\//, '').replace(/^www\./, '').split(/[/?#]/)[0] ?? '').replace(/:\d+$/, '');
 }
 
-export function findMerchant(d: Directory, query: string) {
+/** The directory entry for a slug, name, alias or domain, if any. */
+export function matchMerchant(d: Directory, query: string): Merchant | undefined {
   const q = query.trim().toLowerCase();
   const h = host(query);
-  const m = d.merchants.find(
+  return d.merchants.find(
     (x) =>
       x.slug === q ||
       x.name.toLowerCase() === q ||
       x.aliases.some((a) => a === q || a === h) ||
       host(x.site) === h,
   );
+}
+
+export function findMerchant(d: Directory, query: string) {
+  const m = matchMerchant(d, query);
   if (m) return { ...meta(d), found: true, merchant: merchantView(m) };
   return {
     ...meta(d),

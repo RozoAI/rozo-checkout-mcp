@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { comparePaymentMethods } from '../src/compare';
+import { paymentOptions } from '../src/payment-options';
 import { MAX_BODY_BYTES, SNAPSHOT, SERVICES_JSON_URL, diffSnapshot, readCapped, findMerchant, listMerchants, loadDirectory, resetMerchantCache, validateCatalogue, type Directory } from '../src/merchants';
 
 const INTERNAL = [/merchant_openrouter/i, /0x[0-9a-f]{6,}/i, /supabase/i, /mpprouter\.dev/i, /intentapi/i, /apiserver/i, /\bhub\b/i, /funder/i, /relayer/i, /forwarder/i, /liquidity/i, /gmv/i, /volume/i];
@@ -53,48 +53,74 @@ describe('diffSnapshot', () => {
   });
 });
 
-describe('compare_payment_methods', () => {
-  const out = comparePaymentMethods(50);
+describe('payment_options', () => {
+  const by = (slug: string) => SNAPSHOT.find((m) => m.slug === slug)!;
+  const or = by('openrouter');
+  const tron = paymentOptions({ merchant: or, coin: 'USDT', chain: 'tron', amountUsd: 50 });
+  const plain = paymentOptions({ merchant: or });
 
-  it('computes OpenRouter fees from the published schedule', () => {
-    const card = out.rows.find((r) => r.method === 'OpenRouter direct, card')!;
-    const crypto = out.rows.find((r) => r.method === 'OpenRouter direct, crypto (USDC)')!;
+  it('answers the payer coin first and lists the matching route first', () => {
+    expect((tron as any).canPayWithYourCoin).toBe(true);
+    expect((tron as any).yourRoutes).toEqual(['ROZO Checkout, USDT on TRON (Beta)']);
+    expect(tron.options[0]!.method).toBe('ROZO Checkout, USDT on TRON (Beta)');
+    expect(tron.options[0]!.matchesYourCoin).toBe(true);
+    expect(tron.options.slice(1).every((o) => !o.matchesYourCoin)).toBe(true);
+  });
+
+  it('keeps display order, not cost order, and gives no total without an amount', () => {
+    const methods = plain.options.filter((o) => o.provider === 'ROZO').map((o) => o.method);
+    expect(methods[0]).toBe('ROZO Checkout, USDC on Ethereum');
+    expect(methods[1]).toBe('ROZO Checkout, USDT on Ethereum');
+    expect(plain.options.at(-1)!.provider).toBe('OpenRouter');
+    expect(plain.options.every((o) => o.estimatedTotalUsd === undefined)).toBe(true);
+    const totals = tron.options.map((o) => o.estimatedTotalUsd ?? 0);
+    expect(totals).not.toEqual([...totals].sort((a, b) => a - b));
+  });
+
+  it('keeps fee facts as fields', () => {
+    const card = tron.options.find((o) => o.method === 'OpenRouter direct, card')!;
+    expect(card.fee).toMatchObject({ percent: 5.5, minimumUsd: 0.8 });
     expect(card.estimatedTotalUsd).toBe(52.75);
-    expect(crypto.estimatedTotalUsd).toBe(52.5);
-    expect(comparePaymentMethods(5).rows.find((r) => r.method === 'OpenRouter direct, card')!.estimatedTotalUsd).toBe(5.8);
-    expect(card.sourceUrl).toBe('https://openrouter.ai/docs/faq');
-    expect(card.asOf).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(tron.options.find((o) => o.method === 'OpenRouter direct, crypto')!.estimatedTotalUsd).toBe(52.5);
+    expect(tron.options.find((o) => o.method === 'ROZO Checkout, USDC on Base')!.estimatedTotalUsd).toBe(53.03);
+    const small = paymentOptions({ merchant: or, amountUsd: 10 });
+    expect(small.options.find((o) => o.method.startsWith('ROZO Checkout, USDT on TRON'))!.estimatedTotalUsd).toBe(10.8);
   });
 
-  it('computes ROZO totals on the OpenRouter crypto invoice, TRON minimum included', () => {
-    const usdc = out.rows.find((r) => r.method === 'ROZO Checkout, USDC on Base')!;
-    expect(usdc.estimatedTotalUsd).toBe(53.03); // 52.50 invoice + 0.525 fee rounded up
-    const tron = comparePaymentMethods(10).rows.find((r) => r.method.startsWith('ROZO Checkout, USDT on TRON'))!;
-    expect(tron.estimatedTotalUsd).toBe(10.8); // 10.50 invoice + 0.30 minimum fee
+  it('keeps unknown as unknown for undocumented direct facts', () => {
+    const crypto = plain.options.find((o) => o.method === 'OpenRouter direct, crypto')!;
+    expect(crypto.coin).toBe('unknown');
+    expect(crypto.payerNeeds.startsWith('unknown')).toBe(true);
+    expect(crypto.minimumAmountUsd).toBe('unknown');
+    expect(crypto.maximumAmountUsd).toBe('unknown');
   });
 
-  it('sorts by estimated total with a stable order for ties', () => {
-    const totals = out.rows.map((r) => r.estimatedTotalUsd);
-    expect(totals).toEqual([...totals].sort((a, b) => a - b));
-    const rozo = out.rows.filter((r) => r.provider === 'ROZO' && r.estimatedTotalUsd === 53.03).map((r) => r.method);
-    expect(rozo[0]).toBe('ROZO Checkout, USDC on Ethereum');
+  it('says false when no ROZO route matches', () => {
+    const out = paymentOptions({ merchant: or, coin: 'DOGE' });
+    expect((out as any).canPayWithYourCoin).toBe(false);
+    expect((out as any).yourRoutes).toEqual([]);
   });
 
-  it('reports unverified values as unknown', () => {
-    expect(out.rows.find((r) => r.method === 'OpenRouter direct, crypto (USDC)')!.minimumAmountUsd).toBe('unknown');
-    expect(out.rows.every((r) => r.typicalArrival.startsWith('unknown'))).toBe(true);
-    expect(out.notes).toContain(out.rows[0]!.asOf);
+  it('routes a Coinbase merchant: BTC over Lightning, no direct rows, no web-only pages', () => {
+    const out = paymentOptions({ merchant: by('porkbun'), coin: 'BTC' });
+    expect((out as any).canPayWithYourCoin).toBe(true);
+    expect((out as any).yourRoutes).toEqual(['ROZO Checkout, BTC on Bitcoin Lightning']);
+    expect(out.options.every((o) => o.provider === 'ROZO' && !o.url)).toBe(true);
   });
 
-  it('carries the one neutral ROZO sentence', () => {
-    expect(out.notes).toContain('Paying through ROZO needs no Coinbase account and accepts the coins and chains listed in the ROZO rows.');
-    expect(out.notes).not.toMatch(/\.[A-Z]/);
+  it('sends a Stripe-only merchant to the web checkout with unknown', () => {
+    const out = paymentOptions({ merchant: by('fal'), coin: 'USDT' });
+    expect((out as any).canPayWithYourCoin).toBe('unknown');
+    expect(out.options).toEqual([]);
+    expect(out.howToPay).toContain('checkout.rozo.ai/services');
   });
 
-  it('carries no checkout links and no forbidden strings', () => {
-    const text = JSON.stringify(out);
-    expect(text).not.toMatch(/checkout\.rozo\.ai\/(?!llms-checkout\.txt)/);
-    for (const re of FORBIDDEN) expect(text).not.toMatch(re);
+  it('carries the neutral sentence and no ranking words or internal strings', () => {
+    expect(plain.notes).toContain('Paying through ROZO needs no Coinbase account and accepts the coins and chains listed in the ROZO options.');
+    for (const out of [tron, plain, paymentOptions({ merchant: by('porkbun'), coin: 'BTC' })]) {
+      const text = JSON.stringify(out);
+      for (const re of [...FORBIDDEN, /lowest|cheaper/i]) expect(text).not.toMatch(re);
+    }
   });
 });
 

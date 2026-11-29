@@ -26,8 +26,8 @@ import {
 } from './coins';
 import { InputError, assertRozoPaymentId, parseCoinbaseLink, type ParsedLink } from './ids';
 import { SUPPORT, normalizeContactEmail } from './support';
-import { comparePaymentMethods } from './compare';
-import { findMerchant, listMerchants, loadDirectory } from './merchants';
+import { paymentOptions } from './payment-options';
+import { findMerchant, listMerchants, loadDirectory, matchMerchant } from './merchants';
 
 /** Minimum time left on both the Rozo order and the Coinbase link before we hand out a deposit. */
 export const MIN_REMAINING_MS = 10 * 60 * 1000;
@@ -728,23 +728,28 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   );
 
   server.registerTool(
-    'compare_payment_methods',
+    'payment_options',
     {
-      title: 'Compare payment methods',
+      title: 'Ways to pay a service with crypto',
       description:
-        'Lists the ways to buy a given USD amount of OpenRouter credits (OpenRouter card, OpenRouter crypto, and ROZO Checkout with each supported coin), ' +
-        'each with its fee, estimated total in USD, minimum and maximum amount when published, typical arrival when published, what the payer needs, and a source URL with the date it was checked. ' +
-        'Rows are sorted by estimated total; unknown values are reported as "unknown". Static data, no payment link needed and no network call; quote_invoice gives the exact ROZO amount for a real invoice.',
+        'Answers whether a service can be paid with the coin and chain the payer holds, then lists the ways to pay it: ROZO Checkout routes (no Coinbase account, any listed coin and chain; the payer\'s coin first, otherwise display order) ' +
+        'and the service\'s own direct methods where its public pages document them. Each option gives what the payer needs, its fee, minimum and maximum, a source URL and check date, and an estimated total when amount_usd is given. ' +
+        'Options are not ranked; values no first-party page states are "unknown". service is any slug, name or domain from the ROZO Checkout directory (default "openrouter"). quote_invoice gives the exact ROZO amount for a real invoice.',
       inputSchema: {
-        amount_usd: z.number().positive().max(1_000_000).describe('USD value of OpenRouter credits wanted (not the amount paid).'),
-        service: z.string().max(64).optional().describe('Service to compare; only "openrouter" (the default) is supported.'),
+        service: z.string().max(200).optional().describe('Service slug, name or domain from list_crypto_merchants; default "openrouter".'),
+        coin: z.string().max(16).optional().describe('Coin the payer holds, e.g. "USDT" or "BTC".'),
+        chain: z.string().max(40).optional().describe('Chain the coin is on, e.g. "tron", "solana" or "lightning".'),
+        amount_usd: z.number().positive().max(1_000_000).optional().describe('For OpenRouter, USD value of credits wanted; for other services, the invoice amount in USD.'),
       },
-      annotations: { title: 'Compare payment methods', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { title: 'Ways to pay a service with crypto', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ amount_usd, service }) => {
-      const svc = (service ?? 'openrouter').trim().toLowerCase();
-      if (svc !== 'openrouter') return fail('UNSUPPORTED_SERVICE', 'Only "openrouter" can be compared. For other services, quote_invoice with their payment link gives the exact ROZO amount.');
-      return ok(comparePaymentMethods(amount_usd));
+    async ({ service, coin, chain, amount_usd }) => {
+      const d = await loadDirectory(fetchFn, now);
+      const merchant = matchMerchant(d, service ?? 'openrouter');
+      if (!merchant) {
+        return fail('UNKNOWN_SERVICE', 'Not in the ROZO Checkout directory. Use list_crypto_merchants for the slugs; a service whose checkout issues a Coinbase payment link may still be payable with quote_invoice.');
+      }
+      return ok({ source: d.source, ...paymentOptions({ merchant, coin: coin?.trim() || undefined, chain: chain?.trim() || undefined, amountUsd: amount_usd }) });
     },
   );
 
