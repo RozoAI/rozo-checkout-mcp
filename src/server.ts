@@ -28,7 +28,7 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
         'Stellar wallet: funding_capabilities -> stellar_wallet_quote -> stellar_wallet_create_order -> the user follows deposit.amountPolicy and min/max bounds, paying once before payBefore (USDC or USDT, same deposit address on Base, Ethereum, Arbitrum, Polygon) -> stellar_wallet_order_status -> if asked, stellar_wallet_get_signing_request, the receiver wallet signs once, stellar_wallet_submit_signed. Fees come from the quote. Never ask for a secret key.',
     },
   );
-  registerTools(server, { api: makeApi(opts.fetchFn), src: opts.src, now: opts.now });
+  registerTools(server, { api: makeApi(opts.fetchFn), src: opts.src, now: opts.now, fetchFn: opts.fetchFn });
   if (x402) registerX402Tools(server, { fetchFn: opts.fetchFn, connectionKey: opts.agentKey ?? null });
   if (agentCheckout) registerAgentCheckoutTools(server, { fetchFn: opts.fetchFn, credential: opts.acCredential ?? { state: 'missing' } });
   registerFundingTools(server, { fetchFn: opts.fetchFn, now: opts.now, forward: opts.forward ?? null });

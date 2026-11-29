@@ -1,6 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { UpstreamError, type Api } from './api';
+import { UpstreamError, type Api, type FetchLike } from './api';
 import { isBlacklisted } from './blacklist';
 import { alphaFailure, alphaOptionFromBody, alphaStatusPhase, canonicalLinkId, capabilityPairs, ALPHA_DECIMALS, type AlphaNetwork } from './alpha';
 import {
@@ -26,6 +26,8 @@ import {
 } from './coins';
 import { InputError, assertRozoPaymentId, parseCoinbaseLink, type ParsedLink } from './ids';
 import { SUPPORT, normalizeContactEmail } from './support';
+import { comparePaymentMethods } from './compare';
+import { findMerchant, listMerchants, loadDirectory } from './merchants';
 
 /** Minimum time left on both the Rozo order and the Coinbase link before we hand out a deposit. */
 export const MIN_REMAINING_MS = 10 * 60 * 1000;
@@ -34,6 +36,8 @@ export interface ToolContext {
   api: Api;
   src: string;
   now?: () => number;
+  /** Used to read the public services.json directory. */
+  fetchFn?: FetchLike;
 }
 
 type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
@@ -388,6 +392,7 @@ const linkUrlSchema = z
 
 export function registerTools(server: McpServer, ctx: ToolContext): void {
   const now = ctx.now ?? (() => Date.now());
+  const fetchFn: FetchLike = ctx.fetchFn ?? ((u, i) => fetch(u, i));
 
   server.registerTool(
     'supported_coins',
@@ -720,5 +725,50 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         return fromError(err);
       }
     },
+  );
+
+  server.registerTool(
+    'compare_payment_methods',
+    {
+      title: 'Compare payment methods',
+      description:
+        'Lists the ways to buy a given USD amount of OpenRouter credits (OpenRouter card, OpenRouter crypto, and ROZO Checkout with each supported coin), ' +
+        'each with its fee, estimated total in USD, minimum and maximum amount when published, typical arrival when published, what the payer needs, and a source URL with the date it was checked. ' +
+        'Rows are sorted by estimated total; unknown values are reported as "unknown". Static data, no payment link needed and no network call; quote_invoice gives the exact ROZO amount for a real invoice.',
+      inputSchema: {
+        amount_usd: z.number().positive().max(1_000_000).describe('USD value of OpenRouter credits wanted (not the amount paid).'),
+        service: z.string().max(64).optional().describe('Service to compare; only "openrouter" (the default) is supported.'),
+      },
+      annotations: { title: 'Compare payment methods', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ amount_usd, service }) => {
+      const svc = (service ?? 'openrouter').trim().toLowerCase();
+      if (svc !== 'openrouter') return fail('UNSUPPORTED_SERVICE', 'Only "openrouter" can be compared. For other services, quote_invoice with their payment link gives the exact ROZO amount.');
+      return ok(comparePaymentMethods(amount_usd));
+    },
+  );
+
+  server.registerTool(
+    'list_crypto_merchants',
+    {
+      title: 'List crypto merchants',
+      description:
+        'Lists the services in the public ROZO Checkout directory (checkout.rozo.ai/services) and how each is paid with crypto: the kind of payment link the service issues and whether this server can pay it. Optional category filter ("Model provider" or "other"). Reads checkout.rozo.ai/services.json; source says "live" or "snapshot" (bundled copy used when it is unreachable).',
+      inputSchema: { category: z.string().max(64).optional().describe('Filter: "Model provider" or "other".') },
+      annotations: { title: 'List crypto merchants', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ category }) => ok(listMerchants(await loadDirectory(fetchFn, now), category)),
+  );
+
+  server.registerTool(
+    'find_crypto_merchant',
+    {
+      title: 'Find a crypto merchant',
+      description:
+        'Looks up one service by name, slug, alias or domain in the public ROZO Checkout directory and returns how it is paid with crypto. A service not in the directory may still be payable if its checkout issues a Coinbase payment link. Reads checkout.rozo.ai/services.json; source says "live" or "snapshot".',
+      inputSchema: { query: z.string().min(1).max(200).describe('Service name, slug or domain, e.g. "Porkbun" or "porkbun.com".') },
+      annotations: { title: 'Find a crypto merchant', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ query }) => ok(findMerchant(await loadDirectory(fetchFn, now), query)),
   );
 }
