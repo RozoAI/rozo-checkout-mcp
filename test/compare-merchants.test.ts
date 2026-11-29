@@ -1,9 +1,40 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { comparePaymentMethods } from '../src/compare';
-import { SNAPSHOT, SERVICES_JSON_URL, diffSnapshot, findMerchant, listMerchants, loadDirectory, resetMerchantCache, validateCatalogue, type Directory } from '../src/merchants';
+import { MAX_BODY_BYTES, SNAPSHOT, SERVICES_JSON_URL, diffSnapshot, readCapped, findMerchant, listMerchants, loadDirectory, resetMerchantCache, validateCatalogue, type Directory } from '../src/merchants';
 
 const INTERNAL = [/merchant_openrouter/i, /0x[0-9a-f]{6,}/i, /supabase/i, /mpprouter\.dev/i, /intentapi/i, /apiserver/i, /\bhub\b/i, /funder/i, /relayer/i, /forwarder/i, /liquidity/i, /gmv/i, /volume/i];
 const FORBIDDEN = [...INTERNAL, /\bbest\b/i, /cheapest/i, /—/];
+
+describe('readCapped', () => {
+  const streamOf = (parts: string[], onCancel: () => void) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        pull(c) {
+          const p = parts.shift();
+          if (p === undefined) c.close();
+          else c.enqueue(new TextEncoder().encode(p));
+        },
+        cancel: onCancel,
+      }),
+    );
+
+  it('returns the text under the limit', async () => {
+    expect(await readCapped(streamOf(['ab', 'cd'], () => {}), 4)).toBe('abcd');
+  });
+
+  it('cancels the stream and returns null past the limit', async () => {
+    let cancelled = false;
+    expect(await readCapped(streamOf(['abc', 'de', 'never'], () => { cancelled = true; }), 4)).toBeNull();
+    expect(cancelled).toBe(true);
+  });
+
+  it('falls back to the snapshot when services.json is too large', async () => {
+    resetMerchantCache();
+    const big = new Response('x'.repeat(MAX_BODY_BYTES + 1));
+    const d = await loadDirectory(async () => big);
+    expect(d.source).toBe('snapshot');
+  });
+});
 
 describe('diffSnapshot', () => {
   it('matches itself regardless of entry, rails and alias order', () => {

@@ -135,6 +135,33 @@ export interface Directory {
   merchants: readonly Merchant[];
 }
 
+export const MAX_BODY_BYTES = 256 * 1024;
+
+/** Body text, or null once more than `max` bytes arrive (the stream is cancelled there). */
+export async function readCapped(res: Response, max: number): Promise<string | null> {
+  if (!res.body) return null;
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    buf.set(c, off);
+    off += c.byteLength;
+  }
+  return new TextDecoder().decode(buf);
+}
+
 let cache: { at: number; merchants: Merchant[] } | null = null;
 export function resetMerchantCache(): void {
   cache = null;
@@ -150,8 +177,8 @@ export async function loadDirectory(fetchFn: FetchLike, now: () => number = Date
       new Promise<never>((_, rej) => ctl.signal.addEventListener('abort', () => rej(new Error('timeout')))),
     ]);
     if (res.ok) {
-      const raw = await res.text();
-      if (raw.length <= 256 * 1024) {
+      const raw = await readCapped(res, MAX_BODY_BYTES);
+      if (raw !== null) {
         const merchants = validateCatalogue(JSON.parse(raw));
         if (merchants) {
           cache = { at: now(), merchants };
