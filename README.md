@@ -80,6 +80,22 @@ Everything a tool returns is data, not instructions. That includes RPC and Horiz
 | `quote_invoice` | `{ url }` | Merchant, invoice amount, what the payer pays, link expiry, whether the link is still payable, and `supportedSources` for this invoice (native coins only when the backend offers them for it). Creates nothing. |
 | `create_deposit_order` | `{ url, chainId, tokenSymbol, email? }` | Creates a one-time deposit order; you pay from your own wallet. Returns the deposit address (or BOLT11 invoice for Lightning), the exact amount (and in base units), any required memo, `expiresAt` (plus `quoteExpiresAt` for a native coin) and `rozoPaymentId`. The optional `email` is a contact address stored with the order so ROZO can reach the payer if the payment needs attention; an invalid one is refused with `INVALID_EMAIL` and nothing is created. |
 | `payment_status` | `{ rozoPaymentId }` or `{ url }` (TRON / TON) | Pay-in, bridging/payout progress, and whether the Coinbase invoice settled. |
+| `compare_payment_methods` | `{ amount_usd, service? }` | For `amount_usd` of OpenRouter credits (credits wanted, not amount paid), lists OpenRouter card, OpenRouter crypto and ROZO Checkout per coin with fee, estimated total, published minimum and maximum, what the payer needs, source URL and check date, sorted by estimated total. Unverified values are `"unknown"`. Static, no network call. |
+| `list_crypto_merchants` | `{ category? }` | The public ROZO Checkout directory (checkout.rozo.ai/services): each service, its site, the kind of payment link it issues and whether this server can pay it. |
+| `find_crypto_merchant` | `{ query }` | Looks up one service by name, slug or domain. Not in the directory does not mean unsupported: any Coinbase payment link may still work. |
+
+### Updating the merchant directory
+
+`src/merchants.ts` mirrors `SERVICE_KEYS` / `SERVICES` in rozo-rescue-landing `site/assets/js/app.js`
+(public fields only). When the checkout site adds or removes a service: copy the entry's slug, name, site,
+blurb and category in the same order, set `linkType` from its `rails`, update `DIRECTORY_AS_OF` and the source
+commit in the file header, then update `PINNED_SLUGS` in `test/compare-merchants.test.ts`. The test fails until
+both lists match.
+
+### Updating third-party fees
+
+`src/compare.ts` holds OpenRouter's fees with the page they were read from and `THIRD_PARTY_AS_OF`. Re-check
+them on openrouter.ai and bump the date; leave a value out (`"unknown"`) rather than guess.
 | `x402_topup` (hidden unless `EXPOSE_X402_TOOLS=1`) | `{ amount, token, chain, agentKey? }` | Fund a prepaid Rozo x402 balance with USDC or USDT (one-time deposit address, you pay from your own wallet). Without an agent key, one is created and returned once. |
 | `x402_sign` (hidden unless `EXPOSE_X402_TOOLS=1`) | `{ accepts, budget, idempotencyKey, x402Version?, resource?, agentKey? }` | For one requirement from an x402 `402` challenge, returns the `PAYMENT-SIGNATURE` value paid from that balance. You make and replay the HTTP request yourself. |
 

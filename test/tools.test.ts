@@ -74,8 +74,11 @@ describe('tools/list', () => {
     const out = await rpc('tools/list', {}, fn);
     const names = (out.result.tools as any[]).map((t) => t.name).sort();
     expect(names).toEqual([
+      'compare_payment_methods',
       'create_deposit_order',
+      'find_crypto_merchant',
       'funding_capabilities',
+      'list_crypto_merchants',
       'payment_status',
       'quote_invoice',
       'stellar_wallet_create_order',
@@ -126,8 +129,11 @@ describe('tools/list', () => {
     const out = await rpc('tools/list', {}, fn, 'test-chan', { EXPOSE_X402_TOOLS: '1' });
     const tools = out.result.tools as any[];
     expect(tools.map((t) => t.name).sort()).toEqual([
+      'compare_payment_methods',
       'create_deposit_order',
+      'find_crypto_merchant',
       'funding_capabilities',
+      'list_crypto_merchants',
       'payment_status',
       'quote_invoice',
       'stellar_wallet_create_order',
