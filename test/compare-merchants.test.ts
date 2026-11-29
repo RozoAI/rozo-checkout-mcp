@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { paymentOptions } from '../src/payment-options';
-import { MAX_BODY_BYTES, SNAPSHOT, SERVICES_JSON_URL, diffSnapshot, readCapped, findMerchant, listMerchants, loadDirectory, resetMerchantCache, validateCatalogue, type Directory } from '../src/merchants';
+import { MAX_BODY_BYTES, SNAPSHOT, SERVICES_JSON_URL, diffSnapshot, readCapped, findMerchant, listMerchants, loadDirectory, matchMerchant, resolveMerchant, resetMerchantCache, validateCatalogue, type Directory } from '../src/merchants';
 
 const INTERNAL = [/merchant_openrouter/i, /0x[0-9a-f]{6,}/i, /supabase/i, /mpprouter\.dev/i, /intentapi/i, /apiserver/i, /\bhub\b/i, /funder/i, /relayer/i, /forwarder/i, /liquidity/i, /gmv/i, /volume/i];
 const FORBIDDEN = [...INTERNAL, /\bbest\b/i, /cheapest/i, /—/];
@@ -190,6 +190,56 @@ describe('merchant directory', () => {
     expect((findMerchant(d, 'venice.ai') as any).merchant.slug).toBe('venice');
     expect((findMerchant(d, 'alchemy.com') as any).merchant.payableWithThisServer).toBe(false);
     expect((findMerchant(d, 'OpenRouter') as any).merchant.payableWithThisServer).toBe(true);
+  });
+
+  describe('partial matching', () => {
+    const UD = { slug: 'unstoppabledomains', name: 'Unstoppable Domains', site: 'https://unstoppabledomains.com', blurb: 'Web3 domains.', category: null, rails: ['coinbase'], aliases: ['unstoppabledomains.com'] };
+    const d: Directory = { source: 'live', merchants: [...SNAPSHOT, UD] };
+
+    it('"unstoppable" is a single partial match', () => {
+      const r = findMerchant(d, 'unstoppable') as any;
+      expect(r.found).toBe(true);
+      expect(r.matchType).toBe('partial');
+      expect(r.merchant.slug).toBe('unstoppabledomains');
+      expect(matchMerchant(d, '  Unstoppable ')!.slug).toBe('unstoppabledomains');
+    });
+
+    it('full name and domain are exact matches', () => {
+      for (const q of ['Unstoppable Domains', 'unstoppabledomains.com', 'unstoppabledomains', 'https://www.porkbun.com/checkout']) {
+        const r = findMerchant(d, q) as any;
+        expect(r.found, q).toBe(true);
+        expect(r.matchType, q).toBe('exact');
+      }
+      expect((findMerchant(d, 'https://www.porkbun.com/checkout') as any).merchant.slug).toBe('porkbun');
+    });
+
+    it('several partial matches return candidates instead of a guess', () => {
+      const r = findMerchant(d, 'ode') as any;
+      expect(r.found).toBe(false);
+      expect(r.merchant).toBeUndefined();
+      expect(r.candidates).toEqual(['Command Code', 'QuickNode']);
+      expect(matchMerchant(d, 'ode')).toBeUndefined();
+      expect(resolveMerchant(d, 'ode').kind).toBe('ambiguous');
+    });
+
+    it('candidates are capped at 5', () => {
+      const many: Directory = { source: 'live', merchants: Array.from({ length: 8 }, (_, i) => ({ ...UD, slug: `shop${i}`, name: `Shop ${i}`, aliases: [] })) };
+      expect((findMerchant(many, 'shop') as any).candidates).toHaveLength(5);
+    });
+
+    it('a 2-character query never matches partially', () => {
+      const r = findMerchant(d, 'un') as any;
+      expect(r.found).toBe(false);
+      expect(r.candidates).toBeUndefined();
+      expect(r.message).toContain('does not mean it is unsupported');
+    });
+
+    it('an unknown name keeps the not-found wording', () => {
+      const r = findMerchant(d, 'Namecheap') as any;
+      expect(r.found).toBe(false);
+      expect(r.candidates).toBeUndefined();
+      expect(r.message).toContain('Coinbase payment link');
+    });
   });
 
   it('answers not-found without calling the merchant unsupported', () => {
