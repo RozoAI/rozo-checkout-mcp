@@ -1,9 +1,26 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { comparePaymentMethods } from '../src/compare';
-import { SNAPSHOT, SERVICES_JSON_URL, findMerchant, listMerchants, loadDirectory, resetMerchantCache, validateCatalogue, type Directory } from '../src/merchants';
+import { SNAPSHOT, SERVICES_JSON_URL, diffSnapshot, findMerchant, listMerchants, loadDirectory, resetMerchantCache, validateCatalogue, type Directory } from '../src/merchants';
 
 const INTERNAL = [/merchant_openrouter/i, /0x[0-9a-f]{6,}/i, /supabase/i, /mpprouter\.dev/i, /intentapi/i, /apiserver/i, /\bhub\b/i, /funder/i, /relayer/i, /forwarder/i, /liquidity/i, /gmv/i, /volume/i];
 const FORBIDDEN = [...INTERNAL, /\bbest\b/i, /cheapest/i, /—/];
+
+describe('diffSnapshot', () => {
+  it('matches itself regardless of entry, rails and alias order', () => {
+    const shuffled = [...SNAPSHOT].reverse().map((m) => ({ ...m, rails: [...m.rails].reverse(), aliases: [...m.aliases].reverse() }));
+    expect(diffSnapshot(shuffled, SNAPSHOT).ok).toBe(true);
+  });
+
+  it('reports missing, extra and per-field changes', () => {
+    const [first, second, ...rest] = SNAPSHOT;
+    const live = [{ ...first!, blurb: 'changed', aliases: ['x.io'] }, ...rest, { ...second!, slug: 'newone' }];
+    const d = diffSnapshot(live, SNAPSHOT);
+    expect(d.ok).toBe(false);
+    expect(d.missing).toEqual(['newone']);
+    expect(d.extra).toEqual([second!.slug]);
+    expect(d.changed).toEqual([{ slug: first!.slug, fields: ['blurb', 'aliases'] }]);
+  });
+});
 
 describe('compare_payment_methods', () => {
   const out = comparePaymentMethods(50);
@@ -36,6 +53,11 @@ describe('compare_payment_methods', () => {
     expect(out.rows.find((r) => r.method === 'OpenRouter direct, crypto (USDC)')!.minimumAmountUsd).toBe('unknown');
     expect(out.rows.every((r) => r.typicalArrival.startsWith('unknown'))).toBe(true);
     expect(out.notes).toContain(out.rows[0]!.asOf);
+  });
+
+  it('carries the one neutral ROZO sentence', () => {
+    expect(out.notes).toContain('Paying through ROZO needs no Coinbase account and accepts the coins and chains listed in the ROZO rows.');
+    expect(out.notes).not.toMatch(/\.[A-Z]/);
   });
 
   it('carries no checkout links and no forbidden strings', () => {

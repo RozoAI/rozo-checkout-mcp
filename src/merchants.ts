@@ -103,6 +103,31 @@ export function validateCatalogue(body: unknown): Merchant[] | null {
   return out.length ? out : null;
 }
 
+// ---- snapshot drift (used by scripts/check-merchants.mjs) ----
+
+const FIELDS = ['name', 'site', 'blurb', 'category', 'rails', 'aliases'] as const;
+const norm = (m: Merchant, f: (typeof FIELDS)[number]): string => {
+  const v = m[f];
+  return Array.isArray(v) ? JSON.stringify([...v].sort()) : JSON.stringify(v);
+};
+
+/** Differences between validated live entries and the snapshot, ignoring entry order and the order
+ * of rails and aliases. `changed` lists slug and field names whose values differ. */
+export function diffSnapshot(live: readonly Merchant[], snap: readonly Merchant[]) {
+  const bySlug = new Map(snap.map((m) => [m.slug, m]));
+  const liveSlugs = new Set(live.map((m) => m.slug));
+  const missing = live.filter((m) => !bySlug.has(m.slug)).map((m) => m.slug);
+  const extra = snap.filter((m) => !liveSlugs.has(m.slug)).map((m) => m.slug);
+  const changed: { slug: string; fields: string[] }[] = [];
+  for (const m of live) {
+    const s = bySlug.get(m.slug);
+    if (!s) continue;
+    const fields = FIELDS.filter((f) => norm(m, f) !== norm(s, f));
+    if (fields.length) changed.push({ slug: m.slug, fields });
+  }
+  return { missing, extra, changed, ok: !missing.length && !extra.length && !changed.length };
+}
+
 // ---- fetch with cache and fallback ----
 
 export interface Directory {

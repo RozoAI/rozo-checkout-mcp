@@ -128,7 +128,8 @@ export function comparePaymentMethods(credits: number) {
     rows: sorted,
     notes:
       `Third-party fees were checked on ${THIRD_PARTY_AS_OF} on the source pages listed per row and can change without notice. ` +
-      '"unknown" means no first-party public figure was found. minimumAmountUsd and maximumAmountUsd on ROZO rows are USD paid (invoice plus service fee), not credits.Estimates exclude the items in estimateExcludes. ' +
+      '"unknown" means no first-party public figure was found. minimumAmountUsd and maximumAmountUsd on ROZO rows are USD paid (invoice plus service fee), not credits. Estimates exclude the items in estimateExcludes. ' +
+      'Paying through ROZO needs no Coinbase account and accepts the coins and chains listed in the ROZO rows. ' +
       'For the exact ROZO amount for a real invoice, use quote_invoice with the payment link. More: https://docs.rozo.ai',
   };
 }
