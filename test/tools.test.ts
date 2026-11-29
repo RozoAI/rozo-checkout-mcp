@@ -3,6 +3,7 @@ import { handleMcp, type Env } from '../src/index';
 import { MPP_BASE, INTENTS_BASE } from '../src/api';
 import { CLIENT_LABEL } from '../src/version';
 import { formatAtomicUsdc } from '../src/tools';
+import { resetMerchantCache } from '../src/merchants';
 
 const LINK = 'https://payments.coinbase.com/payment-links/pl_01TEST';
 const ID = '11111111-2222-3333-4444-555555555555';
@@ -634,5 +635,31 @@ describe('quote_invoice pricing: callerPays is the fee-inclusive total', () => {
     const r = await rpc('tools/call', { name: 'create_deposit_order', arguments: { url: LINK, chainId: '1', tokenSymbol: 'ETH' } }, at.fn);
     expect(r.result.content[0].text).not.toContain('NATIVE_UNDER_MINIMUM');
     expect(at.calls.some((c) => c.url === `${MPP_BASE}/create-invoice`)).toBe(true);
+  });
+});
+
+describe('payment_options service lookup', () => {
+  const call = async (service: string) => {
+    resetMerchantCache();
+    const { fn } = mockFetch(); // services.json fetch fails, so the bundled snapshot is used
+    const r = await rpc('tools/call', { name: 'payment_options', arguments: { service } }, fn);
+    return { isError: r.result.isError, body: JSON.parse(r.result.content[0].text) };
+  };
+
+  it('resolves a single unambiguous partial name', async () => {
+    const r = await call('porkb');
+    expect(r.isError).toBeFalsy();
+    expect(JSON.stringify(r.body)).toContain('Porkbun');
+  });
+
+  it('returns candidates for an ambiguous name instead of guessing', async () => {
+    const r = await call('ode');
+    expect(r.isError).toBe(true);
+    expect(r.body.error.code).toBe('AMBIGUOUS_SERVICE');
+    expect(r.body.candidates).toEqual(['Command Code', 'QuickNode']);
+  });
+
+  it('keeps UNKNOWN_SERVICE for a 2-character or unknown name', async () => {
+    for (const s of ['po', 'Namecheap']) expect((await call(s)).body.error.code).toBe('UNKNOWN_SERVICE');
   });
 });

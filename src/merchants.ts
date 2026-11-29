@@ -228,26 +228,63 @@ function host(s: string): string {
   return (s.trim().toLowerCase().replace(/^[a-z]+:\/\//, '').replace(/^www\./, '').split(/[/?#]/)[0] ?? '').replace(/:\d+$/, '');
 }
 
-/** The directory entry for a slug, name, alias or domain, if any. */
-export function matchMerchant(d: Directory, query: string): Merchant | undefined {
+/** Lowercase letters and digits only, for loose comparison. */
+function compact(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+export const MIN_PARTIAL_LENGTH = 3;
+export const MAX_CANDIDATES = 5;
+
+export type MerchantMatch =
+  | { kind: 'exact' | 'partial'; merchant: Merchant }
+  | { kind: 'ambiguous'; candidates: string[] }
+  | { kind: 'none' };
+
+/**
+ * Resolves a slug, name, alias or domain. Exact matches win; otherwise a single service whose
+ * slug, name or alias contains the query (at least MIN_PARTIAL_LENGTH letters or digits) is a
+ * partial match. Several partial matches are ambiguous and are never guessed.
+ */
+export function resolveMerchant(d: Directory, query: string): MerchantMatch {
   const q = query.trim().toLowerCase();
   const h = host(query);
-  return d.merchants.find(
+  const c = compact(h);
+  const exact = d.merchants.find(
     (x) =>
       x.slug === q ||
       x.name.toLowerCase() === q ||
       x.aliases.some((a) => a === q || a === h) ||
-      host(x.site) === h,
+      host(x.site) === h ||
+      (c !== '' && (compact(x.slug) === c || compact(x.name) === c)),
   );
+  if (exact) return { kind: 'exact', merchant: exact };
+  if (c.length < MIN_PARTIAL_LENGTH) return { kind: 'none' };
+  const partial = d.merchants.filter((x) => [x.slug, x.name, ...x.aliases].some((k) => compact(k).includes(c)));
+  if (partial.length === 1) return { kind: 'partial', merchant: partial[0]! };
+  if (partial.length > 1) return { kind: 'ambiguous', candidates: partial.slice(0, MAX_CANDIDATES).map((m) => m.name) };
+  return { kind: 'none' };
 }
 
+/** The directory entry for an exact or single unambiguous partial match, if any. */
+export function matchMerchant(d: Directory, query: string): Merchant | undefined {
+  const r = resolveMerchant(d, query);
+  return r.kind === 'exact' || r.kind === 'partial' ? r.merchant : undefined;
+}
+
+export const NOT_FOUND_MESSAGE =
+  'Not in the ROZO Checkout directory. This does not mean it is unsupported: any service whose checkout issues a Coinbase payment link (payments.coinbase.com) may still be payable with quote_invoice and create_deposit_order.';
+
 export function findMerchant(d: Directory, query: string) {
-  const m = matchMerchant(d, query);
-  if (m) return { ...meta(d), found: true, merchant: merchantView(m) };
-  return {
-    ...meta(d),
-    found: false,
-    message:
-      'Not in the ROZO Checkout directory. This does not mean it is unsupported: any service whose checkout issues a Coinbase payment link (payments.coinbase.com) may still be payable with quote_invoice and create_deposit_order.',
-  };
+  const r = resolveMerchant(d, query);
+  if (r.kind === 'exact' || r.kind === 'partial') return { ...meta(d), found: true, matchType: r.kind, merchant: merchantView(r.merchant) };
+  if (r.kind === 'ambiguous') {
+    return {
+      ...meta(d),
+      found: false,
+      candidates: r.candidates,
+      message: 'Several services in the ROZO Checkout directory match this query. Ask again with one of the candidates.',
+    };
+  }
+  return { ...meta(d), found: false, message: NOT_FOUND_MESSAGE };
 }

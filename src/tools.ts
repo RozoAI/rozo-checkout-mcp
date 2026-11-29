@@ -27,7 +27,7 @@ import {
 import { InputError, assertRozoPaymentId, parseCoinbaseLink, type ParsedLink } from './ids';
 import { SUPPORT, normalizeContactEmail } from './support';
 import { paymentOptions } from './payment-options';
-import { findMerchant, listMerchants, loadDirectory, matchMerchant } from './merchants';
+import { findMerchant, listMerchants, loadDirectory, resolveMerchant } from './merchants';
 
 /** Minimum time left on both the Rozo order and the Coinbase link before we hand out a deposit. */
 export const MIN_REMAINING_MS = 10 * 60 * 1000;
@@ -745,7 +745,11 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     },
     async ({ service, coin, chain, amount_usd }) => {
       const d = await loadDirectory(fetchFn, now);
-      const merchant = matchMerchant(d, service ?? 'openrouter');
+      const match = resolveMerchant(d, service ?? 'openrouter');
+      if (match.kind === 'ambiguous') {
+        return fail('AMBIGUOUS_SERVICE', 'Several services in the ROZO Checkout directory match this name. Call again with one of the candidates.', { candidates: match.candidates });
+      }
+      const merchant = match.kind === 'none' ? undefined : match.merchant;
       if (!merchant) {
         return fail('UNKNOWN_SERVICE', 'Not in the ROZO Checkout directory. Use list_crypto_merchants for the slugs; a service whose checkout issues a Coinbase payment link may still be payable with quote_invoice.');
       }
@@ -770,7 +774,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     {
       title: 'Find a crypto merchant',
       description:
-        'Looks up one service by name, slug, alias or domain in the public ROZO Checkout directory and returns how it is paid with crypto. A service not in the directory may still be payable if its checkout issues a Coinbase payment link. Reads checkout.rozo.ai/services.json; source says "live" or "snapshot".',
+        'Looks up one service by name, slug, alias or domain in the public ROZO Checkout directory and returns how it is paid with crypto. A partial name (3+ letters) matching exactly one service returns it with matchType "partial"; several matches return candidates. A service not in the directory may still be payable if its checkout issues a Coinbase payment link. Reads checkout.rozo.ai/services.json; source says "live" or "snapshot".',
       inputSchema: { query: z.string().min(1).max(200).describe('Service name, slug or domain, e.g. "Porkbun" or "porkbun.com".') },
       annotations: { title: 'Find a crypto merchant', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
