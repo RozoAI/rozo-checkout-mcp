@@ -116,7 +116,7 @@ describe('payment_options', () => {
   });
 
   it('carries the neutral sentence and no ranking words or internal strings', () => {
-    expect(plain.notes).toContain('Paying through ROZO needs no Coinbase account and accepts the coins and chains listed in the ROZO options.');
+    expect(plain.notes).toContain('No extra account needed. Paying through ROZO accepts the coins and chains listed in the ROZO options.');
     for (const out of [tron, plain, paymentOptions({ merchant: by('porkbun'), coin: 'BTC' })]) {
       const text = JSON.stringify(out);
       for (const re of [...FORBIDDEN, /lowest|cheaper/i]) expect(text).not.toMatch(re);
@@ -193,8 +193,8 @@ describe('merchant directory', () => {
   });
 
   describe('partial matching', () => {
-    const UD = { slug: 'unstoppabledomains', name: 'Unstoppable Domains', site: 'https://unstoppabledomains.com', blurb: 'Web3 domains.', category: null, rails: ['coinbase'], aliases: ['unstoppabledomains.com'] };
-    const d: Directory = { source: 'live', merchants: [...SNAPSHOT, UD] };
+    const UD = SNAPSHOT.find((m) => m.slug === 'unstoppabledomains')!;
+    const d: Directory = { source: 'live', merchants: SNAPSHOT };
 
     it('"unstoppable" is a single partial match', () => {
       const r = findMerchant(d, 'unstoppable') as any;
@@ -231,22 +231,58 @@ describe('merchant directory', () => {
       const r = findMerchant(d, 'un') as any;
       expect(r.found).toBe(false);
       expect(r.candidates).toBeUndefined();
-      expect(r.message).toContain('does not mean it is unsupported');
+      expect(r.message).toContain('may still work');
     });
 
     it('an unknown name keeps the not-found wording', () => {
       const r = findMerchant(d, 'Namecheap') as any;
       expect(r.found).toBe(false);
       expect(r.candidates).toBeUndefined();
-      expect(r.message).toContain('Coinbase payment link');
+      expect(r.message).toContain('crypto payment link may still work');
     });
   });
 
   it('answers not-found without calling the merchant unsupported', () => {
     const r = findMerchant({ source: 'live', merchants: SNAPSHOT }, 'Namecheap') as any;
     expect(r.found).toBe(false);
-    expect(r.message).toContain('does not mean it is unsupported');
-    expect(r.message).toContain('Coinbase payment link');
+    expect(r.message).toBe('Not in the ROZO directory; a service that gives you a crypto payment link may still work, paste the link into quote_invoice to check.');
+    expect(r.message).not.toMatch(/unsupported|coinbase|stripe/i);
+  });
+
+  describe('brand mentions', () => {
+    const d: Directory = { source: 'snapshot', merchants: SNAPSHOT };
+    const by = (slug: string) => SNAPSHOT.find((m) => m.slug === slug)!;
+    const count = (s: string, re: RegExp) => (s.match(re) ?? []).length;
+    const cases: [string, unknown][] = [
+      ['openrouter USDT tron 50', paymentOptions({ merchant: by('openrouter'), coin: 'USDT', chain: 'tron', amountUsd: 50 })],
+      ['porkbun BTC', paymentOptions({ merchant: by('porkbun'), coin: 'BTC' })],
+      ['fal USDT', paymentOptions({ merchant: by('fal'), coin: 'USDT' })],
+      ['list', listMerchants(d)],
+      ['find unstoppable', findMerchant(d, 'unstoppable')],
+      ['find fal', findMerchant(d, 'fal')],
+      ['find missing', findMerchant(d, 'Namecheap')],
+    ];
+    for (const [name, out] of cases) {
+      it(`${name}: at most one Coinbase and one Stripe mention, no rails key`, () => {
+        const text = JSON.stringify(out);
+        expect(count(text, /coinbase/gi), text).toBeLessThanOrEqual(1);
+        expect(count(text, /stripe/gi), text).toBeLessThanOrEqual(1);
+        expect(text).not.toContain('"rails"');
+        expect(text).not.toMatch(/No Coinbase account/);
+      });
+    }
+    it('per-row fields carry no brand and the payVia field replaces rails', () => {
+      const or = paymentOptions({ merchant: by('openrouter') });
+      expect(or.options.every((o) => !/coinbase|stripe/i.test(JSON.stringify(o)))).toBe(true);
+      expect(or.service).toMatchObject({ payVia: 'this_server', payableWithThisServer: true });
+      expect(or.howToPay).toBe("Paste the service's payment link (a payments.coinbase.com link) into quote_invoice, then create_deposit_order with any coin from supported_coins.");
+      const fal = paymentOptions({ merchant: by('fal') });
+      expect(fal.service).toMatchObject({ payVia: 'web_checkout', payableWithThisServer: false });
+      expect(fal.howToPay).toBe('Paid on the web: open https://checkout.rozo.ai/services/fal and paste the payment link the service gives you.');
+      const list = listMerchants(d);
+      expect(list.merchants.every((m) => !/coinbase|stripe/i.test(JSON.stringify(m)))).toBe(true);
+      expect(list.notes).toBe('No extra account needed.');
+    });
   });
 
   it('snapshot is itself valid and carries no internal strings', () => {

@@ -1,4 +1,4 @@
 // Keep in sync with package.json "version" (a test enforces this).
-export const VERSION = '0.4.1';
+export const VERSION = '0.5.0';
 export const SERVER_NAME = 'rozo-checkout-mcp';
 export const CLIENT_LABEL = `${SERVER_NAME}/${VERSION}`;
