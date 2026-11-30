@@ -7,7 +7,7 @@
  * the service entry comes from the merchant directory (src/merchants.ts).
  */
 import { ALL_SOURCES, NATIVE_MIN_USD_FALLBACK, WEB_ONLY_ROUTES, nativeMaxUsdFor } from './coins';
-import { DIRECTORY_URL, type Merchant } from './merchants';
+import { NO_EXTRA_ACCOUNT, PAY_HERE_HOW_TO, payVia, webCheckoutHowTo, type Merchant } from './merchants';
 
 /** Date the third-party figures below were last checked on the vendor's own pages. */
 export const THIRD_PARTY_AS_OF = '2026-11-30';
@@ -26,8 +26,7 @@ export const ROZO_FEE_PCT = 1;
 export const ROZO_TRON_FEE_MIN_USD = 0.3;
 export const ROZO_FEE_SOURCE = 'https://checkout.rozo.ai/llms-checkout.txt';
 
-export const ROZO_SENTENCE =
-  'Paying through ROZO needs no Coinbase account and accepts the coins and chains listed in the ROZO options.';
+export const ROZO_SENTENCE = `${NO_EXTRA_ACCOUNT} Paying through ROZO accepts the coins and chains listed in the ROZO options.`;
 
 export interface PaymentOption {
   provider: 'ROZO' | string;
@@ -97,12 +96,12 @@ function rozoOptions(m: Merchant, amountUsd: number | undefined): PaymentOption[
         method: `ROZO Checkout, ${coin} on ${s.chain}${s.beta ? ' (Beta)' : ''}`,
         chain: s.chain,
         coin,
-        payerNeeds: `No Coinbase account. ${lightning ? 'A Bitcoin Lightning wallet' : `A wallet holding ${coin} on ${s.chain}`}.`,
+        payerNeeds: `${lightning ? 'A Bitcoin Lightning wallet' : `A wallet holding ${coin} on ${s.chain}`}.`,
         fee: {
           percent: ROZO_FEE_PCT,
           minimumUsd: minFee,
           description:
-            `${ROZO_FEE_PCT}% ROZO service fee on the Coinbase invoice` +
+            `${ROZO_FEE_PCT}% ROZO service fee on the invoice` +
             (minFee ? ` ($${minFee.toFixed(2)} minimum)` : '') +
             (openrouter ? `; the OpenRouter invoice itself includes OpenRouter's ${OPENROUTER_CRYPTO_FEE_PCT}% crypto fee` : ''),
         },
@@ -129,7 +128,7 @@ function rozoOptions(m: Merchant, amountUsd: number | undefined): PaymentOption[
           method: `ROZO Checkout web page, ${coin} on ${w.chain}${w.beta ? ' (Beta)' : ''}`,
           chain: w.chain,
           coin,
-          payerNeeds: `No Coinbase account. A wallet holding ${coin} on ${w.chain}; paid on the web page, not through this server.`,
+          payerNeeds: `A wallet holding ${coin} on ${w.chain}; paid on the web page, not through this server.`,
           fee: { percent: ROZO_FEE_PCT, minimumUsd: null, description: `${ROZO_FEE_PCT}% ROZO service fee as published on the page` },
           minimumAmountUsd: 'unknown',
           maximumAmountUsd: 'unknown',
@@ -180,7 +179,8 @@ function openrouterDirect(amountUsd: number | undefined): PaymentOption[] {
 
 export function paymentOptions({ merchant: m, coin, chain, amountUsd }: PaymentOptionsInput) {
   const asked = Boolean(coin || chain);
-  const service = { slug: m.slug, name: m.name, site: m.site, rails: m.rails };
+  const via = payVia(m);
+  const service = { slug: m.slug, name: m.name, site: m.site, payVia: via, payableWithThisServer: via === 'this_server' };
   const amountMeaning =
     amountUsd === undefined
       ? undefined
@@ -188,15 +188,14 @@ export function paymentOptions({ merchant: m, coin, chain, amountUsd }: PaymentO
         ? 'amountUsd is the USD value of OpenRouter credits wanted; estimatedTotalUsd is what the payer pays before the listed exclusions.'
         : `amountUsd is the ${m.name} invoice amount in USD; estimatedTotalUsd is what the payer pays before the listed exclusions.`;
 
-  if (!m.rails.includes('coinbase')) {
-    const kind = m.rails.includes('stripe') ? 'a Stripe crypto payment link (crypto.stripe.com/pay)' : 'a crypto payment link';
+  if (via === 'web_checkout') {
     return {
       service,
       ...(asked ? { canPayWithYourCoin: 'unknown' as const } : {}),
-      howToPay: `${m.name} issues ${kind}. This server takes Coinbase payment links only; that link is paid on ${DIRECTORY_URL}, where the accepted coins are shown.`,
+      howToPay: webCheckoutHowTo(m.slug),
       ...(amountUsd !== undefined ? { amountUsd } : {}),
       options: [] as PaymentOption[],
-      notes: `Coins for this service are listed on the web checkout, not by this server. More: https://docs.rozo.ai`,
+      notes: `${NO_EXTRA_ACCOUNT} Coins for this service are shown on the web page, not by this server. More: https://docs.rozo.ai`,
     };
   }
 
@@ -219,7 +218,7 @@ export function paymentOptions({ merchant: m, coin, chain, amountUsd }: PaymentO
           ...(allWebOrNative ? { yourRoutesNote: 'Each matching route is either a web page (url) or a native coin offered per invoice (availability).' } : {}),
         }
       : {}),
-    howToPay: `${m.name} issues a Coinbase payment link (payments.coinbase.com). Pass it to quote_invoice, then create_deposit_order with the chosen coin.`,
+    howToPay: PAY_HERE_HOW_TO,
     ...(amountUsd !== undefined ? { amountUsd, amountMeaning } : {}),
     options: [...rozo, ...direct],
     notes:

@@ -27,7 +27,7 @@ import {
 import { InputError, assertRozoPaymentId, parseCoinbaseLink, type ParsedLink } from './ids';
 import { SUPPORT, normalizeContactEmail } from './support';
 import { paymentOptions } from './payment-options';
-import { findMerchant, listMerchants, loadDirectory, resolveMerchant } from './merchants';
+import { NOT_FOUND_MESSAGE, findMerchant, listMerchants, loadDirectory, resolveMerchant } from './merchants';
 
 /** Minimum time left on both the Rozo order and the Coinbase link before we hand out a deposit. */
 export const MIN_REMAINING_MS = 10 * 60 * 1000;
@@ -732,7 +732,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     {
       title: 'Ways to pay a service with crypto',
       description:
-        'Answers whether a service can be paid with the coin and chain the payer holds, then lists the ways to pay it: ROZO Checkout routes (no Coinbase account, any listed coin and chain; the payer\'s coin first, otherwise display order) ' +
+        'Answers whether a service can be paid with the coin and chain the payer holds, then lists the ways to pay it: ROZO Checkout routes (no extra account needed, any listed coin and chain; the payer\'s coin first, otherwise display order) ' +
         'and the service\'s own direct methods where its public pages document them. Each option gives what the payer needs, its fee, minimum and maximum, a source URL and check date, and an estimated total when amount_usd is given. ' +
         'Options are not ranked; values no first-party page states are "unknown". service is any slug, name or domain from the ROZO Checkout directory (default "openrouter"). quote_invoice gives the exact ROZO amount for a real invoice.',
       inputSchema: {
@@ -751,7 +751,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
       }
       const merchant = match.kind === 'none' ? undefined : match.merchant;
       if (!merchant) {
-        return fail('UNKNOWN_SERVICE', 'Not in the ROZO Checkout directory. Use list_crypto_merchants for the slugs; a service whose checkout issues a Coinbase payment link may still be payable with quote_invoice.');
+        return fail('UNKNOWN_SERVICE', `${NOT_FOUND_MESSAGE} Use list_crypto_merchants for the slugs.`);
       }
       return ok({ source: d.source, ...paymentOptions({ merchant, coin: coin?.trim() || undefined, chain: chain?.trim() || undefined, amountUsd: amount_usd }) });
     },
@@ -762,7 +762,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     {
       title: 'List crypto merchants',
       description:
-        'Lists the services in the public ROZO Checkout directory (checkout.rozo.ai/services) and how each is paid with crypto: the kind of payment link the service issues and whether this server can pay it. Optional category filter ("Model provider" or "other"). Reads checkout.rozo.ai/services.json; source says "live" or "snapshot" (bundled copy used when it is unreachable).',
+        'Lists the services in the public ROZO Checkout directory (checkout.rozo.ai/services) and how each is paid with crypto: payVia "this_server" (pay its payment link here) or "web_checkout" (pay on the web page). Optional category filter ("Model provider" or "other"). Reads checkout.rozo.ai/services.json; source says "live" or "snapshot" (bundled copy used when it is unreachable).',
       inputSchema: { category: z.string().max(64).optional().describe('Filter: "Model provider" or "other".') },
       annotations: { title: 'List crypto merchants', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -774,7 +774,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     {
       title: 'Find a crypto merchant',
       description:
-        'Looks up one service by name, slug, alias or domain in the public ROZO Checkout directory and returns how it is paid with crypto. A partial name (3+ letters) matching exactly one service returns it with matchType "partial"; several matches return candidates. A service not in the directory may still be payable if its checkout issues a Coinbase payment link. Reads checkout.rozo.ai/services.json; source says "live" or "snapshot".',
+        'Looks up one service by name, slug, alias or domain in the public ROZO Checkout directory and returns how it is paid with crypto. A partial name (3+ letters) matching exactly one service returns it with matchType "partial"; several matches return candidates. A service not in the directory may still work if it gives a crypto payment link; paste the link into quote_invoice to check. Reads checkout.rozo.ai/services.json; source says "live" or "snapshot".',
       inputSchema: { query: z.string().min(1).max(200).describe('Service name, slug or domain, e.g. "Porkbun" or "porkbun.com".') },
       annotations: { title: 'Find a crypto merchant', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
