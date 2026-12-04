@@ -193,9 +193,9 @@ const NATIVE_NOTE =
   'On-chain BTC (the Bitcoin network, Beta) is not available through this server either; the lightning chain id here is Bitcoin Lightning only. Send a payer who wants to pay on-chain to https://checkout.rozo.ai/btc-onchain.';
 
 const TRON_TON_NOTE =
-  'USDT and TRX on TRON (Beta) and USDT on TON go through a dedicated route (route "tron_ton_alpha", the same backend as checkout.rozo.ai/tron and /ton): ' +
+  'USDT and TRX on TRON and USDT on TON go through a dedicated route (route "tron_ton_alpha", the same backend as checkout.rozo.ai/tron and /ton): ' +
   'create_deposit_order returns one exact amount, a receiving address and, on TON when required, a six digit comment, valid until expiresAt. ' +
-  'TRON Beta charges 1% with a $0.30 minimum; TON charges 1%; the exact fees come with the order. These orders have no rozoPaymentId: check them with payment_status and the payment link url. ' +
+  'TRON charges 1% with a $0.30 minimum; TON charges 1%; the exact fees come with the order. These orders have no rozoPaymentId: check them with payment_status and the payment link url. ' +
   'Availability can change; quote_invoice reports whether TRON and TON are open for a given invoice.';
 
 const WEB_ONLY_NOTE = 'webOnlyRoutes lists coins checkout.rozo.ai accepts on its own pages that this server cannot create orders for: send a payer holding one of them to that page.';
@@ -400,7 +400,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
       title: 'Supported coins',
       description:
         'Answers which cryptocurrencies and chains can pay an OpenRouter credit top-up or another AI service invoice through Rozo Checkout: ' +
-        'USDC and USDT on Ethereum, BNB Chain, Polygon, Arbitrum and Solana; USDC on Base and Stellar; native ETH (Ethereum, Base, Arbitrum), BNB, POL and SOL; BTC over Lightning; USDT and TRX on TRON (Beta), USDT on TON. ' +
+        'USDC and USDT on Ethereum, BNB Chain, Polygon, Arbitrum and Solana; USDC on Base and Stellar; native ETH (Ethereum, Base, Arbitrum), BNB, POL and SOL; BTC over Lightning; USDT and TRX on TRON, USDT on TON. ' +
         'Returns each chain id, token symbol and token decimals (TRON and TON rows carry route "tron_ton_alpha", a beta flag and their fee wording), plus webOnlyRoutes: coins served only on checkout.rozo.ai pages. ' +
         'Static list, needs no payment link and makes no network call; quote_invoice reports which of these a specific invoice accepts. ' +
         NATIVE_NOTE +
@@ -477,7 +477,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         chainId: z
           .enum(CHAIN_IDS)
           .describe(
-            'Source chain id from supported_coins: "1" Ethereum, "56" BNB Chain, "137" Polygon, "42161" Arbitrum, "900" Solana, "8453" Base, "1500" Stellar, "lightning", "728126428" TRON (Beta), "1600" TON.',
+            'Source chain id from supported_coins: "1" Ethereum, "56" BNB Chain, "137" Polygon, "42161" Arbitrum, "900" Solana, "8453" Base, "1500" Stellar, "lightning", "728126428" TRON, "1600" TON.',
           ),
         tokenSymbol: z
           .string()

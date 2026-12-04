@@ -8,7 +8,7 @@ OpenRouter top-up (a Coinbase payment link, `payments.coinbase.com/payment-links
 - USDC on Base or Stellar
 - native ETH on Ethereum, Base or Arbitrum; BNB on BNB Chain; POL on Polygon; SOL on Solana
 - BTC over Lightning
-- USDT or TRX on TRON (Beta), USDT on TON
+- USDT or TRX on TRON, USDT on TON
 
 ZEC on Zcash: use https://checkout.rozo.ai/zec, USDC on Arc: use https://checkout.rozo.ai/arc,
 USDT or USDC on Celo (Beta, credits in about 25 to 30 minutes): use https://checkout.rozo.ai/celo,
@@ -32,7 +32,7 @@ the tool refuses. These orders have no `rozoPaymentId`: call `payment_status` wi
 error codes map to `ROUTE_UNAVAILABLE`, `ROUTE_AT_CAPACITY`, `PRICE_UNAVAILABLE`, `AMOUNT_TOO_HIGH`,
 `NOT_ENOUGH_TIME`, `LINK_ALREADY_PAID`, `ORDER_EXPIRED`, `LINK_NO_LONGER_PAYABLE`,
 `ORDER_NEEDS_REVIEW`, `RATE_LIMITED` or `ROUTE_FAILED` (with the router's `upstreamCode` and a
-`doNotPay` flag). Published fees: TRON Beta 1% with a $0.30 minimum, TON 1%.
+`doNotPay` flag). Published fees: TRON 1% with a $0.30 minimum, TON 1%.
 
 ### Native coins
 

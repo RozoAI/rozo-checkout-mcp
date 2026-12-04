@@ -360,15 +360,17 @@ describe('native coins and Arbitrum', () => {
     for (const [id, sym] of [['1', 'ETH'], ['8453', 'ETH'], ['42161', 'ETH'], ['56', 'BNB'], ['137', 'POL']] as const) expect(by(id).decimals[sym]).toBe(18);
     expect(by('56').decimals.USDC).toBe(18);
     expect(by('1500').tokens).toEqual(['USDC']);
-    // Only TRON is labelled Beta; transparent ZEC is production (founder
-    // 2026-11-17), and POL and TON carry no Beta label either.
+    // No direct source is labelled Beta: TRON USDT and TRX left Beta (founder
+    // 2026-12-04), transparent ZEC is production (founder 2026-11-17), and POL
+    // and TON carry no Beta label either.
     const zecNote = 'ZEC on Zcash is not available through this server: send a payer holding ZEC to https://checkout.rozo.ai/zec.';
     expect(text).toContain(zecNote);
     // On-chain BTC (public Beta, PR-12) is web only: named apart from Lightning, sent to its page.
     const btcNote = 'On-chain BTC (the Bitcoin network, Beta) is not available through this server either; the lightning chain id here is Bitcoin Lightning only. Send a payer who wants to pay on-chain to https://checkout.rozo.ai/btc-onchain.';
     expect(text).toContain(btcNote);
-    expect(rows.filter((r) => r.beta === true).map((r) => r.chainId)).toEqual(['728126428']);
-    const stripped = text.replace(zecNote, '').replace(btcNote, '').replace(/TRON \(Beta\)|TRON Beta|"beta": (true|false)/g, '');
+    expect(rows.filter((r) => r.beta === true).map((r) => r.chainId)).toEqual([]);
+    expect(text).not.toMatch(/TRON[^.]{0,10}Beta/);
+    const stripped = text.replace(zecNote, '').replace(btcNote, '').replace(/"beta": (true|false)/g, '');
     expect(stripped.toLowerCase()).not.toContain('beta');
     expect(rows.some((r) => r.tokens.includes('ZEC'))).toBe(false);
     expect(text).not.toMatch(/ZEC[^.]{0,20}\(Beta\)/);
