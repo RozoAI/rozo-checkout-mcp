@@ -15,7 +15,7 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
     { name: SERVER_NAME, version: VERSION, title: 'Rozo Checkout' },
     {
       instructions:
-        'Pay an OpenRouter (Coinbase payment link) top-up with USDC/USDT on Ethereum, BNB Chain, Polygon, Arbitrum, Solana, USDC on Base or Stellar, native ETH (Ethereum, Base, Arbitrum), BNB, POL or SOL, BTC over Lightning, USDT and TRX on TRON (Beta), or USDT on TON. ' +
+        'Pay an OpenRouter (Coinbase payment link) top-up with USDC/USDT on Ethereum, BNB Chain, Polygon, Arbitrum, Solana, USDC on Base or Stellar, native ETH (Ethereum, Base, Arbitrum), BNB, POL or SOL, BTC over Lightning, USDT and TRX on TRON, or USDT on TON. ' +
         'Flow: quote_invoice -> create_deposit_order -> the user sends from their own wallet -> payment_status. This server never holds keys or funds. ' +
         'Offer a native coin only when quote_invoice lists it in supportedSources for that invoice; a native order is exact-out, priced until quoteExpiresAt, up to ' + capCreditsText(ORDER_CAP_USD).replace(' credits', ' OpenRouter credits') + ' per invoice (about ' + capInvoiceText(ORDER_CAP_USD) + '; POL included).' +
         'TRON and TON: offer them when quote_invoice lists them; create_deposit_order returns one exact amount, address and (TON, when required) comment until expiresAt; send it exactly once, then call payment_status with the url (no rozoPaymentId). ' +

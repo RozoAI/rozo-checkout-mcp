@@ -61,8 +61,8 @@ describe('payment_options', () => {
 
   it('answers the payer coin first and lists the matching route first', () => {
     expect((tron as any).canPayWithYourCoin).toBe(true);
-    expect((tron as any).yourRoutes).toEqual(['ROZO Checkout, USDT on TRON (Beta)']);
-    expect(tron.options[0]!.method).toBe('ROZO Checkout, USDT on TRON (Beta)');
+    expect((tron as any).yourRoutes).toEqual(['ROZO Checkout, USDT on TRON']);
+    expect(tron.options[0]!.method).toBe('ROZO Checkout, USDT on TRON');
     expect(tron.options[0]!.matchesYourCoin).toBe(true);
     expect(tron.options.slice(1).every((o) => !o.matchesYourCoin)).toBe(true);
   });

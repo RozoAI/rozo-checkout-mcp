@@ -21,7 +21,7 @@ export const OPENROUTER_CARD_FEE_MIN_USD = 0.8;
 export const OPENROUTER_CRYPTO_FEE_PCT = 5;
 
 /** ROZO's published fee: 1% on top of the Coinbase invoice, rounded up to the cent
- * (checkout.rozo.ai llms-checkout.txt and docs). TRON Beta 1% with a $0.30 minimum; TON 1%. */
+ * (checkout.rozo.ai llms-checkout.txt and docs). TRON 1% with a $0.30 minimum; TON 1%. */
 export const ROZO_FEE_PCT = 1;
 export const ROZO_TRON_FEE_MIN_USD = 0.3;
 export const ROZO_FEE_SOURCE = 'https://checkout.rozo.ai/llms-checkout.txt';

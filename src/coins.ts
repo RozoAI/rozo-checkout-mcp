@@ -22,7 +22,7 @@ export interface SourceRow {
   tokens: readonly string[];
   native?: string;
   decimals?: Readonly<Record<string, number>>;
-  /** Public Beta label (TRON). */
+  /** Public Beta label. No direct source carries it since TRON left Beta (founder 2026-12-04). */
   beta?: boolean;
   /** Set when the order goes through a dedicated route instead of create-invoice. */
   route?: 'tron_ton_alpha';
@@ -47,12 +47,12 @@ export const SUPPORTED_SOURCES: readonly SourceRow[] = [
  * TRON and TON, served by the MPP Router tron-ton-alpha routes (the backend of
  * checkout.rozo.ai/tron and /ton), not by create-invoice. Chain ids match the
  * router's ALPHA_OPTIONS. Fixed exact amount per order, one shared deadline,
- * no price lock beyond it. Fee wording mirrors checkout.rozo.ai ("TRON Beta
- * charges 1% with a $0.30 minimum; TON charges 1% only"). TRON is public as
- * Beta; TON carries no Beta label on checkout.rozo.ai.
+ * no price lock beyond it. Fee wording mirrors checkout.rozo.ai ("TRON
+ * charges 1% with a $0.30 minimum; TON charges 1% only"). Neither carries a
+ * Beta label: TRON USDT and TRX left Beta on 2026-12-04 (founder decision).
  */
 export const ALPHA_SOURCES: readonly SourceRow[] = [
-  { chainId: '728126428', chain: 'TRON', tokens: ['USDT', 'TRX'], decimals: { USDT: 6, TRX: 6 }, beta: true, route: 'tron_ton_alpha', network: 'tron', fee: '1% with a $0.30 minimum' },
+  { chainId: '728126428', chain: 'TRON', tokens: ['USDT', 'TRX'], decimals: { USDT: 6, TRX: 6 }, beta: false, route: 'tron_ton_alpha', network: 'tron', fee: '1% with a $0.30 minimum' },
   { chainId: '1600', chain: 'TON', tokens: ['USDT'], decimals: { USDT: 6 }, beta: false, route: 'tron_ton_alpha', network: 'ton', fee: '1%' },
 ];
 

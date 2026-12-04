@@ -92,12 +92,12 @@ const create = (fn: typeof fetch, chainId: string, tokenSymbol: string, extra: R
   call('create_deposit_order', { url: LINK, chainId, tokenSymbol, ...extra }, fn);
 
 describe('supported_coins: TRON, TON and web-only routes', () => {
-  it('lists TRON (Beta) and TON with route, decimals and fee, plus the web-only pages, without a network call', async () => {
+  it('lists TRON and TON (no Beta label) with route, decimals and fee, plus the web-only pages, without a network call', async () => {
     const { fn, calls } = mockFetch();
     const { payload } = await call('supported_coins', {}, fn);
     const tron = payload.supportedSources.find((r: any) => r.chainId === '728126428');
     const ton = payload.supportedSources.find((r: any) => r.chainId === '1600');
-    expect(tron).toMatchObject({ chain: 'TRON', tokens: ['USDT', 'TRX'], decimals: { USDT: 6, TRX: 6 }, beta: true, route: 'tron_ton_alpha', fee: '1% with a $0.30 minimum' });
+    expect(tron).toMatchObject({ chain: 'TRON', tokens: ['USDT', 'TRX'], decimals: { USDT: 6, TRX: 6 }, beta: false, route: 'tron_ton_alpha', fee: '1% with a $0.30 minimum' });
     expect(ton).toMatchObject({ chain: 'TON', tokens: ['USDT'], decimals: { USDT: 6 }, beta: false, route: 'tron_ton_alpha', fee: '1%' });
     expect(payload.webOnlyRoutes.map((r: any) => r.url)).toEqual(['https://checkout.rozo.ai/zec', 'https://checkout.rozo.ai/arc', 'https://checkout.rozo.ai/celo', 'https://checkout.rozo.ai/btc-onchain', 'https://checkout.rozo.ai/ton']);
     expect(payload.webOnlyRoutes.find((r: any) => r.url.endsWith('/ton'))).toMatchObject({ chain: 'TON', tokens: ['TON'], beta: true });
@@ -137,7 +137,8 @@ describe('quote_invoice: TRON / TON availability', () => {
     const ids = payload.supportedSources.map((r: any) => r.chainId);
     expect(ids).toContain('728126428');
     expect(ids).toContain('1600');
-    expect(payload.tronTon).toMatch(/USDT and TRX on TRON \(Beta\); USDT on TON/);
+    expect(payload.tronTon).toMatch(/USDT and TRX on TRON; USDT on TON/);
+    expect(payload.tronTon).not.toMatch(/beta/i);
   });
   it('narrows to the coins the capability enables', async () => {
     const { fn } = mockFetch({ cap: { ok: true, enabled: true, options: [{ network: 'tron', token: 'USDT' }, { network: 'tron', token: 'BOGUS' }] } });
@@ -178,7 +179,7 @@ describe('create_deposit_order: TRON / TON', () => {
     expect(opt.body).toEqual({ url: LINK, network: 'tron', token: 'USDT' });
     expect(calls.some((c) => c.url.endsWith('/create-invoice') || c.url.endsWith('/quote-invoice'))).toBe(false);
     expect(payload.route).toBe('tron_ton_alpha');
-    expect(payload.deposit).toMatchObject({ chainId: '728126428', chain: 'TRON', beta: true, tokenSymbol: 'USDT', payTo: TRON_ADDR, memo: null, memoRequired: false, amount: '5.07', amountBaseUnits: '5070000', decimals: 6, exactOut: true, native: false });
+    expect(payload.deposit).toMatchObject({ chainId: '728126428', chain: 'TRON', beta: false, tokenSymbol: 'USDT', payTo: TRON_ADDR, memo: null, memoRequired: false, amount: '5.07', amountBaseUnits: '5070000', decimals: 6, exactOut: true, native: false });
     expect(payload.deposit.tokenContract).toBeUndefined();
     expect(payload.fees.totalUsd).toBe('5.07');
     expect(payload.statusCheck).toEqual({ tool: 'payment_status', arguments: { url: LINK } });
