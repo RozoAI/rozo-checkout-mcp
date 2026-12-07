@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { handleMcp, type Env } from '../src/index';
-import { GIFT_ORIGIN, giftCredentialFromRequest, scrub } from '../src/gift';
+import { GIFT_ORIGIN, giftCredentialFromRequest, result, scrub } from '../src/gift';
 import { X402_BASE } from '../src/x402';
 import { AC_BASE } from '../src/agent-checkout';
 
@@ -529,6 +529,55 @@ describe('defensive strip', () => {
     const body = { items: [{ ...catalogItem('steam-usa', 'Steam'), code: 'STEAM_US' }] };
     const out = await call('gift_catalog_search', {}, fixed({ status: 200, json: body }).fn);
     expect(out.payload).toEqual(body);
+  });
+});
+
+describe('idempotency_key that looks like a credential', () => {
+  it('is refused before any call and never echoed', async () => {
+    const { fn, calls } = router();
+    const bad = [GB, GB2, AK, AC, GB.toUpperCase(), `x-${GB}`, `key-ac_${'a'.repeat(10)}`];
+    for (const k of bad) {
+      const out = await call('gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: k }, fn);
+      expect(out.isError).toBe(true);
+      expect(out.payload.error.code).toBe('BAD_VALUE');
+      expect(out.payload.idempotency_key).toBeUndefined();
+      expect(out.raw).not.toContain(k);
+      expect(out.raw).not.toMatch(/gb_live_[A-Za-z0-9_-]{8}/i);
+    }
+    expect(calls).toHaveLength(0);
+    // A UUID still works.
+    const ok = await call('gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: '3b241101-e2bb-4255-8caf-4136c566a962' }, fn);
+    expect(ok.isError).toBe(false);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('every result is masked at the output boundary, text and structuredContent', async () => {
+    const leak = (s: string) => ({ ...unpaid(BRANDS[1]!), brand: s, case_reason: `see ${s}` });
+    for (const s of [GB, GB.toUpperCase(), AK, AC]) {
+      const ok = await call('gift_order_status', { order_id: BRANDS[1]!.orderId }, fixed({ status: 200, json: leak(s) }).fn);
+      expect(ok.raw).not.toContain(s);
+      expect(ok.summary).not.toContain(s);
+      expect(JSON.stringify(ok.payload)).not.toContain(s);
+      expect(ok.payload.brand).toMatch(/^(gb|ak|ac)_<redacted>$/);
+      const err = await call('gift_create_order', { quote_id: BRANDS[1]!.quoteId, idempotency_key: 'key-00000002' }, fixed({ status: 409, json: { error: 'REQUOTE_REQUIRED', reason: s } }).fn);
+      expect(err.raw).not.toContain(s);
+      expect(err.payload.reason).toMatch(/_<redacted>$/);
+      expect(err.payload.idempotency_key).toBe('key-00000002');
+    }
+  });
+});
+
+describe('output boundary', () => {
+  it('masks an echoed credential-shaped key in summary, JSON text and structuredContent', () => {
+    for (const s of [GB, GB.toUpperCase(), AK, AC]) {
+      const r = result(`OUTCOME_UNKNOWN: retry with ${s}`, { error: { code: 'OUTCOME_UNKNOWN', message: 'x' }, idempotency_key: s }, true);
+      expect(JSON.stringify(r)).not.toContain(s);
+      expect(r.content[0]!.text).toMatch(/_<redacted>$/);
+      expect(r.structuredContent.idempotency_key).toMatch(/^(gb|ak|ac)_<redacted>$/);
+      expect((r.structuredContent.error as any).code).toBe('OUTCOME_UNKNOWN');
+    }
+    // Help text that only names the prefix is left readable.
+    expect(result('set X-Rozo-Gift-Buyer-Token: gb_live_...', {}).content[0]!.text).toContain('gb_live_...');
   });
 });
 

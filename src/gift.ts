@@ -41,6 +41,8 @@ const TIMEOUT_MS = 20_000;
 
 const TOKEN_RE = /^gb_live_[A-Za-z0-9_-]{43}$/;
 const IDEMPOTENCY_RE = /^[A-Za-z0-9_-]{8,128}$/;
+/** Refused anywhere in an idempotency key (case-insensitive) so a misplaced credential is never sent or echoed. */
+const KEY_LOOKS_LIKE_CREDENTIAL = /(?:gb|ak|ac)_/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PRODUCT_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
@@ -94,7 +96,7 @@ function clean(v: unknown, max = 300): string {
  */
 export function scrub(v: unknown, depth = 0, underClaim = false): unknown {
   if (depth > 12) return null;
-  if (typeof v === 'string') return /\b(?:gb|ac|ak)_[A-Za-z0-9_-]{4,}/.test(v) ? clean(v, 4096) : v;
+  if (typeof v === 'string') return maskCredentials(v);
   if (Array.isArray(v)) return v.map((x) => scrub(x, depth + 1, underClaim));
   if (v && typeof v === 'object') {
     const entries = Object.entries(v as Record<string, unknown>);
@@ -111,13 +113,28 @@ export function scrub(v: unknown, depth = 0, underClaim = false): unknown {
   return v;
 }
 
-function result(summary: string, payload: Record<string, unknown>, isError = false): ToolResult {
+// A prefix plus at least 6 token chars after an optional live_/test_ part:
+// matches real or partial credentials, not the bare "gb_live_..." in help text.
+const CREDENTIAL_LIKE = /\b(?:gb|ac|ak)_(?:live_|test_)?[A-Za-z0-9_-]{6,}/gi;
+
+/** Mask credential-looking substrings without truncating (summaries can be long). */
+function maskCredentials(text: string): string {
+  return text.replace(CREDENTIAL_LIKE, (m) => `${m.slice(0, 2).toLowerCase()}_<redacted>`);
+}
+
+/**
+ * Output boundary: every result (success or error, summary and payload) goes
+ * through credential masking and the card-material strip, so nothing echoed
+ * from the input or the Router can carry a credential.
+ */
+export function result(summary: string, payload: Record<string, unknown>, isError = false): ToolResult {
+  const safe = scrub(payload) as Record<string, unknown>;
   return {
     content: [
-      { type: 'text', text: summary },
-      { type: 'text', text: JSON.stringify(payload, null, 2) },
+      { type: 'text', text: maskCredentials(summary) },
+      { type: 'text', text: JSON.stringify(safe, null, 2) },
     ],
-    structuredContent: payload,
+    structuredContent: safe,
     ...(isError ? { isError: true } : {}),
   };
 }
@@ -449,7 +466,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'The card code is never returned here; when ready, only the original buyer claims it on the owner claim page with their Passkey.',
       inputSchema: {
         quote_id: z.string().max(64).describe('quote_id of a payable quote from gift_quote.'),
-        idempotency_key: z.string().max(128).describe('One UUID per purchase confirmation (8 to 128 chars of A-Z a-z 0-9 _ -). Reuse it unchanged on retries.'),
+        idempotency_key: z.string().max(128).describe('One UUID per purchase confirmation (8 to 128 chars of A-Z a-z 0-9 _ -, never containing gb_, ak_ or ac_). Reuse it unchanged on retries.'),
       },
       annotations: { title: 'Order a gift card', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -460,6 +477,13 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (!UUID_RE.test(qid)) return fail('BAD_VALUE', 'quote_id must be the UUID of a payable quote from gift_quote. An indicative quote cannot be ordered.');
       if (!IDEMPOTENCY_RE.test(idempotency_key)) {
         return fail('BAD_VALUE', 'idempotency_key must be 8 to 128 chars of A-Z a-z 0-9 _ - (for example a UUID).');
+      }
+      if (KEY_LOOKS_LIKE_CREDENTIAL.test(idempotency_key)) {
+        // Not echoed: the value may be a credential pasted into the wrong field.
+        return fail(
+          'BAD_VALUE',
+          'idempotency_key must not contain gb_, ak_ or ac_: it looks like a credential. Credentials belong on the MCP connection, never in a tool argument. Use a fresh UUID.',
+        );
       }
       const keyInfo = { idempotency_key };
       try {
