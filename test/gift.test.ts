@@ -1,0 +1,502 @@
+import { describe, expect, it } from 'vitest';
+import { handleMcp, type Env } from '../src/index';
+import { GIFT_ORIGIN, giftCredentialFromRequest, scrub } from '../src/gift';
+import { X402_BASE } from '../src/x402';
+import { AC_BASE } from '../src/agent-checkout';
+
+const GB = 'gb_live_' + 'sv-BfihJyBgc8jYnqQe0hfk26kQVRIrpGdPhTBfZVDE'; // 43 chars after the prefix
+const GB2 = 'gb_live_' + 'Q'.repeat(20) + '_-' + 'z'.repeat(21);
+const AK = 'ak_testkey_1234567890';
+const AC = 'ac_test_' + 'A'.repeat(20) + '_-' + 'b'.repeat(21);
+const ON: Env = { EXPOSE_GIFT_TOOLS: 'true' };
+const HDR = { 'x-rozo-gift-buyer-token': GB };
+const GIFT_TOOLS = ['gift_catalog_search', 'gift_create_order', 'gift_list_orders', 'gift_order_status', 'gift_product_detail', 'gift_quote'];
+
+// ---- Fixtures: captured Router responses (rtr examples / OpenAPI examples) ----
+
+const catalogItem = (product_id: string, brand: string) => ({
+  product_id, brand, category: 'gift_card', country: 'US', face_currency: 'USD', inventory_status: 'available', observed_at: '2026-12-08T10:00:00.000Z', purchase_status: 'buyable',
+});
+const schemaFor = (id: string, pkgs: string[]) => ({
+  type: 'object', required: ['product_id', 'package_id', 'source'], additionalProperties: false,
+  properties: {
+    product_id: { const: id },
+    package_id: { type: 'string', enum: pkgs },
+    source: { type: 'object', required: ['chainId', 'tokenSymbol'], properties: { chainId: { type: 'string', enum: ['1', '56', '137', '900', '1500', '5042', '8453', '42161', 'lightning'] }, tokenSymbol: { type: 'string' } }, 'x-allowed-pairs': [{ chainId: '8453', tokenSymbol: 'USDC' }, { chainId: '1500', tokenSymbol: 'USDC' }] },
+  },
+});
+
+interface Brand {
+  name: string; product_id: string; brand: string; pkg: string; face: string; total: string; fee: string; paid: string;
+  quoteId: string; orderId: string; chainId: string; packages: string[];
+}
+
+const BRANDS: Brand[] = [
+  { name: 'netflix-usa', product_id: 'netflix-usa', brand: 'Netflix', pkg: 'netflix-usa<&>30', face: '30', total: '30.81', fee: '0.31', paid: '30.86', quoteId: '6aca3fb4-a42b-44f8-8e81-87b457b73035', orderId: '858bf78f-f8c3-4d0c-88bd-3e63dda8a569', chainId: '8453', packages: ['netflix-usa<&>30', 'netflix-usa<&>60'] },
+  { name: 'steam-usa', product_id: 'steam-usa', brand: 'Steam', pkg: 'steam-usa<&>20', face: '20', total: '20.71', fee: '0.21', paid: '20.76', quoteId: 'b1a4f0f7-b0bb-400b-9642-664c00c42ffe', orderId: '7be8affb-f705-4ecb-bd50-459f26fbfc9b', chainId: '1500', packages: ['steam-usa<&>20', 'steam-usa<&>30', 'steam-usa<&>50'] },
+];
+
+const catalog = () => ({ items: [catalogItem('netflix-usa', 'Netflix'), catalogItem('steam-usa', 'Steam')] });
+const detail = (b: Brand) => ({ ...catalogItem(b.product_id, b.brand), packages: b.packages.map((p) => ({ package_id: p, face_amount: p.split('<&>')[1] })), purchase_schema: schemaFor(b.product_id, b.packages) });
+const quote = (b: Brand, status: 'payable' | 'indicative' = 'payable') => ({
+  quote_id: status === 'payable' ? b.quoteId : null, status, ...(status === 'indicative' ? { reason: 'purchase_paused' } : {}),
+  product_id: b.product_id, package_id: b.pkg,
+  face: { amount: b.face, currency: 'USD' }, supplier: { amount: String(Number(b.face) + 0.5), currency: 'USDC' }, service_fee: { amount: b.fee, currency: 'USDC', bps: 100 },
+  total: { amount: b.total, currency: 'USDC' }, source: { chainId: b.chainId, tokenSymbol: 'USDC' },
+  network_fee_note: 'total is the Base USDC amount the order settles. The source network and bridge fee is added on the source side and shown in next_action.payment.amount after the order is created.',
+  expires_at: status === 'payable' ? '2026-12-08T10:15:00.000Z' : null,
+});
+const orderBase = (b: Brand) => ({
+  order_id: b.orderId, product_id: b.product_id, brand: b.brand, country: 'US', package_id: b.pkg,
+  face: { amount: b.face, currency: 'USD' }, total: { amount: b.total, currency: 'USDC' }, service_fee: { amount: b.fee, currency: 'USDC', bps: 100 },
+  created_at: '2026-12-08T10:00:00.000Z', updated_at: '2026-12-08T10:00:00.000Z',
+});
+const unpaid = (b: Brand) => ({
+  ...orderBase(b), payment_status: 'awaiting_funds', payout: { status: 'none' }, supplier_settlement: { status: 'none' }, fulfillment_status: 'pending',
+  next_action: { type: 'pay', payment: { rozoPaymentId: '9ca1bdd2-139a-4960-86c8-023134987fa2', chainId: '8453', tokenSymbol: 'USDC', tokenAddress: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', amount: b.paid, receiverAddress: '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd' }, pay_by: '2026-12-08T10:50:00.000Z' },
+});
+const ready = (b: Brand) => ({
+  ...orderBase(b), payment_status: 'received', paid: { amount: b.paid, currency: 'USDC' }, payout: { status: 'completed', tx_hash: '0x' + '1'.repeat(64) },
+  supplier_settlement: { status: 'paid' }, fulfillment_status: 'ready_to_claim',
+  next_action: { type: 'open_owner_claim_page', url: `https://gift.rozo.ai/claim-pk/${b.orderId}` },
+  updated_at: '2026-12-08T10:00:55.000Z',
+});
+const processing = (b: Brand) => ({
+  ...orderBase(b), payment_status: 'received', paid: { amount: b.paid, currency: 'USDC' }, payout: { status: 'completed', tx_hash: '0x' + '1'.repeat(64) },
+  supplier_settlement: { status: 'unknown' }, fulfillment_status: 'processing', next_action: { type: 'wait', poll_after_seconds: 15 },
+});
+
+// ---- Harness: real JSON-RPC through handleMcp with an injected fetch ----
+
+type Call = { url: string; method: string; body: any; headers: Record<string, string>; redirect?: string };
+type Reply = { status: number; json?: unknown; text?: string; headers?: Record<string, string> } | 'throw';
+
+function mockFetch(handler: (c: Call) => Reply) {
+  const calls: Call[] = [];
+  const fn = async (url: string, init?: RequestInit) => {
+    const headers = Object.fromEntries(Object.entries((init?.headers ?? {}) as Record<string, string>).map(([k, v]) => [k.toLowerCase(), v]));
+    const c: Call = { url, method: init?.method ?? 'GET', body: init?.body ? JSON.parse(String(init.body)) : null, headers, redirect: init?.redirect };
+    calls.push(c);
+    const r = handler(c);
+    if (r === 'throw') throw new TypeError('network down');
+    const body = r.text !== undefined ? r.text : JSON.stringify(r.json);
+    return new Response(body, { status: r.status, headers: { 'content-type': r.text !== undefined ? 'text/plain' : 'application/json', ...(r.headers ?? {}) } });
+  };
+  return { fn: fn as unknown as typeof fetch, calls };
+}
+
+function mcpRequest(method: string, params: unknown, headers: Record<string, string> = {}) {
+  return new Request('https://mcp.rozo.ai/mcp?src=test', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18', ...headers },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+}
+
+async function list(env: Env, fn: typeof fetch) {
+  const res = await handleMcp(mcpRequest('tools/list', {}), fn, env);
+  return ((await res.json()) as any).result.tools as any[];
+}
+
+async function call(name: string, args: unknown, fn: typeof fetch, headers: Record<string, string> = HDR, env: Env = ON) {
+  const res = await handleMcp(mcpRequest('tools/call', { name, arguments: args }, headers), fn, env);
+  expect(res.status).toBe(200);
+  const raw = await res.text();
+  const out = JSON.parse(raw) as any;
+  return {
+    isError: Boolean(out.result.isError),
+    summary: out.result.content[0].text as string,
+    payload: out.result.structuredContent as any,
+    jsonText: out.result.content[1]?.text as string | undefined,
+    raw,
+  };
+}
+
+/** A Router double that answers the documented paths for both brands. */
+function router(orderReply: (b: Brand) => unknown = unpaid) {
+  return mockFetch((c) => {
+    const u = new URL(c.url);
+    if (u.pathname === '/v1/catalog') return { status: 200, json: catalog() };
+    const prod = /^\/v1\/catalog\/(.+)$/.exec(u.pathname);
+    if (prod) {
+      const b = BRANDS.find((x) => x.product_id === decodeURIComponent(prod[1]!));
+      return b ? { status: 200, json: detail(b) } : { status: 404, json: { error: 'NOT_FOUND' } };
+    }
+    if (u.pathname === '/v1/quotes') return { status: 200, json: quote(BRANDS.find((x) => x.product_id === c.body.product_id)!) };
+    if (u.pathname === '/v1/orders' && c.method === 'POST') return { status: 201, json: orderReply(BRANDS.find((x) => x.quoteId === c.body.quote_id)!) };
+    if (u.pathname === '/v1/orders') return { status: 200, json: { orders: BRANDS.map(ready) } };
+    const ord = /^\/v1\/orders\/(.+)$/.exec(u.pathname);
+    if (ord) {
+      const b = BRANDS.find((x) => x.orderId === ord[1]);
+      return b ? { status: 200, json: orderReply(b) } : { status: 404, json: { error: 'NOT_FOUND' } };
+    }
+    return { status: 404, text: 'Not Found' };
+  });
+}
+
+const fixed = (r: Reply) => mockFetch(() => r);
+
+// ---- Tests ----
+
+describe('flag', () => {
+  it('hides the gift tools unless EXPOSE_GIFT_TOOLS is on, and makes no call when hidden', async () => {
+    const { fn, calls } = router();
+    for (const env of [{}, { EXPOSE_GIFT_TOOLS: '0' }, { EXPOSE_GIFT_TOOLS: 'false' }, { EXPOSE_GIFT_TOOLS: 'yes' }] as Env[]) {
+      expect((await list(env, fn)).some((t) => String(t.name).startsWith('gift_'))).toBe(false);
+    }
+    for (const v of ['true', 'TRUE', '1']) {
+      const names = (await list({ EXPOSE_GIFT_TOOLS: v }, fn)).map((t) => t.name).filter((n: string) => n.startsWith('gift_')).sort();
+      expect(names).toEqual(GIFT_TOOLS);
+    }
+    const res = await handleMcp(mcpRequest('tools/call', { name: 'gift_list_orders', arguments: {} }, HDR), fn, {});
+    expect(((await res.json()) as any).result.isError).toBe(true);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('existing tools are still listed with the flag on; schemas have no credential field', async () => {
+    const { fn } = router();
+    const tools = await list(ON, fn);
+    const names = tools.map((t) => t.name);
+    for (const n of ['quote_invoice', 'create_deposit_order', 'payment_status']) expect(names).toContain(n);
+    for (const t of tools.filter((x) => String(x.name).startsWith('gift_'))) {
+      const props = Object.keys(t.inputSchema.properties ?? {});
+      expect(props.some((p) => /cred|token|auth|secret|bearer/i.test(p) && p !== 'tokenSymbol')).toBe(false);
+    }
+    const order = tools.find((t) => t.name === 'gift_create_order');
+    expect(order.inputSchema.required.sort()).toEqual(['idempotency_key', 'quote_id']);
+    expect(order.description).toMatch(/ONLY after the user has seen the payable quote/);
+    expect(order.description).toMatch(/indicative quote cannot be ordered/i);
+    expect(order.description).toMatch(/one new UUID per purchase confirmation/);
+  });
+
+  it('server instructions mention gift cards only when the flag is on', async () => {
+    const init = async (env: Env) => {
+      const res = await handleMcp(mcpRequest('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } }), fetch, env);
+      return ((await res.json()) as any).result.instructions as string;
+    };
+    expect(await init({})).not.toMatch(/gift/i);
+    expect(await init(ON)).toMatch(/gift_create_order/);
+  });
+});
+
+describe('credential parsing', () => {
+  const req = (h: Record<string, string>) => new Request('https://x/mcp', { headers: h });
+  it('reads the dedicated header (wins) and Bearer gb_; ak_ and ac_ bearers are not gift credentials', () => {
+    expect(giftCredentialFromRequest(req({ 'x-rozo-gift-buyer-token': GB }))).toEqual({ state: 'ok', value: GB });
+    expect(giftCredentialFromRequest(req({ 'x-rozo-gift-buyer-token': `Bearer ${GB}` }))).toEqual({ state: 'ok', value: GB });
+    expect(giftCredentialFromRequest(req({ authorization: `Bearer ${GB2}` }))).toEqual({ state: 'ok', value: GB2 });
+    expect(giftCredentialFromRequest(req({ 'x-rozo-gift-buyer-token': GB, authorization: `Bearer ${GB2}` }))).toEqual({ state: 'ok', value: GB });
+    expect(giftCredentialFromRequest(req({ authorization: `Bearer ${AK}` }))).toEqual({ state: 'missing' });
+    expect(giftCredentialFromRequest(req({ authorization: `Bearer ${AC}` }))).toEqual({ state: 'missing' });
+    expect(giftCredentialFromRequest(req({}))).toEqual({ state: 'missing' });
+    expect(giftCredentialFromRequest(req({ authorization: 'Bearer gb_live_short' }))).toEqual({ state: 'malformed' });
+    expect(giftCredentialFromRequest(req({ 'x-rozo-gift-buyer-token': 'nope' }))).toEqual({ state: 'malformed' });
+  });
+
+  it('CORS allows the gift header', async () => {
+    const mod = await import('../src/index');
+    const res = await mod.default.fetch(new Request('https://mcp.rozo.ai/mcp', { method: 'OPTIONS' }), {});
+    expect(res.headers.get('access-control-allow-headers')).toContain('x-rozo-gift-buyer-token');
+    expect(res.headers.get('access-control-allow-headers')).toContain('x-rozo-agent-checkout-credential');
+  });
+});
+
+describe.each(BRANDS)('happy path: $name', (b) => {
+  it('gift_catalog_search passes the server fields through unchanged', async () => {
+    const { fn, calls } = router();
+    const out = await call('gift_catalog_search', { query: b.brand.toLowerCase(), country: 'us' }, fn);
+    expect(out.isError).toBe(false);
+    expect(out.payload).toEqual(catalog());
+    expect(JSON.parse(out.jsonText!)).toEqual(catalog());
+    expect(out.summary).toContain(`${b.brand} (${b.product_id}, US, USD, buyable`);
+    expect(calls[0]!.url).toBe(`${GIFT_ORIGIN}/v1/catalog?query=${b.brand.toLowerCase()}&country=US`);
+    expect(calls[0]!.method).toBe('GET');
+  });
+
+  it('gift_product_detail passes packages and purchase_schema through unchanged', async () => {
+    const { fn, calls } = router();
+    const out = await call('gift_product_detail', { product_id: b.product_id }, fn);
+    expect(out.payload).toEqual(detail(b));
+    expect(out.summary).toContain(b.pkg);
+    expect(calls[0]!.url).toBe(`${GIFT_ORIGIN}/v1/catalog/${b.product_id}`);
+  });
+
+  it('gift_quote sends the documented body and returns the quote unchanged', async () => {
+    const { fn, calls } = router();
+    const out = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: Number(b.chainId), tokenSymbol: 'USDC' }, fn);
+    expect(out.isError).toBe(false);
+    expect(calls[0]!.method).toBe('POST');
+    expect(calls[0]!.url).toBe(`${GIFT_ORIGIN}/v1/quotes`);
+    expect(calls[0]!.body).toEqual({ product_id: b.product_id, package_id: b.pkg, source: { chainId: b.chainId, tokenSymbol: 'USDC' } });
+    expect(out.payload).toEqual(quote(b));
+    expect(out.summary).toContain(`total ${b.total} USDC`);
+    expect(out.summary).toContain(`Payable quote_id ${b.quoteId}`);
+    expect(out.summary).toMatch(/explicit confirmation before calling gift_create_order/);
+  });
+
+  it('gift_create_order sends wallet/chat and the Idempotency-Key exactly; shows only the server payment instruction', async () => {
+    const { fn, calls } = router();
+    const key = `idem-57d21ead-eb5c-4c8e-a744-9a241e988eb1-${b.name}`;
+    const out = await call('gift_create_order', { quote_id: b.quoteId, idempotency_key: key }, fn);
+    expect(out.isError).toBe(false);
+    expect(calls).toHaveLength(1);
+    const c = calls[0]!;
+    expect(c.url).toBe(`${GIFT_ORIGIN}/v1/orders`);
+    expect(c.method).toBe('POST');
+    expect(c.headers['idempotency-key']).toBe(key);
+    expect(c.body).toEqual({ quote_id: b.quoteId, payment_method: 'wallet', delivery: { channel: 'chat' } });
+    expect(out.payload).toEqual(unpaid(b));
+    for (const stage of ['payment_status', 'payout', 'supplier_settlement', 'fulfillment_status', 'next_action']) expect(out.payload).toHaveProperty(stage);
+    expect(out.summary).toContain('payment_status awaiting_funds; payout none; supplier_settlement none; fulfillment_status pending');
+    expect(out.summary).toContain(`pay exactly ${b.paid} USDC on Base (chainId 8453)`);
+    expect(out.summary).toContain('to 0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd');
+    expect(out.summary).toContain('by 2026-12-08T10:50:00.000Z');
+  });
+
+  it('gift_order_status shows the four stages and the claim URL, never a code', async () => {
+    const { fn, calls } = router(ready);
+    const out = await call('gift_order_status', { order_id: b.orderId.toUpperCase() }, fn);
+    expect(calls[0]!.url).toBe(`${GIFT_ORIGIN}/v1/orders/${b.orderId}`);
+    expect(out.payload).toEqual(ready(b));
+    expect(out.payload.payout).toEqual({ status: 'completed', tx_hash: '0x' + '1'.repeat(64) });
+    expect(out.payload.supplier_settlement).toEqual({ status: 'paid' });
+    expect(out.summary).toContain('payment_status received; payout completed; supplier_settlement paid; fulfillment_status ready_to_claim');
+    expect(out.summary).toContain(`https://gift.rozo.ai/claim-pk/${b.orderId}`);
+    expect(out.summary).toMatch(/Only the original buyer can claim it there, with their Passkey/);
+    expect(out.raw).not.toMatch(/"(code|pin|delivery)"/);
+  });
+
+  it('a processing order with unknown supplier settlement says wait', async () => {
+    const { fn } = router(processing);
+    const out = await call('gift_order_status', { order_id: b.orderId }, fn);
+    expect(out.payload).toEqual(processing(b));
+    expect(out.summary).toContain('supplier_settlement unknown');
+    expect(out.summary).toMatch(/check again in about 15 seconds/);
+  });
+});
+
+describe('gift_list_orders', () => {
+  it('lists both brands unchanged', async () => {
+    const { fn, calls } = router();
+    const out = await call('gift_list_orders', {}, fn);
+    expect(calls[0]!.url).toBe(`${GIFT_ORIGIN}/v1/orders`);
+    expect(calls[0]!.method).toBe('GET');
+    expect(out.payload).toEqual({ orders: BRANDS.map(ready) });
+    expect(out.summary).toMatch(/^2 order\(s\)/);
+    expect(out.summary).toContain('Netflix');
+    expect(out.summary).toContain('Steam');
+  });
+});
+
+describe('credential handling', () => {
+  it('forwards the credential from either header form as Authorization Bearer, and never echoes it', async () => {
+    const forms: Record<string, string>[] = [{ 'x-rozo-gift-buyer-token': GB }, { authorization: `Bearer ${GB}` }];
+    for (const headers of forms) {
+      const { fn, calls } = router();
+      const outs = [
+        await call('gift_catalog_search', {}, fn, headers),
+        await call('gift_product_detail', { product_id: 'netflix-usa' }, fn, headers),
+        await call('gift_quote', { product_id: 'steam-usa', package_id: 'steam-usa<&>20', chainId: '1500', tokenSymbol: 'USDC' }, fn, headers),
+        await call('gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'key-00000001' }, fn, headers),
+        await call('gift_order_status', { order_id: BRANDS[1]!.orderId }, fn, headers),
+        await call('gift_list_orders', {}, fn, headers),
+      ];
+      expect(calls).toHaveLength(6);
+      for (const c of calls) {
+        expect(c.headers.authorization).toBe(`Bearer ${GB}`);
+        expect(c.url.startsWith(`${GIFT_ORIGIN}/v1/`)).toBe(true);
+        expect(c.redirect).toBe('error');
+        expect(JSON.stringify(c.body ?? {})).not.toContain('gb_');
+        expect(c.url).not.toContain('gb_');
+      }
+      for (const o of outs) {
+        expect(o.isError).toBe(false);
+        expect(o.raw).not.toContain(GB);
+        expect(o.raw).not.toContain('gb_live_');
+      }
+    }
+  });
+
+  it('a credential reflected by the server is masked', async () => {
+    const { fn } = fixed({ status: 401, json: { error: 'UNAUTHENTICATED', reason: `bad ${GB}` } });
+    const out = await call('gift_list_orders', {}, fn);
+    expect(out.payload.error.code).toBe('UNAUTHENTICATED');
+    expect(out.raw).not.toContain(GB);
+  });
+
+  it('catalog tools work anonymously; buyer tools need a credential and make no call', async () => {
+    const { fn, calls } = router();
+    const cat = await call('gift_catalog_search', {}, fn, {});
+    expect(cat.isError).toBe(false);
+    expect(calls[0]!.headers.authorization).toBeUndefined();
+    const det = await call('gift_product_detail', { product_id: 'steam-usa' }, fn, { authorization: `Bearer ${AK}` });
+    expect(det.isError).toBe(false);
+    expect(calls[1]!.headers.authorization).toBeUndefined();
+    expect(calls).toHaveLength(2);
+    for (const [name, args] of [
+      ['gift_quote', { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', chainId: '8453', tokenSymbol: 'USDC' }],
+      ['gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'key-00000001' }],
+      ['gift_order_status', { order_id: BRANDS[0]!.orderId }],
+      ['gift_list_orders', {}],
+    ] as const) {
+      const out = await call(name, args, fn, {});
+      expect(out.isError).toBe(true);
+      expect(out.payload.error.code).toBe('GIFT_CREDENTIAL_REQUIRED');
+      expect(out.payload.error.message).toMatch(/signed-in session/);
+      expect(out.payload.error.message).toMatch(/X-Rozo-Gift-Buyer-Token: gb_live_/);
+    }
+    expect(calls).toHaveLength(2);
+  });
+
+  it('anonymous catalog 401 (catalog not public) explains how to get a credential', async () => {
+    const { fn } = fixed({ status: 401, json: { error: 'UNAUTHENTICATED' } });
+    const out = await call('gift_catalog_search', {}, fn, {});
+    expect(out.payload.error.code).toBe('GIFT_CREDENTIAL_REQUIRED');
+    expect(out.payload.error.message).toMatch(/not public/);
+  });
+
+  it('a malformed credential is refused before any call', async () => {
+    const { fn, calls } = router();
+    for (const name of ['gift_catalog_search', 'gift_list_orders']) {
+      const out = await call(name, {}, fn, { 'x-rozo-gift-buyer-token': 'gb_live_short' });
+      expect(out.payload.error.code).toBe('GIFT_CREDENTIAL_MALFORMED');
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('ak_ and ac_ bearers still reach their own tools; a gb_ bearer reaches neither', async () => {
+    const env: Env = { EXPOSE_X402_TOOLS: '1', EXPOSE_AGENT_CHECKOUT_TOOLS: '1', EXPOSE_GIFT_TOOLS: 'true' };
+    const accepts = [{ scheme: 'exact', network: 'eip155:8453', amount: '10000', asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', payTo: '0x' + '1'.repeat(40) }];
+    const sign = { name: 'x402_sign', arguments: { accepts, budget: '1', idempotencyKey: '0f8fad5b-d9cb-469f-a165-70867728950e' } };
+
+    // ak_ in Authorization + gift header: x402 gets ak_, gift gets gb_.
+    const m1 = mockFetch((c) => (c.url.startsWith(X402_BASE) ? { status: 200, json: { paymentSignature: 'sig' } } : { status: 200, json: { orders: [] } }));
+    const h1 = { authorization: `Bearer ${AK}`, 'x-rozo-gift-buyer-token': GB };
+    const r1 = await handleMcp(mcpRequest('tools/call', sign, h1), m1.fn, env);
+    expect(((await r1.json()) as any).result.isError).toBeFalsy();
+    expect((await call('gift_list_orders', {}, m1.fn, h1, env)).isError).toBe(false);
+    expect(m1.calls[0]!.headers.authorization).toBe(`Bearer ${AK}`);
+    expect(m1.calls[1]!.headers.authorization).toBe(`Bearer ${GB}`);
+
+    // ac_ in Authorization: Agent Checkout reads it; gift sees no credential.
+    const m2 = mockFetch((c) => (c.url.startsWith(AC_BASE) ? { status: 200, json: { request: { spendRequestId: '0f8fad5b-d9cb-469f-a165-70867728950e', status: 'pending_approval' } } } : { status: 500, json: {} }));
+    const r2 = await handleMcp(mcpRequest('tools/call', { name: 'agent_checkout_request_status', arguments: { spendRequestId: '0f8fad5b-d9cb-469f-a165-70867728950e' } }, { authorization: `Bearer ${AC}` }), m2.fn, env);
+    expect(((await r2.json()) as any).result.isError).toBeFalsy();
+    expect(m2.calls[0]!.headers.authorization).toBe(`Bearer ${AC}`);
+    const g2 = await call('gift_list_orders', {}, m2.fn, { authorization: `Bearer ${AC}` }, env);
+    expect(g2.payload.error.code).toBe('GIFT_CREDENTIAL_REQUIRED');
+    expect(m2.calls).toHaveLength(1);
+
+    // gb_ in Authorization: x402 has no key, Agent Checkout is not bound.
+    const m3 = mockFetch(() => ({ status: 500, json: {} }));
+    const r3 = await handleMcp(mcpRequest('tools/call', sign, { authorization: `Bearer ${GB}` }), m3.fn, env);
+    expect(JSON.parse(((await r3.json()) as any).result.content[0].text).error.code).toBe('X402_NO_KEY');
+    const r4 = await handleMcp(mcpRequest('tools/call', { name: 'agent_checkout_request_status', arguments: { spendRequestId: '0f8fad5b-d9cb-469f-a165-70867728950e' } }, { authorization: `Bearer ${GB}` }), m3.fn, env);
+    expect(JSON.parse(((await r4.json()) as any).result.content[0].text).error.code).toBe('AC_NOT_BOUND');
+    expect(m3.calls).toHaveLength(0);
+  });
+});
+
+describe('errors', () => {
+  const ORDER_ARGS = { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'same-key-0001' };
+  const QUOTE_ARGS = { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', chainId: '8453', tokenSymbol: 'USDC' };
+
+  it.each([
+    ['gift_list_orders', {}, 401, { error: 'UNAUTHENTICATED' }, {}],
+    ['gift_order_status', { order_id: BRANDS[0]!.orderId }, 404, { error: 'NOT_FOUND' }, {}],
+    ['gift_quote', { ...QUOTE_ARGS }, 422, { error: 'INPUT_REQUIRED', fields: ['package_id'], allowed: { package_id: ['netflix-usa<&>30', 'netflix-usa<&>60'] } }, { fields: ['package_id'], allowed: { package_id: ['netflix-usa<&>30', 'netflix-usa<&>60'] } }],
+    ['gift_quote', { ...QUOTE_ARGS, tokenSymbol: 'DOGE' }, 422, { error: 'UNSUPPORTED_SOURCE', allowed: { source: [{ chainId: '8453', tokenSymbol: 'USDC' }] } }, { allowed: { source: [{ chainId: '8453', tokenSymbol: 'USDC' }] } }],
+    ['gift_create_order', ORDER_ARGS, 409, { error: 'IDEMPOTENCY_CONFLICT' }, { idempotency_key: 'same-key-0001' }],
+    ['gift_create_order', ORDER_ARGS, 409, { error: 'QUOTE_ALREADY_ORDERED' }, {}],
+    ['gift_create_order', ORDER_ARGS, 409, { error: 'REQUOTE_REQUIRED', reason: 'quote_expired' }, { reason: 'quote_expired' }],
+    ['gift_create_order', ORDER_ARGS, 503, { error: 'PURCHASE_PAUSED', reason: 'funder_send_off' }, { reason: 'funder_send_off' }],
+    ['gift_create_order', ORDER_ARGS, 422, { error: 'INPUT_REQUIRED', fields: ['Idempotency-Key'] }, { fields: ['Idempotency-Key'] }],
+  ])('%s -> %i keeps the server code and fields', async (name, args, status, json, expected) => {
+    const { fn, calls } = fixed({ status, json });
+    const out = await call(name, args, fn);
+    expect(out.isError).toBe(true);
+    expect(out.payload.error.code).toBe((json as any).error);
+    expect(out.payload.httpStatus).toBe(status);
+    expect(out.payload).toMatchObject(expected);
+    expect(out.summary.startsWith(`${(json as any).error}: `)).toBe(true);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('429 keeps the code and exposes retry_after from Retry-After', async () => {
+    const { fn, calls } = fixed({ status: 429, json: { error: 'RATE_LIMITED' }, headers: { 'retry-after': '30' } });
+    const out = await call('gift_quote', QUOTE_ARGS, fn);
+    expect(out.payload.error.code).toBe('RATE_LIMITED');
+    expect(out.payload.retry_after).toBe(30);
+    expect(out.payload.httpStatus).toBe(429);
+    expect(calls).toHaveLength(1);
+    const noBody = await call('gift_list_orders', {}, fixed({ status: 429, text: 'slow down', headers: { 'retry-after': '7' } }).fn);
+    expect(noBody.payload.error.code).toBe('RATE_LIMITED');
+    expect(noBody.payload.retry_after).toBe(7);
+  });
+
+  it('the dark API (plain text 404) is GIFT_NOT_AVAILABLE on every tool', async () => {
+    const { fn } = fixed({ status: 404, text: 'Not Found' });
+    const cases: [string, unknown][] = [
+      ['gift_catalog_search', {}], ['gift_product_detail', { product_id: 'steam-usa' }], ['gift_quote', QUOTE_ARGS],
+      ['gift_create_order', ORDER_ARGS], ['gift_order_status', { order_id: BRANDS[1]!.orderId }], ['gift_list_orders', {}],
+    ];
+    for (const [name, args] of cases) {
+      const out = await call(name, args, fn);
+      expect(out.isError).toBe(true);
+      expect(out.payload.error.code).toBe('GIFT_NOT_AVAILABLE');
+      expect(out.payload.httpStatus).toBe(404);
+    }
+  });
+
+  it('an unclear order POST outcome is OUTCOME_UNKNOWN with the same key, never retried', async () => {
+    for (const r of [{ status: 500, json: { error: 'INTERNAL' } }, { status: 502, text: 'bad gateway' }, 'throw', { status: 201, text: 'not json' }] as Reply[]) {
+      const { fn, calls } = fixed(r);
+      const out = await call('gift_create_order', ORDER_ARGS, fn);
+      expect(out.payload.error.code).toBe('OUTCOME_UNKNOWN');
+      expect(out.payload.idempotency_key).toBe('same-key-0001');
+      expect(out.payload.error.message).toMatch(/SAME idempotency_key/);
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  it('bad input is refused locally without a call', async () => {
+    const { fn, calls } = router();
+    expect((await call('gift_create_order', { quote_id: 'not-a-uuid', idempotency_key: 'key-00000001' }, fn)).payload.error.code).toBe('BAD_VALUE');
+    expect((await call('gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'short' }, fn)).payload.error.code).toBe('BAD_VALUE');
+    expect((await call('gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'has space here' }, fn)).payload.error.code).toBe('BAD_VALUE');
+    expect((await call('gift_order_status', { order_id: '../catalog' }, fn)).payload.error.code).toBe('BAD_VALUE');
+    expect((await call('gift_product_detail', { product_id: '../orders' }, fn)).payload.error.code).toBe('BAD_VALUE');
+    expect((await call('gift_catalog_search', { country: 'U' }, fn)).payload.error.code).toBe('BAD_VALUE');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('an indicative quote is shown as not orderable', async () => {
+    const { fn } = fixed({ status: 200, json: quote(BRANDS[1]!, 'indicative') });
+    const out = await call('gift_quote', QUOTE_ARGS, fn);
+    expect(out.isError).toBe(false);
+    expect(out.payload.status).toBe('indicative');
+    expect(out.summary).toMatch(/Indicative only .*reason purchase_paused.*cannot be ordered/);
+  });
+
+  it('a retried order (200) returns the original order unchanged', async () => {
+    const { fn } = fixed({ status: 200, json: unpaid(BRANDS[1]!) });
+    const out = await call('gift_create_order', { quote_id: BRANDS[1]!.quoteId, idempotency_key: 'web-key-0001' }, fn);
+    expect(out.payload).toEqual(unpaid(BRANDS[1]!));
+    expect(out.summary).toMatch(/existing order for this quote/);
+  });
+});
+
+describe('defensive strip', () => {
+  it('removes code, pin and delivery keys at any depth and keeps everything else', async () => {
+    const leaky = { ...ready(BRANDS[0]!), code: 'XXXX-SECRET-CODE', pin: '1234', delivery: { code: 'Y', url: 'https://x' }, next_action: { type: 'open_owner_claim_page', url: 'https://gift.rozo.ai/claim-pk/x', pin: '9999' }, extra: [{ Code: 'Z', keep: 1 }] };
+    const { fn } = fixed({ status: 200, json: leaky });
+    const out = await call('gift_order_status', { order_id: BRANDS[0]!.orderId }, fn);
+    expect(out.raw).not.toContain('XXXX-SECRET-CODE');
+    expect(out.raw).not.toContain('9999');
+    expect(out.raw).not.toMatch(/"(code|pin|delivery|Code)"/);
+    expect(out.payload.next_action).toEqual({ type: 'open_owner_claim_page', url: 'https://gift.rozo.ai/claim-pk/x' });
+    expect(out.payload.extra).toEqual([{ keep: 1 }]);
+    expect(out.payload.payment_status).toBe('received');
+    expect(scrub({ a: { pin: 1, b: 2 } })).toEqual({ a: { b: 2 } });
+  });
+});

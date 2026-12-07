@@ -150,6 +150,49 @@ Upstream endpoints (identical request shapes to the CLI, all keyless):
 - `GET  https://intentapiv4.rozo.ai/functions/v1/payment-api/payments/<uuid>` (read-only)
 - `POST https://apiserver.mpprouter.dev/v1/x402/keys`, `/v1/x402/topup`, `/v1/x402/sign` (x402 tools, Bearer agent key)
 
+### Gift cards (beta, by invitation, off by default)
+
+Six tools for buying approved gift cards (first products: US Netflix `netflix-usa` and US Steam `steam-usa`)
+through the MPP Router gift purchase API. They are registered only when the Worker variable
+`EXPOSE_GIFT_TOOLS` is `true` (or `1`); it is not set in `wrangler.toml`, so `tools/list` does not show them
+and the server instructions do not mention them. The Router API has its own switches and answers a plain
+404 while it is dark; the tools then return `GIFT_NOT_AVAILABLE`.
+
+| Tool | Input | What it does |
+| --- | --- | --- |
+| `gift_catalog_search` | `{ query?, country? }` | `GET /v1/catalog`: approved products with `purchase_status` (`buyable` or `browse_only`). Anonymous when the catalog is public. |
+| `gift_product_detail` | `{ product_id }` | `GET /v1/catalog/{product_id}`: live packages and the purchase schema (accepted `package_id` values and payment sources). |
+| `gift_quote` | `{ product_id, package_id, chainId, tokenSymbol }` | `POST /v1/quotes`: `payable` (has a `quote_id` to order before `expires_at`) or `indicative` (estimate only, cannot be ordered). Pays nothing. |
+| `gift_create_order` | `{ quote_id, idempotency_key }` | `POST /v1/orders` with `payment_method: "wallet"`, `delivery: { channel: "chat" }` and the `Idempotency-Key` header. Only after the user has seen and confirmed the payable quote. `idempotency_key` is required: one new UUID per purchase confirmation, reused unchanged on any retry. Returns the payment instruction in `next_action.payment`; the user pays it once from their own wallet. |
+| `gift_order_status` | `{ order_id }` | `GET /v1/orders/{order_id}`: the four separate stages `payment_status`, `payout`, `supplier_settlement`, `fulfillment_status`, and `next_action`. |
+| `gift_list_orders` | none | `GET /v1/orders`: this buyer's orders, newest first (at most 20). |
+
+- Results carry the Router's fields unchanged as structured JSON (`structuredContent`, also as JSON text)
+  plus a one-line summary. For `next_action.type == "pay"` the summary repeats only the server-returned
+  payment instruction; for `open_owner_claim_page` it gives the URL and says only the original buyer can
+  claim there with their Passkey.
+- No tool can claim or reveal a card code. Any `code`, `pin` or `delivery` key in a response is dropped
+  as a defence in depth.
+- Buyer credential: a revocable delegation credential `gb_live_...`, created by the user from their signed-in
+  Rozo gift web session. Set it on the connection, never in the chat or a tool argument:
+
+  ```bash
+  claude mcp add --transport http rozo-checkout 'https://mcp.rozo.ai/mcp?src=claude-code' \
+    --header "X-Rozo-Gift-Buyer-Token: gb_live_..."
+  ```
+
+  `Authorization: Bearer gb_live_...` also works; `ak_` (x402) and `ac_` (Agent Checkout) bearers keep going
+  to their own tools. The credential is forwarded only to `https://apiserver.mpprouter.dev` as
+  `Authorization: Bearer`, with redirects refused; it is never stored, logged or echoed. Without it the
+  catalog tools try anonymously and the buyer tools return `GIFT_CREDENTIAL_REQUIRED` with these steps.
+- Errors keep the Router's `error` code and fields: `UNAUTHENTICATED`, `NOT_FOUND`, `INPUT_REQUIRED`
+  (`fields`, `allowed`), `UNSUPPORTED_SOURCE` (`allowed`), `IDEMPOTENCY_CONFLICT`, `QUOTE_ALREADY_ORDERED`,
+  `REQUOTE_REQUIRED` (`reason`), `PURCHASE_PAUSED` (`reason`), `RATE_LIMITED` (`retry_after` from
+  `Retry-After`). An order POST that fails without a documented answer is `OUTCOME_UNKNOWN`: retry with the
+  same `quote_id` and `idempotency_key`, or check `gift_list_orders`. The server never retries a POST itself.
+- Enabling them is a manual deploy like any other (`npx wrangler deploy --var EXPOSE_GIFT_TOOLS:true`, owner
+  approved); the deploy process is unchanged.
+
 ### Stellar wallet tools
 
 Fund a Stellar address with USDC (and optionally XLM) from one stablecoin payment. Keyless: calls `payment-api /funding/*` as the public app, rate limited per IP. The server never asks for or holds a Stellar secret key or an EVM key: your own wallet pays the deposit and signs the Stellar transaction.
@@ -405,7 +448,8 @@ this `ORDER_CAP_USD` (then `npx wrangler deploy`); ainative ops-patrol W42 `CAP_
 
 ## Deploy
 
-Deployment needs owner approval and is not automated here (merging does not deploy). `wrangler.toml`
+Deployment needs owner approval and is not automated here (merging does not deploy; the CI workflow
+`.github/workflows/ci.yml` only runs `npm ci`, `npx tsc --noEmit` and `npx vitest run`). `wrangler.toml`
 pins the Cloudflare account that owns the `rozo.ai` zone and the `mcp.rozo.ai` custom domain route, so a
 deploy is `npx wrangler deploy` from a clean checkout of `main`.
 
