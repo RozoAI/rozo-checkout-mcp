@@ -4,13 +4,15 @@ import { registerTools } from './tools';
 import { registerX402Tools } from './x402';
 import { registerFundingTools } from './funding';
 import { registerAgentCheckoutTools, type AcCredential } from './agent-checkout';
+import { registerGiftTools, type GiftCredential } from './gift';
 import type { ClientForward } from './client-ip';
 import { SERVER_NAME, VERSION } from './version';
 import { ORDER_CAP_USD, capCreditsText, capInvoiceText } from './coins';
 
-export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () => number; agentKey?: string | null; forward?: ClientForward; x402?: boolean; agentCheckout?: boolean; acCredential?: AcCredential }): McpServer {
+export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () => number; agentKey?: string | null; forward?: ClientForward; x402?: boolean; agentCheckout?: boolean; acCredential?: AcCredential; gift?: boolean; giftCredential?: GiftCredential }): McpServer {
   const x402 = opts.x402 === true;
   const agentCheckout = opts.agentCheckout === true;
+  const gift = opts.gift === true;
   const server = new McpServer(
     { name: SERVER_NAME, version: VERSION, title: 'Rozo Checkout' },
     {
@@ -25,12 +27,16 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
         (agentCheckout
           ? 'Agent Checkout (bound agents): agent_checkout_request_payment asks the owner to pay a Coinbase payment link; nothing is paid until the owner approves in Discord; then agent_checkout_request_status. The credential is set on the connection, never as an argument. '
           : '') +
+        (gift
+          ? 'Gift cards (beta): gift_catalog_search -> gift_product_detail -> gift_quote -> show the payable quote and get the user\'s explicit confirmation -> gift_create_order (one new idempotency_key per confirmation, reused on retries) -> the user pays next_action.payment once -> gift_order_status. Card codes are claimed only by the original buyer on the claim page with their Passkey; no tool reveals them. The buyer credential is set on the connection, never as an argument. '
+          : '') +
         'Stellar wallet: funding_capabilities -> stellar_wallet_quote -> stellar_wallet_create_order -> the user follows deposit.amountPolicy and min/max bounds, paying once before payBefore (USDC or USDT, same deposit address on Base, Ethereum, Arbitrum, Polygon) -> stellar_wallet_order_status -> if asked, stellar_wallet_get_signing_request, the receiver wallet signs once, stellar_wallet_submit_signed. Fees come from the quote. Never ask for a secret key.',
     },
   );
   registerTools(server, { api: makeApi(opts.fetchFn), src: opts.src, now: opts.now, fetchFn: opts.fetchFn });
   if (x402) registerX402Tools(server, { fetchFn: opts.fetchFn, connectionKey: opts.agentKey ?? null });
   if (agentCheckout) registerAgentCheckoutTools(server, { fetchFn: opts.fetchFn, credential: opts.acCredential ?? { state: 'missing' } });
-  registerFundingTools(server, { fetchFn: opts.fetchFn, now: opts.now, forward: opts.forward ?? null });
+  if (gift) registerGiftTools(server, { fetchFn: opts.fetchFn, credential: opts.giftCredential ?? { state: 'missing' } });
+  registerFundingTools(server,{ fetchFn: opts.fetchFn, now: opts.now, forward: opts.forward ?? null });
   return server;
 }

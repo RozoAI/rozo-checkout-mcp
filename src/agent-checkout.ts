@@ -31,7 +31,7 @@ const AC_ORIGIN = 'https://apiserver.mpprouter.dev';
 const AC_PATH_PREFIX = '/v1/agent-checkout/';
 export const AC_CREDENTIAL_HEADER = 'x-rozo-agent-checkout-credential';
 
-const CREDENTIAL_RE = /^ac_(?:live|test)_[A-Za-z0-9_-]{43}$/;
+export const CREDENTIAL_RE = /^ac_(?:live|test)_[A-Za-z0-9_-]{43}$/;
 const IDEMPOTENCY_RE = /^[A-Za-z0-9_.:-]{8,128}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PL_ID_RE = /^pl_[0-9a-zA-Z]{1,128}$/;

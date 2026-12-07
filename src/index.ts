@@ -4,12 +4,13 @@ import { buildServer } from './server';
 import { clientForwardFrom } from './client-ip';
 import { agentKeyFromRequest } from './x402';
 import { acCredentialFromRequest } from './agent-checkout';
+import { giftCredentialFromRequest } from './gift';
 import { SERVER_NAME, VERSION } from './version';
 
 const CORS = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, OPTIONS',
-  'access-control-allow-headers': 'content-type, accept, authorization, mcp-session-id, mcp-protocol-version, last-event-id, x-rozo-agent-checkout-credential',
+  'access-control-allow-headers': 'content-type, accept, authorization, mcp-session-id, mcp-protocol-version, last-event-id, x-rozo-agent-checkout-credential, x-rozo-gift-buyer-token',
   'access-control-expose-headers': 'mcp-session-id, mcp-protocol-version',
 };
 
@@ -33,6 +34,9 @@ export interface Env {
   /** "1" / "true" registers the two Agent Checkout tools (agent_checkout_request_payment,
    *  agent_checkout_request_status). Unset = hidden. The backend switch is separate (mpprouter). */
   EXPOSE_AGENT_CHECKOUT_TOOLS?: string;
+  /** "1" / "true" registers the six gift card purchase tools (gift_*). Unset = hidden (beta, by
+   *  invitation). The Router side has its own switches; this flag is not set in wrangler.toml. */
+  EXPOSE_GIFT_TOOLS?: string;
 }
 
 function flagOn(v: string | undefined): boolean {
@@ -48,6 +52,10 @@ export function agentCheckoutToolsEnabled(env: Env): boolean {
   return flagOn(env.EXPOSE_AGENT_CHECKOUT_TOOLS);
 }
 
+export function giftToolsEnabled(env: Env): boolean {
+  return flagOn(env.EXPOSE_GIFT_TOOLS);
+}
+
 export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch, env: Env = {}): Promise<Response> {
   // Stateless: a fresh server + transport per request, no session ids.
   // The optional x402 agent key travels as "Authorization: Bearer ak_..." on the
@@ -55,7 +63,11 @@ export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch,
   // The Agent Checkout credential travels as "Authorization: Bearer ac_..." or
   // "X-Rozo-Agent-Checkout-Credential"; it is forwarded to mpprouter's
   // /v1/agent-checkout API only, never stored, logged or echoed.
+  // The gift buyer credential travels as "X-Rozo-Gift-Buyer-Token" or
+  // "Authorization: Bearer gb_live_..."; it is forwarded to mpprouter's gift
+  // purchase API (/v1/catalog, /v1/quotes, /v1/orders) only, same rules.
   const agentCheckout = agentCheckoutToolsEnabled(env);
+  const gift = giftToolsEnabled(env);
   const server = buildServer({
     fetchFn: (u, i) => fetchFn(u, i),
     src: srcFromRequestUrl(request.url),
@@ -64,6 +76,8 @@ export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch,
     x402: x402ToolsEnabled(env),
     agentCheckout,
     acCredential: agentCheckout ? acCredentialFromRequest(request) : { state: 'missing' },
+    gift,
+    giftCredential: gift ? giftCredentialFromRequest(request) : { state: 'missing' },
   });
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,

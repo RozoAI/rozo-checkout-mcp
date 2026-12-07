@@ -67,7 +67,7 @@ export const SOLANA_COMING_LATER = 'Solana payment leg is coming later';
 /** Networks this payer signs for today. */
 export const PAYABLE_NETWORKS = new Set<string>([NETWORK_BASE]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const KEY_RE = /^ak_[A-Za-z0-9_-]{8,200}$/;
+export const KEY_RE = /^ak_[A-Za-z0-9_-]{8,200}$/;
 
 type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
 
