@@ -32,6 +32,8 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { FetchLike } from './api';
 import { SUPPORT } from './support';
+import { CREDENTIAL_RE as AC_CREDENTIAL_RE } from './agent-checkout';
+import { KEY_RE as AK_KEY_RE } from './x402';
 import { CLIENT_LABEL } from './version';
 
 export const GIFT_ORIGIN = 'https://apiserver.mpprouter.dev';
@@ -79,9 +81,7 @@ type ToolResult = {
 function clean(v: unknown, max = 300): string {
   return String(v ?? '')
     .replace(/[\p{Cc}\p{Cf}]/gu, ' ')
-    .replace(/\bgb_[A-Za-z0-9_-]{4,}/g, 'gb_<redacted>')
-    .replace(/\bac_[A-Za-z0-9_-]{6,}/g, 'ac_<redacted>')
-    .replace(/\bak_[A-Za-z0-9_-]{8,}/g, 'ak_<redacted>')
+    .replace(CREDENTIAL_SHAPES, (m) => `${m.slice(0, 2)}_<redacted>`)
     .slice(0, max);
 }
 
@@ -113,13 +113,22 @@ export function scrub(v: unknown, depth = 0, underClaim = false): unknown {
   return v;
 }
 
-// A prefix plus at least 6 token chars after an optional live_/test_ part:
-// matches real or partial credentials, not the bare "gb_live_..." in help text.
-const CREDENTIAL_LIKE = /\b(?:gb|ac|ak)_(?:live_|test_)?[A-Za-z0-9_-]{6,}/gi;
+/** An anchored validation pattern -> its unanchored body, so masking uses exactly the issued shape. */
+const body = (re: RegExp) => re.source.replace(/^\^/, '').replace(/\$$/, '');
 
-/** Mask credential-looking substrings without truncating (summaries can be long). */
-function maskCredentials(text: string): string {
-  return text.replace(CREDENTIAL_LIKE, (m) => `${m.slice(0, 2).toLowerCase()}_<redacted>`);
+/**
+ * Credentials by their exact issued shape, found anywhere in a string (no
+ * word boundary, so one glued after "_", a letter or a digit is still found):
+ * the gift delegation credential (TOKEN_RE), the Agent Checkout credential
+ * (agent-checkout CREDENTIAL_RE) and the x402 agent key (x402 KEY_RE, which
+ * has a minimum length only). Shorter look-alikes such as "ac_summer2026" and
+ * the bare "gb_live_..." in help text are left untouched.
+ */
+const CREDENTIAL_SHAPES = new RegExp(`${body(TOKEN_RE)}|${body(AC_CREDENTIAL_RE)}|${body(AK_KEY_RE)}`, 'g');
+
+/** Mask credential-shaped substrings without truncating (summaries can be long). */
+export function maskCredentials(text: string): string {
+  return text.replace(CREDENTIAL_SHAPES, (m) => `${m.slice(0, 2)}_<redacted>`);
 }
 
 /**

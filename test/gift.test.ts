@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { handleMcp, type Env } from '../src/index';
-import { GIFT_ORIGIN, giftCredentialFromRequest, result, scrub } from '../src/gift';
+import { GIFT_ORIGIN, giftCredentialFromRequest, maskCredentials, result, scrub } from '../src/gift';
 import { X402_BASE } from '../src/x402';
 import { AC_BASE } from '../src/agent-checkout';
 
@@ -553,7 +553,7 @@ describe('idempotency_key that looks like a credential', () => {
 
   it('every result is masked at the output boundary, text and structuredContent', async () => {
     const leak = (s: string) => ({ ...unpaid(BRANDS[1]!), brand: s, case_reason: `see ${s}` });
-    for (const s of [GB, GB.toUpperCase(), AK, AC]) {
+    for (const s of [GB, GB2, AK, AC]) {
       const ok = await call('gift_order_status', { order_id: BRANDS[1]!.orderId }, fixed({ status: 200, json: leak(s) }).fn);
       expect(ok.raw).not.toContain(s);
       expect(ok.summary).not.toContain(s);
@@ -569,7 +569,7 @@ describe('idempotency_key that looks like a credential', () => {
 
 describe('output boundary', () => {
   it('masks an echoed credential-shaped key in summary, JSON text and structuredContent', () => {
-    for (const s of [GB, GB.toUpperCase(), AK, AC]) {
+    for (const s of [GB, GB2, AK, AC]) {
       const r = result(`OUTCOME_UNKNOWN: retry with ${s}`, { error: { code: 'OUTCOME_UNKNOWN', message: 'x' }, idempotency_key: s }, true);
       expect(JSON.stringify(r)).not.toContain(s);
       expect(r.content[0]!.text).toMatch(/_<redacted>$/);
@@ -578,6 +578,40 @@ describe('output boundary', () => {
     }
     // Help text that only names the prefix is left readable.
     expect(result('set X-Rozo-Gift-Buyer-Token: gb_live_...', {}).content[0]!.text).toContain('gb_live_...');
+  });
+
+  it('finds a credential glued after an underscore, a letter or a digit, in text and structuredContent', async () => {
+    for (const s of [GB, AC, AK]) {
+      for (const glued of [`buyer_token_${s}`, `x${s}`, `9${s}`, `see ${s}.`]) {
+        expect(maskCredentials(glued)).not.toContain(s);
+        expect(maskCredentials(glued)).toContain(`${s.slice(0, 2)}_<redacted>`);
+        const err = await call('gift_list_orders', {}, fixed({ status: 409, json: { error: 'REQUOTE_REQUIRED', reason: glued } }).fn);
+        expect(err.raw).not.toContain(s);
+        expect(err.payload.reason).toBe(maskCredentials(glued));
+        const ok = await call('gift_order_status', { order_id: BRANDS[0]!.orderId }, fixed({ status: 200, json: { ...unpaid(BRANDS[0]!), brand: glued } }).fn);
+        expect(ok.raw).not.toContain(s);
+        expect(ok.summary).not.toContain(s);
+        expect(ok.payload.brand).toBe(maskCredentials(glued));
+      }
+    }
+  });
+
+  it('leaves shorter look-alikes, ids, hashes and addresses unchanged', async () => {
+    const url = `https://gift.rozo.ai/claim-pk/${BRANDS[1]!.orderId}?campaign=ac_summer2026`;
+    const order = {
+      ...ready(BRANDS[1]!),
+      next_action: { type: 'open_owner_claim_page', url },
+      payout: { status: 'completed', tx_hash: '0x9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0' },
+      receiver: '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd',
+      note: 'gb_live_short ac_live_short ac_summer2026 ak_short',
+    };
+    const out = await call('gift_order_status', { order_id: BRANDS[1]!.orderId }, fixed({ status: 200, json: order }).fn);
+    expect(out.payload).toEqual(order);
+    expect(out.summary).toContain(url);
+    expect(out.summary).toContain(BRANDS[1]!.orderId);
+    for (const v of ['ac_summer2026', BRANDS[1]!.orderId, '9ca1bdd2-139a-4960-86c8-023134987fa2', '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd']) {
+      expect(maskCredentials(v)).toBe(v);
+    }
   });
 });
 
