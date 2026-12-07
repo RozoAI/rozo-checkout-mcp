@@ -4,7 +4,7 @@ import { GIFT_ORIGIN, giftCredentialFromRequest, scrub } from '../src/gift';
 import { X402_BASE } from '../src/x402';
 import { AC_BASE } from '../src/agent-checkout';
 
-const GB = 'gb_live_' + 'sv-BfihJyBgc8jYnqQe0hfk26kQVRIrpGdPhTBfZVDE'; // 43 chars after the prefix
+const GB = 'gb_live_' + 'Ab-' + 'c'.repeat(20) + '_' + 'D'.repeat(19); // synthetic, 43 chars after the prefix
 const GB2 = 'gb_live_' + 'Q'.repeat(20) + '_-' + 'z'.repeat(21);
 const AK = 'ak_testkey_1234567890';
 const AC = 'ac_test_' + 'A'.repeat(20) + '_-' + 'b'.repeat(21);
