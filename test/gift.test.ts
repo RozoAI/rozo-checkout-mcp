@@ -487,16 +487,70 @@ describe('errors', () => {
 });
 
 describe('defensive strip', () => {
-  it('removes code, pin and delivery keys at any depth and keeps everything else', async () => {
-    const leaky = { ...ready(BRANDS[0]!), code: 'XXXX-SECRET-CODE', pin: '1234', delivery: { code: 'Y', url: 'https://x' }, next_action: { type: 'open_owner_claim_page', url: 'https://gift.rozo.ai/claim-pk/x', pin: '9999' }, extra: [{ Code: 'Z', keep: 1 }] };
+  it('removes card material and delivery objects at any depth and keeps everything else', async () => {
+    const leaky = {
+      ...ready(BRANDS[0]!),
+      code: 'XXXX-SECRET-CODE', pin: '1234',
+      delivery: { code: 'Y', url: 'https://x' },
+      next_action: { type: 'open_owner_claim_page', url: 'https://gift.rozo.ai/claim-pk/x', pin: '9999' },
+      extra: [{ Code: 'ABCD-EFGH', PIN: '5555', keep: 1 }],
+      claim: { card: { code: 'CLAIM-CODE-1' }, status: 'ready' },
+      secret_bits: { redemption_code: 'R-1', card_code: 'C-1', claim_code: 'K-1', ack_token: 'T-1', secret: 'S-1', label: 'x' },
+    };
     const { fn } = fixed({ status: 200, json: leaky });
     const out = await call('gift_order_status', { order_id: BRANDS[0]!.orderId }, fn);
-    expect(out.raw).not.toContain('XXXX-SECRET-CODE');
-    expect(out.raw).not.toContain('9999');
-    expect(out.raw).not.toMatch(/"(code|pin|delivery|Code)"/);
+    for (const v of ['XXXX-SECRET-CODE', '1234"', '9999', 'ABCD-EFGH', '5555', 'CLAIM-CODE-1', 'R-1', 'C-1', 'K-1', 'T-1', 'S-1', '"Y"']) expect(out.raw).not.toContain(v);
+    expect(out.raw).not.toMatch(/"(pin|PIN|delivery|code|Code)"/);
     expect(out.payload.next_action).toEqual({ type: 'open_owner_claim_page', url: 'https://gift.rozo.ai/claim-pk/x' });
     expect(out.payload.extra).toEqual([{ keep: 1 }]);
+    expect(out.payload.claim).toEqual({ card: {}, status: 'ready' });
+    expect(out.payload.secret_bits).toEqual({ label: 'x' });
     expect(out.payload.payment_status).toBe('received');
-    expect(scrub({ a: { pin: 1, b: 2 } })).toEqual({ a: { b: 2 } });
+  });
+
+  it('keeps legitimate code fields: error codes, product and currency codes', () => {
+    expect(scrub({ error: { code: 'UNSUPPORTED_CHAIN' } })).toEqual({ error: { code: 'UNSUPPORTED_CHAIN' } });
+    expect(scrub({ error: 'INPUT_REQUIRED', fields: ['code'] })).toEqual({ error: 'INPUT_REQUIRED', fields: ['code'] });
+    expect(scrub({ product: { code: 'STEAM_US', name: 'Steam' } })).toEqual({ product: { code: 'STEAM_US', name: 'Steam' } });
+    expect(scrub({ items: [{ code: 'NETFLIX_US' }], currency: { code: 'USD' } })).toEqual({ items: [{ code: 'NETFLIX_US' }], currency: { code: 'USD' } });
+    expect(scrub({ card: { code: 'ABCD-EFGH', pin: '1234', brand: 'Steam' } })).toEqual({ card: { brand: 'Steam' } });
+    expect(scrub({ a: { delivery: { code: 'X', link: 'y' }, b: 2 } })).toEqual({ a: { b: 2 } });
+    expect(scrub({ claim: { code: 'X', status: 'ok' } })).toEqual({ claim: { status: 'ok' } });
+  });
+
+  it('a Router error with a nested code keeps it through the tool', async () => {
+    const { fn } = fixed({ status: 422, json: { error: 'UNSUPPORTED_SOURCE', allowed: { source: [{ chainId: '8453', tokenSymbol: 'USDC', code: 'BASE_USDC' }] } } });
+    const out = await call('gift_quote', { product_id: 'steam-usa', package_id: 'steam-usa<&>20', chainId: '1', tokenSymbol: 'DOGE' }, fn);
+    expect(out.payload.error.code).toBe('UNSUPPORTED_SOURCE');
+    expect(out.payload.allowed).toEqual({ source: [{ chainId: '8453', tokenSymbol: 'USDC', code: 'BASE_USDC' }] });
+  });
+
+  it('product codes in catalog responses pass through unchanged', async () => {
+    const body = { items: [{ ...catalogItem('steam-usa', 'Steam'), code: 'STEAM_US' }] };
+    const out = await call('gift_catalog_search', {}, fixed({ status: 200, json: body }).fn);
+    expect(out.payload).toEqual(body);
+  });
+});
+
+describe('web session token is refused by design', () => {
+  const JWS = 'eyJhbGciOiJFZERTQSJ9.eyJhdWQiOiJnaWZ0LWNhcmRzIn0.c2lnbmF0dXJl';
+  it('in the dedicated header: malformed, explained, no Router call', async () => {
+    const { fn, calls } = router();
+    for (const v of [JWS, `Bearer ${JWS}`]) {
+      const out = await call('gift_list_orders', {}, fn, { 'x-rozo-gift-buyer-token': v });
+      expect(out.payload.error.code).toBe('GIFT_CREDENTIAL_MALFORMED');
+      expect(out.payload.error.message).toMatch(/Only a delegation credential \(gb_live_\.\.\.\) works here/);
+      expect(out.payload.error.message).toMatch(/one single request and expires within 60 seconds/);
+      expect(out.raw).not.toContain(JWS);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('in Authorization: not a gift credential; buyer tools explain and make no call', async () => {
+    const { fn, calls } = router();
+    const out = await call('gift_quote', { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', chainId: '8453', tokenSymbol: 'USDC' }, fn, { authorization: `Bearer ${JWS}` });
+    expect(out.payload.error.code).toBe('GIFT_CREDENTIAL_REQUIRED');
+    expect(out.payload.error.message).toMatch(/web session token itself cannot be used here/);
+    expect(calls).toHaveLength(0);
   });
 });

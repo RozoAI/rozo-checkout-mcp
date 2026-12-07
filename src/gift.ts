@@ -21,8 +21,12 @@
  * stored, logged or echoed, and is sent only to the pinned Router origin.
  *
  * No tool here can claim or reveal a card code: codes appear only on the
- * owner's Passkey claim page. Results are also scrubbed of any code, pin or
- * delivery keys as a defence in depth.
+ * owner's Passkey claim page. Results are also scrubbed of card material
+ * (pin, card or claim codes, delivery objects; see scrub) as a defence in depth.
+ *
+ * The web-session EdDSA JWS is deliberately not accepted: it is minted by the
+ * Rozo backend for one request (method, path, body hash, idempotency key,
+ * one-time jti, at most 60 s), so an MCP connection cannot hold one.
  */
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -41,8 +45,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const PRODUCT_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 
-/** Keys that could carry card material; removed from every result at any depth. */
-const STRIPPED_KEYS = new Set(['code', 'pin', 'delivery', 'card_code', 'claim_code', 'redemption_code', 'ack_token', 'secret']);
+/** Keys that carry card material or secrets; removed from every result at any depth. */
+const SECRET_KEYS = new Set(['pin', 'card_code', 'claim_code', 'redemption_code', 'ack_token', 'secret']);
 
 export type GiftCredential = { state: 'ok'; value: string } | { state: 'missing' } | { state: 'malformed' };
 
@@ -81,17 +85,26 @@ function clean(v: unknown, max = 300): string {
 
 /**
  * Server JSON for the agent: field names and values unchanged, except that
- * card-material keys are dropped and credential-looking strings are masked.
+ * card material is dropped and credential-looking strings are masked.
+ *
+ * Dropped at any depth: the SECRET_KEYS and any `delivery` key. A key named
+ * `code` is dropped only next to a secret key (for example { code, pin }) or
+ * anywhere under a `claim` key; elsewhere (error codes, product or currency
+ * codes) it is kept.
  */
-export function scrub(v: unknown, depth = 0): unknown {
+export function scrub(v: unknown, depth = 0, underClaim = false): unknown {
   if (depth > 12) return null;
   if (typeof v === 'string') return /\b(?:gb|ac|ak)_[A-Za-z0-9_-]{4,}/.test(v) ? clean(v, 4096) : v;
-  if (Array.isArray(v)) return v.map((x) => scrub(x, depth + 1));
+  if (Array.isArray(v)) return v.map((x) => scrub(x, depth + 1, underClaim));
   if (v && typeof v === 'object') {
+    const entries = Object.entries(v as Record<string, unknown>);
+    const hasSecret = entries.some(([k]) => SECRET_KEYS.has(k.toLowerCase()));
     const out: Record<string, unknown> = {};
-    for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-      if (STRIPPED_KEYS.has(k.toLowerCase())) continue;
-      out[k] = scrub(x, depth + 1);
+    for (const [k, x] of entries) {
+      const key = k.toLowerCase();
+      if (SECRET_KEYS.has(key) || key === 'delivery') continue;
+      if (key === 'code' && (hasSecret || underClaim)) continue;
+      out[k] = scrub(x, depth + 1, underClaim || key === 'claim');
     }
     return out;
   }
@@ -116,10 +129,13 @@ function fail(code: string, message: string, extra: Record<string, unknown> = {}
 export const CREDENTIAL_REQUIRED =
   'This tool needs your Rozo gift buyer credential (gb_live_...). Sign in on the Rozo gift card web page, create an agent credential ' +
   '(delegation) from that signed-in session, then set it on this MCP connector as header "X-Rozo-Gift-Buyer-Token: gb_live_..." ' +
-  '(or "Authorization: Bearer gb_live_..."). It is shown once, can be revoked there at any time, and must never be pasted into the chat or a tool argument.';
-const MALFORMED =
+  '(or "Authorization: Bearer gb_live_..."). It is shown once, can be revoked there at any time, and must never be pasted into the chat or a tool argument. ' +
+  'The web session token itself cannot be used here: it is signed for one single request and expires within 60 seconds.';
+export const MALFORMED =
   'The gift buyer credential configured on this MCP connection is malformed (it starts with gb_live_ followed by 43 characters). ' +
-  'Ask the user to check the connector configuration. Never paste it into the chat.';
+  'Only a delegation credential (gb_live_...) works here: the Rozo web session token is signed for one single request and expires within ' +
+  '60 seconds, so it cannot be configured on an MCP connection. Ask the user to create a delegation credential and check the connector configuration. ' +
+  'Never paste it into the chat.';
 export const NOT_AVAILABLE =
   'Gift card purchase is not available yet (beta, by invitation). Nothing was quoted, ordered or paid.';
 

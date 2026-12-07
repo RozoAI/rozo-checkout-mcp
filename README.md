@@ -171,8 +171,10 @@ and the server instructions do not mention them. The Router API has its own swit
   plus a one-line summary. For `next_action.type == "pay"` the summary repeats only the server-returned
   payment instruction; for `open_owner_claim_page` it gives the URL and says only the original buyer can
   claim there with their Passkey.
-- No tool can claim or reveal a card code. Any `code`, `pin` or `delivery` key in a response is dropped
-  as a defence in depth.
+- No tool can claim or reveal a card code. As a defence in depth, responses lose any `pin`, `card_code`,
+  `claim_code`, `redemption_code`, `ack_token`, `secret` key and any `delivery` object at any depth, and a
+  `code` key next to one of those or under a `claim` key. Other `code` fields (error, product or currency
+  codes) are kept.
 - Buyer credential: a revocable delegation credential `gb_live_...`, created by the user from their signed-in
   Rozo gift web session. Set it on the connection, never in the chat or a tool argument:
 
@@ -181,6 +183,10 @@ and the server instructions do not mention them. The Router API has its own swit
     --header "X-Rozo-Gift-Buyer-Token: gb_live_..."
   ```
 
+  The delegation credential is the only buyer credential an MCP connection can hold, by design: the web
+  session token (EdDSA JWS) is minted by the Rozo backend for one request and expires within 60 seconds, so
+  it is refused without calling the Router (`GIFT_CREDENTIAL_MALFORMED` in `X-Rozo-Gift-Buyer-Token`;
+  in `Authorization` it is not read as a gift credential, so buyer tools answer `GIFT_CREDENTIAL_REQUIRED`).
   `Authorization: Bearer gb_live_...` also works; `ak_` (x402) and `ac_` (Agent Checkout) bearers keep going
   to their own tools. The credential is forwarded only to `https://apiserver.mpprouter.dev` as
   `Authorization: Bearer`, with redirects refused; it is never stored, logged or echoed. Without it the
