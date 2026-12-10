@@ -6,14 +6,14 @@
  * read it at request time (3 s timeout, 5 minute in-memory cache) and validate
  * every entry as untrusted plain text. SNAPSHOT below is only the fallback when
  * the fetch or validation fails; it mirrors services.json as of
- * SNAPSHOT_AS_OF (rozo-rescue-landing origin/main 9323567f7d4185cf1b612225a36e4324e31db8f8).
+ * SNAPSHOT_AS_OF (rozo-rescue-landing origin/main 1f5136e0ce1062d4318a41f317fe88e66a3a10e3).
  * Compare it with the live file: `npm run merchants:check` (README "Merchant directory sync").
  */
 import type { FetchLike } from './api';
 
 export const SERVICES_JSON_URL = 'https://checkout.rozo.ai/services.json';
 export const DIRECTORY_URL = 'https://checkout.rozo.ai/services';
-export const SNAPSHOT_AS_OF = '2026-11-30';
+export const SNAPSHOT_AS_OF = '2026-12-10';
 export const FETCH_TIMEOUT_MS = 3000;
 export const CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_ENTRIES = 200;
@@ -31,9 +31,10 @@ export interface Merchant {
 export const SNAPSHOT: readonly Merchant[] = [
   { slug: 'openrouter', name: 'OpenRouter', site: 'https://openrouter.ai', blurb: 'AI model gateway: one API for every LLM.', rails: ['coinbase'], category: 'Model provider', aliases: [] },
   { slug: 'venice', name: 'Venice AI', site: 'https://venice.ai', blurb: 'Private, uncensored AI. No logins, no tracking.', rails: ['coinbase'], category: 'Model provider', aliases: ['venice.ai'] },
-  { slug: 'fal', name: 'fal.ai', site: 'https://fal.ai', blurb: 'Generative media APIs: image, video, audio and 3D models.', rails: ['stripe'], category: 'Model provider', aliases: ['fal.ai'] },
-  { slug: 'commandcode', name: 'Command Code', site: 'https://commandcode.ai', blurb: 'The best coding agent for open models.', rails: ['stripe'], category: 'Model provider', aliases: ['commandcode.ai'] },
   { slug: 'porkbun', name: 'Porkbun', site: 'https://porkbun.com', blurb: 'Domain registrar: domains, hosting, SSL and email.', rails: ['coinbase'], category: null, aliases: ['porkbun.com'] },
+  { slug: 'commandcode', name: 'Command Code', site: 'https://commandcode.ai', blurb: 'The best coding agent for open models.', rails: ['stripe'], category: 'Model provider', aliases: ['commandcode.ai'] },
+  { slug: 'fal', name: 'fal.ai', site: 'https://fal.ai', blurb: 'Generative media APIs: image, video, audio and 3D models.', rails: ['stripe'], category: 'Model provider', aliases: ['fal.ai'] },
+  { slug: 'tatum', name: 'Tatum', site: 'https://tatum.io', blurb: 'Blockchain API platform: RPC nodes, data APIs and SDKs.', rails: ['stripe'], category: null, aliases: ['tatum.io'] },
   { slug: 'alchemy', name: 'Alchemy', site: 'https://www.alchemy.com', blurb: 'Web3 developer platform: RPC nodes, APIs and SDKs.', rails: ['stripe'], category: null, aliases: ['alchemy.com'] },
   { slug: 'quicknode', name: 'QuickNode', site: 'https://www.quicknode.com', blurb: 'Blockchain infrastructure: RPC nodes and APIs.', rails: ['coinbase'], category: null, aliases: [] },
   { slug: 'llmgateway', name: 'LLM Gateway', site: 'https://llmgateway.io', blurb: 'Open-source LLM API gateway with prepaid credits for 200+ models.', rails: ['stripe'], category: 'Model provider', aliases: ['llmgateway.io'] },
