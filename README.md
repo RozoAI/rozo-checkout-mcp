@@ -150,9 +150,11 @@ Upstream endpoints (identical request shapes to the CLI, all keyless):
 - `GET  https://intentapiv4.rozo.ai/functions/v1/payment-api/payments/<uuid>` (read-only)
 - `POST https://apiserver.mpprouter.dev/v1/x402/keys`, `/v1/x402/topup`, `/v1/x402/sign` (x402 tools, Bearer agent key)
 
-### Gift cards (beta, by invitation, off by default)
+### Gift cards in chat and MCP
 
-Six tools for buying approved gift cards (first products: US Netflix `netflix-usa` and US Steam `steam-usa`)
+Buyers can check regional availability for Netflix, Steam and GrabFood in [Rozo chat](https://rozo.ai/chat?beta=wallet). The order determines the supported payment assets.
+
+Six optional tools expose the gift catalog and delegated purchases
 through the MPP Router gift purchase API. They are registered only when the Worker variable
 `EXPOSE_GIFT_TOOLS` is `true` (or `1`); it is not set in `wrangler.toml`, so `tools/list` does not show them
 and the server instructions do not mention them. The Router API has its own switches and answers a plain

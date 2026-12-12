@@ -1,5 +1,5 @@
 /**
- * Gift card purchase tools (beta, by invitation, off by default):
+ * Gift card purchase tools (optional MCP tools, off by default):
  * gift_catalog_search, gift_product_detail, gift_quote, gift_create_order,
  * gift_order_status, gift_list_orders.
  *
@@ -163,7 +163,7 @@ export const MALFORMED =
   '60 seconds, so it cannot be configured on an MCP connection. Ask the user to create a delegation credential and check the connector configuration. ' +
   'Never paste it into the chat.';
 export const NOT_AVAILABLE =
-  'Gift card purchase is not available yet (beta, by invitation). Nothing was quoted, ordered or paid.';
+  'Gift purchases are unavailable through this MCP connection. Check availability in Rozo chat at https://rozo.ai/chat?beta=wallet.';
 
 const ERROR_MESSAGES: Record<string, string> = {
   UNAUTHENTICATED: 'The gift buyer credential is missing, invalid, expired or revoked. ' + CREDENTIAL_REQUIRED,
@@ -384,7 +384,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     {
       title: 'Search gift cards',
       description:
-        'Search approved gift card products (beta, by invitation; first products: US Netflix and US Steam). Read only. ' +
+        'Search the current gift catalog for Netflix, Steam or GrabFood by country. Read only. ' +
         'Works anonymously when the catalog is public; otherwise uses the buyer credential set on the MCP connection. ' +
         'purchase_status "buyable" means it can be quoted and ordered; "browse_only" means not purchasable now.',
       inputSchema: {
