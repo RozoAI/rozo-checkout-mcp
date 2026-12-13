@@ -1,3 +1,4 @@
+import { metadata, page, wantsPage } from './site';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { srcFromRequestUrl } from './attribution';
 import { buildServer } from './server';
@@ -97,6 +98,10 @@ export default {
     const { pathname } = new URL(request.url);
     if (request.method === 'OPTIONS') return withCors(new Response(null, { status: 204 }));
     if (pathname === '/healthz') return json({ ok: true, name: SERVER_NAME, version: VERSION });
+    if ((request.method === 'GET' || request.method === 'HEAD') &&
+        (pathname === '/tools' || ((pathname === '/' || pathname === '/mcp') && wantsPage(request)))) {
+      return page(request, handleMcp);
+    }
     if (pathname === '/mcp') {
       // Stateless server: no standalone SSE stream (GET) and no sessions to end (DELETE).
       if (request.method !== 'POST') {
@@ -110,13 +115,9 @@ export default {
       return handleMcp(request, fetch, env);
     }
     if (pathname === '/') {
-      return json({
-        name: SERVER_NAME,
-        version: VERSION,
-        mcp: '/mcp',
-        docs: 'https://github.com/RozoAI/rozo-checkout-mcp',
-        custody: 'none: this server never holds keys or funds',
-      });
+      const response = json(metadata);
+      response.headers.set('vary', 'Accept');
+      return response;
     }
     return json({ error: 'not_found' }, 404);
   },

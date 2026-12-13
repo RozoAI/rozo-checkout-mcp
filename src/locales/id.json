@@ -1,0 +1,19 @@
+{
+  "language": "🇮🇩 Bahasa Indonesia",
+  "headline": "Bayar dengan kripto melalui asisten AI.",
+  "intro": "Pilih OpenRouter, Venice.ai, atau Porkbun. Periksa jaringan, cek penawaran, lalu buat pesanan. Bayar dari dompet Anda dan pantau status pembayaran. ROZO tidak menyimpan kunci pribadi atau dana Anda.",
+  "connect": "Hubungkan",
+  "tools": "Alat",
+  "copy": "Salin",
+  "copied": "Disalin",
+  "setup": "Tambahkan URL ini sebagai server MCP jarak jauh di Claude, Cursor, atau Codex. Pilih Streamable HTTP lalu coba pertanyaan berikut.",
+  "examples": "Contoh pertanyaan",
+  "ask": "Bisakah saya membayar {service} dengan {asset}?",
+  "guide": "Panduan pembayaran OpenRouter",
+  "privacy": "Privasi",
+  "terms": "Ketentuan",
+  "read": "Hanya baca",
+  "write": "Tindakan",
+  "params": "Parameter",
+  "docs": "Dokumentasi"
+}

@@ -1,0 +1,41 @@
+* { box-sizing:border-box }
+body { margin:auto; padding:0 5vw; max-width:1220px; color:#151929; background:#fafbff; font:16px/1.55 system-ui,sans-serif; overflow-wrap:anywhere }
+header,footer,nav,.row,header a,summary { display:flex; align-items:center; gap:16px }
+header,.row { justify-content:space-between }
+header,footer { padding:24px 0 }
+header { border-bottom:1px solid #d9dfea }
+header a { font-weight:750; font-size:20px; gap:9px; color:inherit }
+a { color:#3734a7; text-decoration:none; font-weight:600 }
+a:hover { text-decoration:underline }
+select,button { font:inherit; font-size:14px; cursor:pointer; border:1px solid #d9dfea; padding:8px 12px; border-radius:10px; color:#262766; background:white }
+button:hover { background:#e8ecff }
+main { padding:clamp(36px,6vw,80px) 0 }
+.label,small,sup { font:600 14px ui-monospace,monospace; color:#4642b6 }
+section,.grid { display:grid; grid-template-columns:1fr 1fr; gap:16px }
+section { gap:6%; margin:18px 0 58px; align-items:center }
+h1 { font-size:clamp(38px,4.6vw,66px); line-height:1.06; letter-spacing:-.045em; margin:0 0 24px; text-wrap:balance }
+p { color:#48536a; margin:12px 0 24px; max-width:68ch }
+h2 { margin:0 0 18px; letter-spacing:-.025em }
+.cta { background:#3935ad; color:white; display:inline-block; border-radius:12px; padding:13px 21px }
+article { padding:clamp(20px,3vw,40px); background:linear-gradient(125deg,#e7e7ff,#e1f4ff); border:1px solid #cedafc; border-radius:24px }
+article .row { margin-bottom:20px; padding:12px }
+article a { font-size:14px }
+.row,details { background:white; border:1px solid #d9dfea; border-radius:16px; padding:18px; min-width:0 }
+button { flex:none }
+code { font:15px/1.5 ui-monospace,monospace }
+nav,footer { flex-wrap:wrap; gap:14px 28px; margin-top:24px }
+footer { border-top:1px solid #d9dfea; font-size:14px }
+details { margin-top:10px }
+summary { cursor:pointer }
+summary:before { content:'+'; color:#3734a7 }
+details[open] summary:before { content:'−' }
+small { margin-left:auto; flex:none }
+@media(max-width:820px) {
+  section,.grid { grid-template-columns:1fr; gap:18px }
+  section { margin-bottom:36px }
+  header a { font-size:16px }
+  select { max-width:38vw; padding:8px 4px }
+  .row,summary { gap:8px }
+  code { font-size:13px }
+  small { font-size:11px }
+}

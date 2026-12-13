@@ -1,0 +1,19 @@
+{
+  "language": "🇺🇸 English",
+  "headline": "Pay with crypto from your AI assistant.",
+  "intro": "Choose a service like OpenRouter, Venice.ai or Porkbun. Check supported networks, get an invoice quote, then create an order. Pay from your wallet and track settlement. ROZO never holds your keys or funds.",
+  "connect": "Connect",
+  "tools": "Tools",
+  "copy": "Copy",
+  "copied": "Copied",
+  "setup": "Add this URL as a remote MCP server in Claude, Cursor or Codex. Choose Streamable HTTP, then try a question below.",
+  "examples": "Try asking",
+  "ask": "Can I pay {service} with {asset}?",
+  "guide": "OpenRouter payment guide",
+  "privacy": "Privacy",
+  "terms": "Terms",
+  "read": "Read only",
+  "write": "Action",
+  "params": "Parameters",
+  "docs": "Documentation"
+}

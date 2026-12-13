@@ -1,0 +1,11 @@
+# ROZO Checkout
+> Find payment options for OpenRouter, Venice.ai and Porkbun, quote an invoice and track settlement. Users pay from their own wallets.
+
+- [Product](https://checkout.rozo.ai/)
+- [Tool directory and parameters](https://mcp.rozo.ai/tools)
+- [Streamable HTTP endpoint](https://mcp.rozo.ai/mcp) (POST JSON-RPC, use tools/list for current schemas)
+- [MCP documentation](https://github.com/RozoAI/rozo-checkout-mcp)
+- [CLI and agent skill](https://github.com/RozoAI/rozo-checkout-skill)
+- [OpenRouter on BNB Chain](https://checkout.rozo.ai/blog/pay-openrouter-with-bnbchain)
+
+Check the live quote for supported routes, fees and expiry. Never ask for wallet secrets. Creating an order does not pay it.

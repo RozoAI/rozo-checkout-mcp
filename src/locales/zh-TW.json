@@ -1,0 +1,19 @@
+{
+  "language": "🇹🇼 繁體中文",
+  "headline": "用 AI 助手輕鬆支付加密貨幣",
+  "intro": "選擇 OpenRouter、Venice.ai 或 Porkbun，查詢支援的網路，取得帳單報價並建立訂單。用自己的錢包付款後，即可追蹤入帳狀態。ROZO 不保管你的私鑰或資金。",
+  "connect": "連線",
+  "tools": "工具",
+  "copy": "複製",
+  "copied": "已複製",
+  "setup": "在 Claude、Cursor 或 Codex 新增遠端 MCP 伺服器，輸入下方網址，選擇 Streamable HTTP，再試試以下問題。",
+  "examples": "試著問",
+  "ask": "可以用 {asset} 支付 {service} 嗎？",
+  "guide": "OpenRouter 付款教學",
+  "privacy": "隱私權政策",
+  "terms": "服務條款",
+  "read": "唯讀",
+  "write": "操作",
+  "params": "參數",
+  "docs": "文件"
+}
