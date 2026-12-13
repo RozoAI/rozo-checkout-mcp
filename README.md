@@ -488,3 +488,11 @@ places: `supabase secrets set ROZO_PROXY_SECRET_MCP` (rozo-intents-api) and
 `server.json` describes this server for the official MCP registry as `io.github.RozoAI/checkout`, with the
 remote `https://mcp.rozo.ai/mcp?src=registry`. Publishing under the `ai.rozo` namespace requires
 proving control of `rozo.ai` (DNS or HTTP verification with `mcp-publisher`).
+
+### Browser and machine discovery
+
+Open https://mcp.rozo.ai/ for setup and copyable examples. Browser GET requests
+accepting HTML also show these instructions at /mcp. Other GET requests to /mcp
+still return 405. Use POST /mcp for JSON-RPC and GET / with Accept: application/json
+for metadata. The /tools directory renders the public tools/list schema without
+request credentials or optional tool flags. See /llms.txt and /sitemap.xml.

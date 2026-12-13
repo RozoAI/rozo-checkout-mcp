@@ -1,0 +1,19 @@
+{
+  "language": "🇪🇸 Español",
+  "headline": "Paga con criptomonedas desde tu asistente de IA.",
+  "intro": "Elige OpenRouter, Venice.ai o Porkbun. Consulta las redes disponibles, pide una cotización y crea un pedido. Paga desde tu billetera y comprueba el estado del pago. ROZO nunca custodia tus claves ni tus fondos.",
+  "connect": "Conectar",
+  "tools": "Herramientas",
+  "copy": "Copiar",
+  "copied": "Copiado",
+  "setup": "Añade esta URL como servidor MCP remoto en Claude, Cursor o Codex. Elige Streamable HTTP y prueba las preguntas de abajo.",
+  "examples": "Preguntas de ejemplo",
+  "ask": "¿Puedo pagar {service} con {asset}?",
+  "guide": "Guía de pago de OpenRouter",
+  "privacy": "Privacidad",
+  "terms": "Términos",
+  "read": "Solo lectura",
+  "write": "Acción",
+  "params": "Parámetros",
+  "docs": "Documentación"
+}

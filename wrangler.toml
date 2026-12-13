@@ -10,3 +10,6 @@ workers_dev = true
 routes = [
   { pattern = "mcp.rozo.ai", custom_domain = true }
 ]
+
+[assets]
+directory = "./public"

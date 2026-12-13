@@ -1,0 +1,19 @@
+{
+  "language": "🇯🇵 日本語",
+  "headline": "AI アシスタントで暗号資産決済",
+  "intro": "OpenRouter、Venice.ai、Porkbun などを選び、対応ネットワークと見積もりを確認して注文を作成します。ご自身のウォレットで支払い、入金状況を確認できます。ROZO は秘密鍵や資金を預かりません。",
+  "connect": "接続",
+  "tools": "ツール",
+  "copy": "コピー",
+  "copied": "コピー済み",
+  "setup": "Claude、Cursor、Codex に以下の URL をリモート MCP サーバーとして追加し、Streamable HTTP を選択してください。",
+  "examples": "質問例",
+  "ask": "{service} の支払いに {asset} を使えますか？",
+  "guide": "OpenRouter 決済ガイド",
+  "privacy": "プライバシー",
+  "terms": "利用規約",
+  "read": "読み取り専用",
+  "write": "操作",
+  "params": "パラメータ",
+  "docs": "ドキュメント"
+}
