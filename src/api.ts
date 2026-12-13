@@ -109,7 +109,7 @@ export function makeApi(fetchFn: FetchLike) {
     quoteInvoice(url: string) {
       return request(fetchFn, 'POST', `${MPP_BASE}/quote-invoice`, { url });
     },
-    createInvoice(args: { url: string; chainId: string; tokenSymbol: string; quoteReceipt?: string | null; src: string; email?: string | null }) {
+    createInvoice(args: { url: string; chainId: string; tokenSymbol: string; quoteReceipt?: string | null; src: string; email?: string | null; refundAddress?: string | null }) {
       return request(fetchFn, 'POST', `${MPP_BASE}/create-invoice`, buildCreateInvoiceBody(args));
     },
     invoiceStatus(rozoPaymentId: string) {
@@ -145,6 +145,8 @@ export function buildCreateInvoiceBody(args: {
   src: string;
   /** Optional payer contact email, already normalized. Omitted when absent. */
   email?: string | null;
+  /** LTC, DOGE, BCH only: the payer's refund address on the coin's own chain, sent as refund_address. */
+  refundAddress?: string | null;
 }) {
   return {
     url: args.url,
@@ -152,5 +154,6 @@ export function buildCreateInvoiceBody(args: {
     ...(args.quoteReceipt ? { quoteReceipt: args.quoteReceipt } : {}),
     ...attributionFields(args.src),
     ...(args.email ? { email: args.email } : {}),
+    ...(args.refundAddress ? { refund_address: args.refundAddress } : {}),
   };
 }

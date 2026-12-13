@@ -368,9 +368,18 @@ describe('native coins and Arbitrum', () => {
     // On-chain BTC (public Beta, PR-12) is web only: named apart from Lightning, sent to its page.
     const btcNote = 'On-chain BTC (the Bitcoin network, Beta) is not available through this server either; the lightning chain id here is Bitcoin Lightning only. Send a payer who wants to pay on-chain to https://checkout.rozo.ai/btc-onchain.';
     expect(text).toContain(btcNote);
-    expect(rows.filter((r) => r.beta === true).map((r) => r.chainId)).toEqual([]);
+    // Only LTC, DOGE and BCH are labelled Beta (founder 2026-12-13), each OpenRouter only with a refund address.
+    expect(rows.filter((r) => r.beta === true).map((r) => r.chainId)).toEqual(['9001', '9003', '9004']);
+    for (const [id, sym, eta] of [['9001', 'LTC', 900], ['9003', 'DOGE', 600], ['9004', 'BCH', 3600]] as const) {
+      expect(by(id)).toMatchObject({ tokens: [sym], native: sym, decimals: { [sym]: 8 }, openRouterOnly: true, refundAddressRequired: true, etaSeconds: eta });
+    }
     expect(text).not.toMatch(/TRON[^.]{0,10}Beta/);
-    const stripped = text.replace(zecNote, '').replace(btcNote, '').replace(/"beta": (true|false)/g, '');
+    const stripped = text
+      .replace(zecNote, '')
+      .replace(btcNote, '')
+      .replace(/"beta": (true|false)/g, '')
+      .replace(/LTC on Litecoin[\s\S]*?are a Beta/g, '')
+      .replace(/LTC, DOGE and BCH \(Beta[^)]*\)/g, '');
     expect(stripped.toLowerCase()).not.toContain('beta');
     expect(rows.some((r) => r.tokens.includes('ZEC'))).toBe(false);
     expect(text).not.toMatch(/ZEC[^.]{0,20}\(Beta\)/);
@@ -494,6 +503,93 @@ describe('native coins and Arbitrum', () => {
     const p = JSON.parse(out.result.content[0].text);
     expect(p.deposit).toMatchObject({ chain: 'Arbitrum', decimals: 6, amountBaseUnits: '5060000', native: false, exactOut: false });
     expect(p.quoteExpiresAt).toBeUndefined();
+  });
+
+  const LTC_REFUND = 'ltc1qg82vm9tq0p2uwhvl4t4kpc4kl9sxs0sh5y6h2v';
+  const LTC_DEPOSIT = 'ltc1qdeposit0000000000000000000000000000000';
+  const pilotPayment = (extra: Record<string, unknown> = {}) =>
+    nativePayment({ source: { chainId: '9001', tokenSymbol: 'LTC', receiverAddress: LTC_DEPOSIT, amount: '0.01067307', amountReceived: null, txHash: null }, ...extra });
+  const PILOT_QUOTE = { supportedSources: { ...ALL_NATIVE, '9001': ['LTC'], '9003': ['DOGE'], '9004': ['BCH'] }, nativeMaxUsd: { '9001': { LTC: 500 } } };
+
+  it('quote_invoice lists LTC, DOGE and BCH only when the invoice lists them, with sourceMeta', async () => {
+    const none = await rpc('tools/call', { name: 'quote_invoice', arguments: { url: LINK } }, mockFetch({ quote: { supportedSources: ALL_NATIVE } }).fn);
+    const noneRows = JSON.parse(none.result.content[0].text).supportedSources as any[];
+    expect(noneRows.some((r) => ['9001', '9003', '9004'].includes(r.chainId))).toBe(false);
+    const meta = { 'LTC@9001': { eta_seconds: 900, refund_address_required: true, beta: true, address_single_use: true } };
+    const some = await rpc('tools/call', { name: 'quote_invoice', arguments: { url: LINK } }, mockFetch({ quote: { ...PILOT_QUOTE, sourceMeta: meta } }).fn);
+    const p = JSON.parse(some.result.content[0].text);
+    expect(p.supportedSources.find((r: any) => r.chainId === '9001')).toMatchObject({ tokens: ['LTC'], beta: true, refundAddressRequired: true });
+    expect(p.supportedSources.find((r: any) => r.chainId === '9004').tokens).toEqual(['BCH']);
+    expect(p.sourceMeta).toEqual(meta);
+  });
+
+  it('creates an LTC order with the refund address: refund_address sent, 8 decimals, single use', async () => {
+    const payment = pilotPayment();
+    const { fn, calls } = mockFetch({ quote: PILOT_QUOTE, payment });
+    const out = await rpc('tools/call', { name: 'create_deposit_order', arguments: { url: LINK, chainId: '9001', tokenSymbol: 'ltc', refundAddress: ` ${LTC_REFUND} ` } }, fn);
+    expect(out.result.isError).toBeFalsy();
+    const create = calls.find((c) => c.url === `${MPP_BASE}/create-invoice`)!;
+    expect(create.body.source).toEqual({ chainId: '9001', tokenSymbol: 'LTC' });
+    expect(create.body.refund_address).toBe(LTC_REFUND);
+    const p = JSON.parse(out.result.content[0].text);
+    expect(p.deposit).toMatchObject({
+      chain: 'Litecoin',
+      payTo: LTC_DEPOSIT,
+      decimals: 8,
+      amountBaseUnits: '1067307',
+      native: true,
+      exactOut: true,
+      beta: true,
+      refundAddress: LTC_REFUND,
+      addressSingleUse: true,
+      etaSeconds: 900,
+    });
+    expect(p.expiresAt).toBe(new Date(payment.quoteExpiresAt).toISOString());
+    expect(p.instructions.join(' ')).toContain(`returned to the refund address ${LTC_REFUND}`);
+    expect(p.instructions.join(' ')).toMatch(/single use/);
+  });
+
+  it('refuses LTC, DOGE and BCH without a usable refund address, before any network call', async () => {
+    for (const [chainId, tokenSymbol] of [['9001', 'LTC'], ['9003', 'DOGE'], ['9004', 'BCH']]) {
+      const { fn, calls } = mockFetch({ quote: PILOT_QUOTE });
+      const missing = await rpc('tools/call', { name: 'create_deposit_order', arguments: { url: LINK, chainId, tokenSymbol } }, fn);
+      expect(missing.result.isError, tokenSymbol).toBe(true);
+      expect(missing.result.content[0].text).toContain('REFUND_ADDRESS_REQUIRED');
+      const blank = await rpc('tools/call', { name: 'create_deposit_order', arguments: { url: LINK, chainId, tokenSymbol, refundAddress: '   ' } }, fn);
+      expect(blank.result.content[0].text).toContain('REFUND_ADDRESS_REQUIRED');
+      const junk = await rpc('tools/call', { name: 'create_deposit_order', arguments: { url: LINK, chainId, tokenSymbol, refundAddress: 'not an address!' } }, fn);
+      expect(junk.result.content[0].text).toContain('INVALID_REFUND_ADDRESS');
+      expect(calls, tokenSymbol).toHaveLength(0);
+    }
+  });
+
+  it('refuses a refund address on any other coin, and refuses a compromised one', async () => {
+    const { fn, calls } = mockFetch({ quote: PILOT_QUOTE });
+    const other = await rpc('tools/call', { name: 'create_deposit_order', arguments: { url: LINK, chainId: '900', tokenSymbol: 'SOL', refundAddress: LTC_REFUND } }, fn);
+    expect(other.result.content[0].text).toContain('REFUND_ADDRESS_NOT_APPLICABLE');
+    const bad = await rpc('tools/call', { name: 'create_deposit_order', arguments: { url: LINK, chainId: '9001', tokenSymbol: 'LTC', refundAddress: '0x5772FBe7a7817ef7F586215CA8b23b8dD22C8897' } }, fn);
+    expect(bad.result.content[0].text).toContain('BLACKLIST_HIT');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('refuses LTC when the invoice does not list it, and caps it at $500 whatever the quote says', async () => {
+    const notListed = mockFetch({ quote: { supportedSources: ALL_NATIVE } });
+    const a = await rpc('tools/call', { name: 'create_deposit_order', arguments: { url: LINK, chainId: '9001', tokenSymbol: 'LTC', refundAddress: LTC_REFUND } }, notListed.fn);
+    expect(a.result.content[0].text).toContain('NATIVE_NOT_OFFERED');
+    expect(notListed.calls.some((c) => c.url === `${MPP_BASE}/create-invoice`)).toBe(false);
+
+    const over = mockFetch({ quote: { ...PILOT_QUOTE, nativeMaxUsd: { '9003': { DOGE: 3500 } }, callerPays: '500.01', quote: { callerPays: '495.06' } } });
+    const b = await rpc('tools/call', { name: 'create_deposit_order', arguments: { url: LINK, chainId: '9003', tokenSymbol: 'DOGE', refundAddress: 'DH5yaieqoZN36fDVciNyRueRGvGLR3mr7L' } }, over.fn);
+    expect(b.result.content[0].text).toContain('NATIVE_OVER_LIMIT');
+    expect(over.calls.some((c) => c.url === `${MPP_BASE}/create-invoice`)).toBe(false);
+
+    const at = mockFetch({
+      quote: { ...PILOT_QUOTE, callerPays: '500', quote: { callerPays: '495.05' } },
+      payment: pilotPayment({ source: { chainId: '9004', tokenSymbol: 'BCH', receiverAddress: 'bitcoincash:qdeposit00000000000000000000000000000000', amount: '1.2' } }),
+    });
+    const c = await rpc('tools/call', { name: 'create_deposit_order', arguments: { url: LINK, chainId: '9004', tokenSymbol: 'BCH', refundAddress: 'bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a' } }, at.fn);
+    expect(c.result.isError).toBeFalsy();
+    expect(at.calls.find((x) => x.url === `${MPP_BASE}/create-invoice`)!.body.refund_address).toBe('bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a');
   });
 
   it('still rejects coins that are not sources (USDT on Base, ETH on Polygon)', async () => {

@@ -96,9 +96,23 @@ describe('payment_options', () => {
   });
 
   it('says false when no ROZO route matches', () => {
-    const out = paymentOptions({ merchant: or, coin: 'DOGE' });
+    const out = paymentOptions({ merchant: or, coin: 'XMR' });
     expect((out as any).canPayWithYourCoin).toBe(false);
     expect((out as any).yourRoutes).toEqual([]);
+  });
+
+  it('routes LTC, DOGE and BCH (Beta) for OpenRouter only, with the $500 cap and the refund address', () => {
+    for (const [coin, chain] of [['LTC', 'Litecoin'], ['DOGE', 'Dogecoin'], ['BCH', 'Bitcoin Cash']] as const) {
+      const out = paymentOptions({ merchant: or, coin, chain: coin.toLowerCase() });
+      expect((out as any).canPayWithYourCoin, coin).toBe(true);
+      expect((out as any).yourRoutes, coin).toEqual([`ROZO Checkout, ${coin} on ${chain} (Beta)`]);
+      const opt = out.options.find((o) => o.coin === coin)!;
+      expect(opt.maximumAmountUsd).toBe(500);
+      expect(opt.payerNeeds).toContain('refundAddress');
+    }
+    const porkbun = paymentOptions({ merchant: by('porkbun'), coin: 'DOGE' });
+    expect((porkbun as any).canPayWithYourCoin).toBe(false);
+    expect(porkbun.options.some((o) => ['LTC', 'DOGE', 'BCH'].includes(String(o.coin)))).toBe(false);
   });
 
   it('routes a Coinbase merchant: BTC over Lightning, no direct rows, no web-only pages', () => {

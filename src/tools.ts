@@ -21,6 +21,8 @@ import {
   isNativeSource,
   isSupportedSource,
   offeredSources,
+  refundAddressRequired,
+  NEAR_PILOT_MAX_USD,
   toBaseUnits,
   tokenDecimals,
 } from './coins';
@@ -185,10 +187,20 @@ function nativeMinUsd(quote: any, chainId: string, symbol: string): number {
   return Number.isFinite(v) && v > 0 ? v : (NATIVE_MIN_USD_FALLBACK[chainId] ?? 0);
 }
 
+const BETA_COINS_NOTE =
+  'LTC on Litecoin (chain id "9001"), DOGE on Dogecoin ("9003") and BCH on Bitcoin Cash ("9004") are a Beta, for OpenRouter invoices only. ' +
+  'create_deposit_order needs refundAddress: the payer\'s own address on that same coin\'s chain (for example a Litecoin address for LTC), never an exchange deposit address. ' +
+  'The order gives a single-use deposit address and an exact coin amount: send it once, before quoteExpiresAt, and never reuse the address. ' +
+  'If the conversion cannot complete, or part of the coin is not used, that coin is returned to refundAddress; ROZO holds no wallet for these coins. ' +
+  `Each order is capped at $${NEAR_PILOT_MAX_USD} including the service fee (up to ${capCreditsText(NEAR_PILOT_MAX_USD)}, about ${capInvoiceText(NEAR_PILOT_MAX_USD)} of invoice). ` +
+  'Typical arrival after sending: LTC about 15 minutes, DOGE about 10 minutes, BCH about 60 minutes.';
+
 const NATIVE_NOTE =
   'Native coins (ETH on Ethereum, Base, Arbitrum; BNB on BNB Chain; POL on Polygon; SOL on Solana) are exact-out like Lightning: ' +
   'the order states the exact coin amount, priced at the current rate plus an FX spread on top of the service fee, and that price holds only until quoteExpiresAt. ' +
   `Native ETH, BNB, SOL and POL take OpenRouter invoices of up to ${capCreditsText(NATIVE_MAX_USD)} (about ${capInvoiceText(NATIVE_MAX_USD)}; refused only above $${NATIVE_MAX_USD} of callerPays, service fee included, so such an invoice always fits; quote_invoice returns the live per-coin cap as nativeMaxUsdBySource). Native ETH on Ethereum needs at least $1, and a native coin is offered only when quote_invoice lists it for that invoice. ` +
+  BETA_COINS_NOTE +
+  ' ' +
   'ZEC on Zcash is not available through this server: send a payer holding ZEC to https://checkout.rozo.ai/zec. ' +
   'On-chain BTC (the Bitcoin network, Beta) is not available through this server either; the lightning chain id here is Bitcoin Lightning only. Send a payer who wants to pay on-chain to https://checkout.rozo.ai/btc-onchain.';
 
@@ -400,8 +412,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
       title: 'Supported coins',
       description:
         'Answers which cryptocurrencies and chains can pay an OpenRouter credit top-up or another AI service invoice through Rozo Checkout: ' +
-        'USDC and USDT on Ethereum, BNB Chain, Polygon, Arbitrum and Solana; USDC on Base and Stellar; native ETH (Ethereum, Base, Arbitrum), BNB, POL and SOL; BTC over Lightning; USDT and TRX on TRON, USDT on TON. ' +
-        'Returns each chain id, token symbol and token decimals (TRON and TON rows carry route "tron_ton_alpha", a beta flag and their fee wording), plus webOnlyRoutes: coins served only on checkout.rozo.ai pages. ' +
+        'USDC and USDT on Ethereum, BNB Chain, Polygon, Arbitrum and Solana; USDC on Base and Stellar; native ETH (Ethereum, Base, Arbitrum), BNB, POL and SOL; BTC over Lightning; USDT and TRX on TRON, USDT on TON; LTC, DOGE and BCH (Beta, OpenRouter invoices only). ' +
+        'Returns each chain id, token symbol and token decimals (TRON and TON rows carry route "tron_ton_alpha", a beta flag and their fee wording; LTC, DOGE and BCH rows carry beta, openRouterOnly, refundAddressRequired and etaSeconds), plus webOnlyRoutes: coins served only on checkout.rozo.ai pages. ' +
         'Static list, needs no payment link and makes no network call; quote_invoice reports which of these a specific invoice accepts. ' +
         NATIVE_NOTE +
         ' ' +
@@ -420,7 +432,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         'Answers what a specific OpenRouter top-up or other AI service invoice charges, whether it can still be paid through Rozo Checkout, and which coins can pay it. ' +
         'Takes the payment link URL and returns the merchant, invoice amount, callerPays (the total USD charged: invoice plus the Rozo service fee; also callerPaysAtomicUsdc in 6-decimal units), ' +
         'the breakdown original (invoice face value), serviceFee and feeBps (fee rate in basis points, 100 = 1%), the link expiry, payability and supportedSources: the coins THIS invoice can be paid with. ' +
-        'The exact amount to send in a given coin, which adds bridge and network fees, or the FX spread on a native coin, on top of callerPays, comes from create_deposit_order. Offer a native coin (ETH, BNB, POL, SOL) only when it appears in supportedSources. Creates nothing and moves no funds.',
+        'The exact amount to send in a given coin, which adds bridge and network fees, or the FX spread on a native coin, on top of callerPays, comes from create_deposit_order. Offer a native coin (ETH, BNB, POL, SOL, and the Beta LTC, DOGE, BCH) only when it appears in supportedSources. Creates nothing and moves no funds.',
       inputSchema: { url: linkUrlSchema },
       annotations: { title: 'Quote an AI service invoice', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -453,6 +465,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           nativeMaxUsd: liveNativeMaxUsd(quote, '8453', 'ETH') ?? NATIVE_MAX_USD,
           nativeMaxUsdPol: liveNativeMaxUsd(quote, '137', 'POL') ?? nativeMaxUsdFor('POL'),
           nativeMaxUsdBySource: quote?.nativeMaxUsd && typeof quote.nativeMaxUsd === 'object' ? quote.nativeMaxUsd : null,
+          // Per-coin facts from MPP Router (eta_seconds, refund_address_required, beta, address_single_use), as sent.
+          sourceMeta: quote?.sourceMeta && typeof quote.sourceMeta === 'object' ? quote.sourceMeta : null,
           next: p.payable ? 'Call create_deposit_order with this url and the coin you hold.' : null,
         });
       } catch (err) {
@@ -477,13 +491,22 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         chainId: z
           .enum(CHAIN_IDS)
           .describe(
-            'Source chain id from supported_coins: "1" Ethereum, "56" BNB Chain, "137" Polygon, "42161" Arbitrum, "900" Solana, "8453" Base, "1500" Stellar, "lightning", "728126428" TRON, "1600" TON.',
+            'Source chain id from supported_coins: "1" Ethereum, "56" BNB Chain, "137" Polygon, "42161" Arbitrum, "900" Solana, "8453" Base, "1500" Stellar, "lightning", "728126428" TRON, "1600" TON, "9001" Litecoin, "9003" Dogecoin, "9004" Bitcoin Cash.',
           ),
         tokenSymbol: z
           .string()
           .min(2)
           .max(8)
-          .describe('Token you will pay with: USDC, USDT, BTC (Lightning), the chain native coin ETH (1, 8453, 42161), BNB (56), POL (137), SOL (900), or USDT / TRX on TRON, USDT on TON.'),
+          .describe(
+            'Token you will pay with: USDC, USDT, BTC (Lightning), the chain native coin ETH (1, 8453, 42161), BNB (56), POL (137), SOL (900), LTC (9001), DOGE (9003), BCH (9004), or USDT / TRX on TRON, USDT on TON.',
+          ),
+        refundAddress: z
+          .string()
+          .max(128)
+          .optional()
+          .describe(
+            'Required for LTC, DOGE and BCH, refused for every other coin: the payer\'s own address on that coin\'s chain (Litecoin, Dogecoin or Bitcoin Cash). Any failed or unused coin is returned there. Ask the user for it; never invent one and never use an exchange deposit address.',
+          ),
         email: z
           .string()
           .max(320)
@@ -494,7 +517,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
       },
       annotations: { title: 'Create a deposit order', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    async ({ url, chainId, tokenSymbol, email: rawEmail }) => {
+    async ({ url, chainId, tokenSymbol, email: rawEmail, refundAddress: rawRefund }) => {
       try {
         const email = normalizeContactEmail(rawEmail);
         if (email === undefined) {
@@ -503,6 +526,28 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const token = tokenSymbol.trim().toUpperCase();
         if (!isSupportedSource(chainId, token)) {
           return fail('UNSUPPORTED_SOURCE', `${token} on ${chainName(chainId) ?? chainId} is not supported.`, { supportedSources: ALL_SOURCES });
+        }
+        // LTC, DOGE, BCH: the payer's refund address is mandatory (MPP Router verifies its checksum).
+        const needsRefund = refundAddressRequired(chainId, token);
+        const refundAddress = typeof rawRefund === 'string' ? rawRefund.trim() : '';
+        if (needsRefund) {
+          if (!refundAddress) {
+            return fail(
+              'REFUND_ADDRESS_REQUIRED',
+              `${token} on ${chainName(chainId)} needs refundAddress: the payer's own ${chainName(chainId)} address, where any failed or unused ${token} is returned. Ask the user for it; nothing was created.`,
+            );
+          }
+          if (!/^[A-Za-z0-9:]{20,128}$/.test(refundAddress)) {
+            return fail('INVALID_REFUND_ADDRESS', `refundAddress is not a ${chainName(chainId)} address. Nothing was created.`);
+          }
+          if (isBlacklisted(refundAddress)) {
+            return fail('BLACKLIST_HIT', 'refundAddress matches a known compromised address. Use another address of the payer. Nothing was created.');
+          }
+        } else if (refundAddress) {
+          return fail(
+            'REFUND_ADDRESS_NOT_APPLICABLE',
+            `refundAddress applies only to LTC, DOGE and BCH; ${token} on ${chainName(chainId) ?? chainId} takes none. Remove it and call again. Nothing was created.`,
+          );
         }
         const link = parseCoinbaseLink(url);
 
@@ -548,6 +593,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           quoteReceipt: typeof quote?.quoteReceipt === 'string' ? quote.quoteReceipt : null,
           src: ctx.src,
           email,
+          ...(needsRefund ? { refundAddress } : {}),
         });
         const rozoPaymentId = assertRozoPaymentId(created?.rozoPaymentId);
 
@@ -638,6 +684,9 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             amountBaseUnits,
             native,
             exactOut: native || lightning,
+            ...(needsRefund
+              ? { beta: true, refundAddress, addressSingleUse: true, etaSeconds: ALL_SOURCES.find((s) => s.chainId === chainId)?.etaSeconds ?? null }
+              : {}),
           },
           expiresAt: deadlineIso,
           ...(native ? { quoteExpiresAt: deadlineIso, priceLockedUntil: deadlineIso } : {}),
@@ -652,6 +701,11 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             native
               ? 'This is a native coin order: the coin amount includes the service fee plus an FX spread. Pay it from the chain native balance, not a wrapped token.'
               : 'The amount can exceed the invoice: it includes bridge and network fees.',
+            ...(needsRefund
+              ? [
+                  `Beta: this ${token} deposit address is single use. Send one payment only and never reuse it. If the conversion cannot complete, or part of the coin is not used, that ${token} is returned to the refund address ${refundAddress}. If you send from an exchange, make sure its withdrawal fee is not taken out of the amount.`,
+                ]
+              : []),
             'Then poll payment_status with rozoPaymentId. Never send a second time for the same order.',
             `If anything goes wrong, contact ROZO: ${SUPPORT.email}, X ${SUPPORT.x}, Discord ${SUPPORT.discord}.`,
           ],

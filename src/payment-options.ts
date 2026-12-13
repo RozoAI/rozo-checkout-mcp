@@ -71,6 +71,9 @@ const CHAIN_ALIASES: Readonly<Record<string, readonly string[]>> = {
   TON: ['toncoin', 'gram'],
   Bitcoin: ['btc', 'onchain', 'bitcoinonchain'],
   Zcash: ['zec'],
+  Litecoin: ['ltc'],
+  Dogecoin: ['doge'],
+  'Bitcoin Cash': ['bch', 'bitcoincash'],
   Arc: [],
   Celo: [],
 };
@@ -87,6 +90,8 @@ function rozoOptions(m: Merchant, amountUsd: number | undefined): PaymentOption[
   const invoice = amountUsd === undefined ? undefined : openrouter ? cents(amountUsd * (1 + OPENROUTER_CRYPTO_FEE_PCT / 100)) : amountUsd;
   const out: PaymentOption[] = [];
   for (const s of ALL_SOURCES) {
+    // LTC, DOGE and BCH pay OpenRouter invoices only.
+    if (s.openRouterOnly && !openrouter) continue;
     for (const coin of s.tokens) {
       const native = s.native === coin || (s.network === 'tron' && coin === 'TRX');
       const lightning = s.chainId === 'lightning';
@@ -96,7 +101,9 @@ function rozoOptions(m: Merchant, amountUsd: number | undefined): PaymentOption[
         method: `ROZO Checkout, ${coin} on ${s.chain}${s.beta ? ' (Beta)' : ''}`,
         chain: s.chain,
         coin,
-        payerNeeds: `${lightning ? 'A Bitcoin Lightning wallet' : `A wallet holding ${coin} on ${s.chain}`}.`,
+        payerNeeds:
+          `${lightning ? 'A Bitcoin Lightning wallet' : `A wallet holding ${coin} on ${s.chain}`}.` +
+          (s.refundAddressRequired ? ` Also the payer's own ${s.chain} address for refunds (refundAddress).` : ''),
         fee: {
           percent: ROZO_FEE_PCT,
           minimumUsd: minFee,
