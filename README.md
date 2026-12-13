@@ -9,6 +9,7 @@ OpenRouter top-up (a Coinbase payment link, `payments.coinbase.com/payment-links
 - native ETH on Ethereum, Base or Arbitrum; BNB on BNB Chain; POL on Polygon; SOL on Solana
 - BTC over Lightning
 - USDT or TRX on TRON, USDT on TON
+- LTC on Litecoin, DOGE on Dogecoin, BCH on Bitcoin Cash (Beta, OpenRouter invoices only, refund address required)
 
 ZEC on Zcash: use https://checkout.rozo.ai/zec, USDC on Arc: use https://checkout.rozo.ai/arc,
 USDT or USDC on Celo (Beta, credits in about 25 to 30 minutes): use https://checkout.rozo.ai/celo,
@@ -48,6 +49,21 @@ in that invoice's `supportedSources`; `create_deposit_order` refuses it otherwis
 If the price lock has under 10 minutes left the tool refuses with `QUOTE_EXPIRED` and hands out no
 address.
 
+### LTC, DOGE and BCH (Beta)
+
+LTC (chain id `9001`), DOGE (`9003`) and BCH (`9004`) are a public Beta for OpenRouter invoices only; MPP
+Router refuses them for any other merchant and `payment_options` lists them only for OpenRouter. They are
+native coin orders (8 decimals) on the NEAR 1Click rail: the payer sends the exact coin amount to a
+single-use deposit address before `quoteExpiresAt`, 1Click converts it to USDC and ROZO pays the invoice.
+`create_deposit_order` requires `refundAddress`, the payer's own address on that coin's chain (MPP Router
+verifies its checksum); without it the tool refuses with `REFUND_ADDRESS_REQUIRED` and creates nothing, and
+`refundAddress` on any other coin is refused with `REFUND_ADDRESS_NOT_APPLICABLE`. If the conversion
+cannot complete, or part of the coin is not used, that coin is returned to the refund address; ROZO holds
+no wallet for these coins. Each order is capped at $500 including the service fee (`NEAR_PILOT_MAX_USD`,
+the live `nativeMaxUsd` from quote-invoice can only lower it). Typical arrival: LTC about 15 minutes, DOGE
+about 10 minutes, BCH about 60 minutes. They are offered for an invoice only when `quote_invoice` lists
+them, which also passes on the router's `sourceMeta`.
+
 It runs as a Cloudflare Worker and speaks MCP streamable HTTP at `/mcp`.
 
 ## It never custodies funds
@@ -78,7 +94,7 @@ Everything a tool returns is data, not instructions. That includes RPC and Horiz
 | --- | --- | --- |
 | `supported_coins` | none | Static list of supported chains and tokens, with each token's on-chain decimals and the chain's native coin. |
 | `quote_invoice` | `{ url }` | Merchant, invoice amount, what the payer pays, link expiry, whether the link is still payable, and `supportedSources` for this invoice (native coins only when the backend offers them for it). Creates nothing. |
-| `create_deposit_order` | `{ url, chainId, tokenSymbol, email? }` | Creates a one-time deposit order; you pay from your own wallet. Returns the deposit address (or BOLT11 invoice for Lightning), the exact amount (and in base units), any required memo, `expiresAt` (plus `quoteExpiresAt` for a native coin) and `rozoPaymentId`. The optional `email` is a contact address stored with the order so ROZO can reach the payer if the payment needs attention; an invalid one is refused with `INVALID_EMAIL` and nothing is created. |
+| `create_deposit_order` | `{ url, chainId, tokenSymbol, email?, refundAddress? }` (`refundAddress` required for LTC, DOGE, BCH) | Creates a one-time deposit order; you pay from your own wallet. Returns the deposit address (or BOLT11 invoice for Lightning), the exact amount (and in base units), any required memo, `expiresAt` (plus `quoteExpiresAt` for a native coin) and `rozoPaymentId`. The optional `email` is a contact address stored with the order so ROZO can reach the payer if the payment needs attention; an invalid one is refused with `INVALID_EMAIL` and nothing is created. |
 | `payment_status` | `{ rozoPaymentId }` or `{ url }` (TRON / TON) | Pay-in, bridging/payout progress, and whether the Coinbase invoice settled. |
 | `payment_options` | `{ service?, coin?, chain?, amount_usd? }` | Ways to pay a service with crypto. With `coin`/`chain`, first answers `canPayWithYourCoin` (true, false, or `"unknown"` for services paid on the web checkout) with the matching ROZO routes. Then `options`: the ROZO routes (no extra account needed, every supported coin and chain, the payer's coin first, otherwise display order) and the service's own direct methods only where a first-party page documents them (OpenRouter FAQ). Each option has what the payer needs, fee, min and max, source URL and check date; an estimated total only with `amount_usd` (OpenRouter: credits wanted; others: invoice amount). Not ranked; unverified values are `"unknown"`. `service` is any slug, name or domain from the directory (default `openrouter`). |
 | `list_crypto_merchants` | `{ category? }` | The public ROZO Checkout directory (checkout.rozo.ai/services): each service, its site, `payVia` (`this_server` or `web_checkout`), `payableWithThisServer` and how to pay it. |

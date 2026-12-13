@@ -2,8 +2,9 @@
  * Sources this server accepts for create_deposit_order.
  *
  * Stablecoins mirror MPP Router STABLE_SOURCES; native coins mirror its
- * NATIVE_SOURCE_DEFS (ETH@1, ETH@8453, ETH@42161, BNB@56, POL@137, SOL@900),
- * which production payment-api lists in GET /payments/supported. Lightning is
+ * NATIVE_SOURCE_DEFS (ETH@1, ETH@8453, ETH@42161, BNB@56, POL@137, SOL@900,
+ * and the Beta NEAR 1Click coins LTC@9001, DOGE@9003, BCH@9004), which
+ * production payment-api lists in GET /payments/supported. Lightning is
  * carried locally because it lives outside the server's own SUPPORTED_SOURCE
  * payload. Web-only coins (ZEC on checkout.rozo.ai/zec, on-chain BTC on
  * checkout.rozo.ai/btc-onchain) are deliberately not listed here; see WEB_ONLY_ROUTES.
@@ -16,14 +17,34 @@
  * `decimals` is the on-chain precision per token, used to express the deposit
  * amount in base units (wei, lamports, stroops, ...).
  */
+/** The three NEAR 1Click Beta coins (LTC, DOGE, BCH). */
+export const NEAR_PILOT_ROWS: Readonly<Record<'LTC' | 'DOGE' | 'BCH', SourceRow>> = {
+  LTC: { chainId: '9001', chain: 'Litecoin', tokens: ['LTC'], native: 'LTC', decimals: { LTC: 8 }, beta: true, openRouterOnly: true, refundAddressRequired: true, etaSeconds: 900 },
+  DOGE: { chainId: '9003', chain: 'Dogecoin', tokens: ['DOGE'], native: 'DOGE', decimals: { DOGE: 8 }, beta: true, openRouterOnly: true, refundAddressRequired: true, etaSeconds: 600 },
+  BCH: { chainId: '9004', chain: 'Bitcoin Cash', tokens: ['BCH'], native: 'BCH', decimals: { BCH: 8 }, beta: true, openRouterOnly: true, refundAddressRequired: true, etaSeconds: 3600 },
+};
+
+/**
+ * Per-order cap (callerPays, service fee included) for LTC, DOGE and BCH: MPP Router NEAR_PILOT_MAX_USD and
+ * the rozo-intents-api cap for chains 9001 / 9003 / 9004 (founder 2026-12-13). Fallback only; the live
+ * quote-invoice nativeMaxUsd wins.
+ */
+export const NEAR_PILOT_MAX_USD = 500;
+
 export interface SourceRow {
   chainId: string;
   chain: string;
   tokens: readonly string[];
   native?: string;
   decimals?: Readonly<Record<string, number>>;
-  /** Public Beta label. No direct source carries it since TRON left Beta (founder 2026-12-04). */
+  /** Public Beta label. Carried by LTC, DOGE and BCH (founder 2026-12-13); TRON left Beta on 2026-12-04. */
   beta?: boolean;
+  /** Pays OpenRouter invoices only (MPP Router refuses it for any other merchant). */
+  openRouterOnly?: boolean;
+  /** create_deposit_order needs refundAddress, an address of the payer on this coin's own chain. */
+  refundAddressRequired?: boolean;
+  /** Typical arrival after the payment is sent, in seconds (display estimate, MPP Router sourceMeta eta_seconds). */
+  etaSeconds?: number;
   /** Set when the order goes through a dedicated route instead of create-invoice. */
   route?: 'tron_ton_alpha';
   /** tron_ton_alpha only: the router's network key. */
@@ -41,6 +62,11 @@ export const SUPPORTED_SOURCES: readonly SourceRow[] = [
   { chainId: '8453', chain: 'Base', tokens: ['USDC', 'ETH'], native: 'ETH', decimals: { USDC: 6, ETH: 18 } },
   { chainId: '1500', chain: 'Stellar', tokens: ['USDC'], decimals: { USDC: 7 } },
   { chainId: 'lightning', chain: 'Bitcoin Lightning', tokens: ['BTC'] },
+  // LTC, DOGE and BCH (public Beta, founder 2026-12-13, OpenRouter invoices only). Internal chain ids from
+  // rozo-intents-api shared/native-create-protocol.ts. The payer sends the coin to a single-use NEAR 1Click
+  // deposit address; 1Click swaps it to Base USDC and refunds any failed or unused coin to the payer's
+  // refundAddress (mandatory). Rozo holds no wallet for these coins. Cap NEAR_PILOT_MAX_USD.
+  ...(['LTC', 'DOGE', 'BCH'] as const).map((sym) => NEAR_PILOT_ROWS[sym]),
 ];
 
 /**
@@ -135,7 +161,16 @@ export const POL_MAX_USD = 3500;
 /** Fallback customer cap for the native coin tokenSymbol: the lower of the coin cap and the app cap, as the
  * backend does (nativeOrderUsdBounds). */
 export function nativeMaxUsdFor(tokenSymbol: string): number {
-  return tokenSymbol.toUpperCase() === 'POL' ? Math.min(POL_MAX_USD, NATIVE_MAX_USD) : NATIVE_MAX_USD;
+  const sym = tokenSymbol.toUpperCase();
+  if (sym === 'POL') return Math.min(POL_MAX_USD, NATIVE_MAX_USD);
+  if (sym === 'LTC' || sym === 'DOGE' || sym === 'BCH') return Math.min(NEAR_PILOT_MAX_USD, NATIVE_MAX_USD);
+  return NATIVE_MAX_USD;
+}
+
+/** True when an order for tokenSymbol on chainId must carry the payer's refund address (LTC, DOGE, BCH). */
+export function refundAddressRequired(chainId: string, tokenSymbol: string): boolean {
+  const r = row(chainId);
+  return Boolean(r?.refundAddressRequired && r.tokens.includes(tokenSymbol.toUpperCase()));
 }
 
 /** The live cap for one coin from a quote-invoice answer (`nativeMaxUsd: { chainId: { SYMBOL: usd } }`), or
@@ -145,9 +180,13 @@ export function liveNativeMaxUsd(quote: any, chainId: string, tokenSymbol: strin
   return Number.isFinite(v) && v > 0 ? v : null;
 }
 
-/** Cap to enforce for one coin: live from the quote when present, else the fallback constant. */
+/** Cap to enforce for one coin: live from the quote when present, else the fallback constant. A LTC, DOGE or
+ * BCH cap never exceeds NEAR_PILOT_MAX_USD, whatever the quote says. */
 export function effectiveNativeMaxUsd(quote: any, chainId: string, tokenSymbol: string): number {
-  return liveNativeMaxUsd(quote, chainId, tokenSymbol) ?? nativeMaxUsdFor(tokenSymbol);
+  const fallback = nativeMaxUsdFor(tokenSymbol);
+  const live = liveNativeMaxUsd(quote, chainId, tokenSymbol);
+  if (live === null) return fallback;
+  return refundAddressRequired(chainId, tokenSymbol) ? Math.min(live, fallback) : live;
 }
 
 /**
@@ -215,10 +254,11 @@ export function offeredSources(quoteSupported: unknown): SourceRow[] {
     const tokens = (quoteSupported as Record<string, unknown>)[chainId];
     return Array.isArray(tokens) && tokens.some((t) => typeof t === 'string' && t.toUpperCase() === symbol);
   };
+  // A row left with no token (LTC, DOGE, BCH: native only) is dropped.
   return SUPPORTED_SOURCES.map((r) => {
     const tokens = r.tokens.filter((t) => t !== r.native || listed(r.chainId, t));
     const out: SourceRow = { ...r, tokens };
     if (r.native && !tokens.includes(r.native)) delete out.native;
     return out;
-  });
+  }).filter((r) => r.tokens.length > 0);
 }
