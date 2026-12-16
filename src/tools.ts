@@ -177,6 +177,49 @@ function moneyDetected(source: any, status: unknown): boolean {
   );
 }
 
+/**
+ * Money that reached an order without settling it: amountMismatch (under or over paid) or paymentHold (late, held, or
+ * mixed coins), including on-chain BTC and ZEC custody and expired orders (2026-12-16: order 68ac4f84 read "expired
+ * unfunded" here although the customer's BTC had arrived).
+ */
+function unsettledPayin(payment: any): { kind: 'underpaid' | 'overpaid' | 'late' | 'held'; expected: string | null; received: string | null; remaining: string | null; excess: string | null; currency: string | null; canTopUp: boolean } | null {
+  const m = payment?.amountMismatch;
+  const none = { expected: null, received: null, remaining: null, excess: null, currency: null, canTopUp: false };
+  if (m && typeof m === 'object' && (m.direction === 'underpay' || m.direction === 'overpay')) {
+    return {
+      kind: m.direction === 'underpay' ? 'underpaid' : 'overpaid',
+      expected: str(m.expectedAmount),
+      received: str(m.receivedAmount),
+      remaining: str(m.remainingAmount),
+      excess: str(m.excessAmount),
+      currency: str(m.currency),
+      canTopUp: m.direction === 'underpay' && m.canTopUp === true,
+    };
+  }
+  const h = payment?.paymentHold;
+  if (h && typeof h === 'object') return { kind: h.kind === 'late_payin' ? 'late' : 'held', ...none };
+  for (const b of [payment?.source?.btc, payment?.source?.zec]) {
+    const got = Number(b?.receivedSat ?? b?.receivedZat ?? 0);
+    if (got > 0 && ['underpaid', 'late_review', 'manual_review'].includes(b?.payinState)) return { kind: b.payinState === 'late_review' ? 'late' : 'held', ...none };
+  }
+  return null;
+}
+
+const HANDLED = 'The money is not lost. The ROZO team handles it, usually within 24 hours. Do NOT pay again and do not create a new order for this bill.';
+
+function unsettledGuidance(u: NonNullable<ReturnType<typeof unsettledPayin>>): string {
+  const unit = u.currency ?? '';
+  if (u.kind === 'underpaid') {
+    const facts = `Underpaid: received ${u.received} of ${u.expected} ${unit}, ${u.remaining} ${unit} missing.`;
+    return u.canTopUp
+      ? `${facts} While the order is open, sending exactly the missing amount to the same address, network and token completes it. Otherwise: ${HANDLED}`
+      : `${facts} Sending the difference now would not complete it automatically. ${HANDLED}`;
+  }
+  if (u.kind === 'overpaid') return `Overpaid: received ${u.received} of ${u.expected} ${unit}, ${u.excess} ${unit} extra. ${HANDLED}`;
+  if (u.kind === 'late') return `The payment arrived after the order's time limit. ${HANDLED}`;
+  return `The payment arrived and a person needs to check it. ${HANDLED}`;
+}
+
 function isOffered(offered: readonly { chainId: string; tokens: readonly string[] }[], chainId: string, token: string): boolean {
   return Boolean(offered.find((s) => s.chainId === chainId)?.tokens.includes(token));
 }
@@ -603,7 +646,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const status = str(payment?.status);
         const base = { rozoPaymentId, reused: Boolean(created?.reused), support: SUPPORT };
 
-        if (moneyDetected(source, status)) {
+        if (moneyDetected(source, status) || unsettledPayin(payment)) {
           return fail('ORDER_ALREADY_FUNDED', 'This link already has a funded or in-flight Rozo order. Do NOT pay again; check payment_status.', base);
         }
         if (status !== 'payment_unpaid') {
@@ -743,7 +786,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         }
         const source = payment?.source ?? {};
         const status = str(payment?.status);
-        const funded = moneyDetected(source, status);
+        const unsettled = unsettledPayin(payment);
+        const funded = unsettled !== null || moneyDetected(source, status);
         const settled = router?.coinbase?.settled === true;
         return ok({
           rozoPaymentId: id,
@@ -765,10 +809,15 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             confirmedAt: str(source.confirmedAt),
             senderAddressMasked: mask(source.senderAddress),
           },
+          ...(unsettled ? { unsettledPayin: unsettled } : {}),
           payout: { txHash: str(payment?.destination?.txHash, 200), confirmedAt: str(payment?.destination?.confirmedAt) },
           support: SUPPORT,
           guidance: settled
-            ? 'Done: the Coinbase invoice is settled.'
+            ? unsettled
+              ? 'Done: the Coinbase invoice is settled. Nothing more to send, although this order itself received a different amount.'
+              : 'Done: the Coinbase invoice is settled.'
+            : unsettled
+              ? unsettledGuidance(unsettled)
             : funded
               ? 'Funds detected. Do NOT pay again; poll again in about 10 seconds.'
               : status === 'payment_expired'

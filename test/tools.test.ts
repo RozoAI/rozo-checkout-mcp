@@ -303,6 +303,52 @@ describe('supported_coins and payment_status', () => {
   });
 });
 
+describe('money that did not settle the order (2026-12-16)', () => {
+  const PAST = new Date(Date.now() - 3600_000).toISOString();
+  const btc = { chainId: '9000', tokenSymbol: 'BTC', receiverAddress: 'bc1qdeposit', amount: '0.00035501', amountReceived: null, txHash: null };
+  const under = { direction: 'underpay', expectedAmount: '0.00035501', receivedAmount: '0.00032875', remainingAmount: '0.00002626', currency: 'BTC', canTopUp: false };
+  const status = async (payment: any) =>
+    JSON.parse((await rpc('tools/call', { name: 'payment_status', arguments: { rozoPaymentId: ID } }, mockFetch({ payment }).fn)).result.content[0].text);
+
+  it('an expired underpaid BTC order is money received, never "expired unfunded"', async () => {
+    const p = await status({ status: 'payment_expired', expiresAt: PAST, source: btc, amountMismatch: under });
+    expect(p).toMatchObject({ moneyDetected: true, unsettledPayin: { kind: 'underpaid', remaining: '0.00002626', canTopUp: false } });
+    expect(p.guidance).toMatch(/received 0\.00032875 of 0\.00035501 BTC, 0\.00002626 BTC missing.*within 24 hours.*Do NOT pay again and do not create a new order/s);
+    expect(p.guidance).not.toMatch(/unfunded|create a fresh/i);
+  });
+  it('an open stablecoin order says the difference completes it', async () => {
+    const p = await status({ status: 'payment_unpaid', expiresAt: PAST, source: { chainId: '8453', tokenSymbol: 'USDC' }, amountMismatch: { ...under, currency: 'USDC', canTopUp: true } });
+    expect(p.guidance).toMatch(/exactly the missing amount to the same address, network and token/);
+  });
+  it('overpaid, late, held and custody-only states all say do not pay again', async () => {
+    const over = { direction: 'overpay', expectedAmount: '5', receivedAmount: '6', excessAmount: '1', currency: 'USDT' };
+    for (const [extra, kind] of [
+      [{ amountMismatch: over }, 'overpaid'],
+      [{ paymentHold: { kind: 'late_payin' } }, 'late'],
+      [{ paymentHold: { kind: 'mixed_tokens' } }, 'held'],
+      [{ source: { ...btc, btc: { payinState: 'late_review', receivedSat: '35501' } } }, 'late'],
+    ] as const) {
+      const p = await status({ status: 'payment_expired', expiresAt: PAST, source: btc, ...extra });
+      expect(p.moneyDetected, kind).toBe(true);
+      expect(p.unsettledPayin.kind).toBe(kind);
+      expect(p.guidance).toContain('Do NOT pay again');
+    }
+  });
+  it('an expired order nobody paid still says so', async () => {
+    const p = await status({ status: 'payment_expired', expiresAt: PAST, source: btc });
+    expect(p.moneyDetected).toBe(false);
+    expect(p.guidance).toContain('Expired unfunded');
+  });
+  it('create_deposit_order withholds the address when the reused order already holds money', async () => {
+    const { fn } = mockFetch({
+      payment: { status: 'payment_unpaid', expiresAt: new Date(Date.now() + 3600_000).toISOString(), source: { chainId: '900', tokenSymbol: 'USDT', receiverAddress: DEPOSIT, amount: '5.12' }, amountMismatch: { ...under, currency: 'USDT' } },
+    });
+    const out = await rpc('tools/call', { name: 'create_deposit_order', arguments: { url: LINK, chainId: '900', tokenSymbol: 'USDT' } }, fn);
+    expect(out.result.content[0].text).toContain('ORDER_ALREADY_FUNDED');
+    expect(out.result.content[0].text).not.toContain(DEPOSIT);
+  });
+});
+
 describe('worker routes', () => {
   it('serves /healthz with the version and rejects GET /mcp', async () => {
     const worker = (await import('../src/index')).default;
