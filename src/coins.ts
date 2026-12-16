@@ -86,7 +86,7 @@ export const ALPHA_SOURCES: readonly SourceRow[] = [
 export const ALL_SOURCES: readonly SourceRow[] = [...SUPPORTED_SOURCES, ...ALPHA_SOURCES];
 
 /**
- * Coins checkout.rozo.ai serves on its own pages that this server cannot
+ * Coins checkout.rozo.ai serves on its own pages, or ROZO chat takes, that this server cannot
  * create orders for. Send a payer holding one of these to the page.
  */
 export const WEB_ONLY_ROUTES: readonly { name: string; chain: string; tokens: readonly string[]; url: string; beta?: boolean }[] = [
@@ -108,6 +108,9 @@ export const WEB_ONLY_ROUTES: readonly { name: string; chain: string; tokens: re
   // only (ALPHA_TOKENS.ton). The name avoids the literal "TON (Beta)" because
   // USDT on TON carries no Beta label.
   { name: "Gram (TON, Toncoin), the TON network's own coin", chain: 'TON', tokens: ['TON'], url: 'https://checkout.rozo.ai/ton', beta: true },
+  // Native XLM (Beta, public 2026-12-16): ROZO chat only, for OpenRouter bills and gift cards.
+  // Shared address plus a required text memo; this server does not create XLM orders.
+  { name: 'XLM on Stellar, in ROZO chat only (text memo required, up to $500 per order, daily limit)', chain: 'Stellar', tokens: ['XLM'], url: 'https://rozo.ai/chat', beta: true },
 ];
 
 /** The tron-ton-alpha row for chainId, if any. */

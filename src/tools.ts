@@ -253,7 +253,7 @@ const TRON_TON_NOTE =
   'TRON charges 1% with a $0.30 minimum; TON charges 1%; the exact fees come with the order. These orders have no rozoPaymentId: check them with payment_status and the payment link url. ' +
   'Availability can change; quote_invoice reports whether TRON and TON are open for a given invoice.';
 
-const WEB_ONLY_NOTE = 'webOnlyRoutes lists coins checkout.rozo.ai accepts on its own pages that this server cannot create orders for: send a payer holding one of them to that page.';
+const WEB_ONLY_NOTE = 'webOnlyRoutes lists coins that checkout.rozo.ai (on its own pages) or ROZO chat accepts and this server cannot create orders for: send a payer holding one of them to that page.';
 
 /** Fetch the alpha capability, retrying once: the router answers from a short per-instance cache. */
 async function readAlphaCapability(api: Api): Promise<{ checked: boolean; pairs: { network: AlphaNetwork; token: string }[] }> {
