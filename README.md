@@ -15,6 +15,7 @@ ZEC on Zcash: use https://checkout.rozo.ai/zec, USDC on Arc: use https://checkou
 USDT or USDC on Celo (Beta, credits in about 25 to 30 minutes): use https://checkout.rozo.ai/celo,
 Gram (TON, Toncoin), the TON network's own coin, as a Beta: use https://checkout.rozo.ai/ton, and
 on-chain BTC (the Bitcoin network, Beta; not Lightning): use https://checkout.rozo.ai/btc-onchain;
+native XLM on Stellar (Beta, text memo required): use https://rozo.ai/chat;
 this server does not create those orders (`supported_coins` lists them under `webOnlyRoutes`).
 
 ### TRON and TON
@@ -168,7 +169,7 @@ Upstream endpoints (identical request shapes to the CLI, all keyless):
 
 ### Gift cards in chat and MCP
 
-Buyers can check regional availability for Netflix, Steam and GrabFood in [Rozo chat](https://rozo.ai/chat?beta=wallet). The order determines the supported payment assets.
+Buyers can check regional availability for Netflix, Steam and GrabFood in [Rozo chat](https://rozo.ai/chat). The order determines the supported payment assets.
 
 Six optional tools expose the gift catalog and delegated purchases
 through the MPP Router gift purchase API. They are registered only when the Worker variable
