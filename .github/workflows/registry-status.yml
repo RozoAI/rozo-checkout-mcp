@@ -26,9 +26,14 @@ jobs:
     steps:
       - name: Install mcp-publisher
         run: |
-          curl -sL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/').tar.gz" | tar xz mcp-publisher
-          sudo mv mcp-publisher /usr/local/bin/
-          mcp-publisher --version
+          set -euo pipefail
+          dest=$(mktemp -d "$RUNNER_TEMP/cli.XXXXXXXX")
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$dest/cli.tar.gz" https://github.com/modelcontextprotocol/registry/releases/download/v1.8.26/mcp-publisher_linux_amd64.tar.gz
+          echo "0236fbded8db89b856ac1497158895350e29343e57d6106647ee30cd570af2e6  $dest/cli.tar.gz" | sha256sum --check -
+          tar -xzf "$dest/cli.tar.gz" -C "$dest" mcp-publisher
+          chmod +x "$dest/mcp-publisher"
+          echo "$dest" >> "$GITHUB_PATH"
+          "$dest/mcp-publisher" --version
       - name: Login (GitHub OIDC, namespace io.github.rozoai)
         run: mcp-publisher login github-oidc
       - name: Update status
