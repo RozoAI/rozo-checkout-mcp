@@ -216,7 +216,7 @@ function isBounced(status: unknown): boolean {
 
 const BOUNCED_GUIDANCE =
   'Your payment was received but this order could not be completed automatically. Do NOT pay again and do not create a new order for this bill. ' +
-  'It is being handled: you will get either your top-up or a refund. ' +
+  'It is being handled by the ROZO team. ' +
   `If it is not resolved within 1 hour, contact ROZO support and quote the order id (rozoPaymentId): ${SUPPORT.email}, X ${SUPPORT.x}, Discord ${SUPPORT.discord}. ` +
   'You may poll again in about 5 minutes.';
 
@@ -825,7 +825,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             confirmedAt: str(source.confirmedAt),
             senderAddressMasked: mask(source.senderAddress),
           },
-          ...(unsettled ? { unsettledPayin: unsettled } : {}),
+          // A bounced order is closed upstream: never advertise a top-up for it.
+          ...(unsettled ? { unsettledPayin: bounced ? { ...unsettled, canTopUp: false } : unsettled } : {}),
           payout: { txHash: str(payment?.destination?.txHash, 200), confirmedAt: str(payment?.destination?.confirmedAt) },
           support: SUPPORT,
           guidance: settled

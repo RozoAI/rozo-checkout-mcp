@@ -363,7 +363,8 @@ describe('a bounced order is never "awaiting deposit" (2026-12-22)', () => {
     expect(p.guidance).not.toMatch(/unfunded|create a fresh|about 10 seconds/i);
     expect(p.guidance).toMatch(/not pay again/i);
     expect(p.guidance).toMatch(/received but this order could not be completed automatically/);
-    expect(p.guidance).toMatch(/top-up or a refund/);
+    expect(p.guidance).toMatch(/being handled by the ROZO team/);
+    expect(p.guidance).not.toMatch(/you will get/i);
     expect(p.guidance).toMatch(/within 1 hour, contact ROZO support and quote the order id/);
     expect(p.guidance).toContain(p.support.email);
   };
@@ -386,6 +387,7 @@ describe('a bounced order is never "awaiting deposit" (2026-12-22)', () => {
     expectBounced(p);
     expect(p.guidance).not.toMatch(/missing amount/);
     expect(p.unsettledPayin.kind).toBe('underpaid');
+    expect(p.unsettledPayin.canTopUp).toBe(false);
   });
   it('a settled invoice still reads done', async () => {
     const base = mockFetch({ payment: { ...bouncedOrder, source: ltc } });
