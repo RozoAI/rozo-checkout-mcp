@@ -349,6 +349,61 @@ describe('money that did not settle the order (2026-12-16)', () => {
   });
 });
 
+describe('a bounced order is never "awaiting deposit" (2026-12-22)', () => {
+  const FUTURE = new Date(Date.now() + 3600_000).toISOString();
+  const ltc = { chainId: '9001', tokenSymbol: 'LTC', receiverAddress: 'ltc1qdeposit', amount: '0.25', amountReceived: null, txHash: null };
+  // Shape of the real order: bounced, refund pending, nothing recorded on the source or the destination.
+  const bouncedOrder = { status: 'payment_bounced', refundStatus: 'pending', errorCode: 'payout_failed', bounceCode: 'internal_error', amountMismatch: null, paymentHold: null, expiresAt: FUTURE, destination: { txHash: null } };
+  const status = async (payment?: any) =>
+    JSON.parse((await rpc('tools/call', { name: 'payment_status', arguments: { rozoPaymentId: ID } }, mockFetch(payment ? { payment } : {}).fn)).result.content[0].text);
+  const expectBounced = (p: any) => {
+    expect(p.status).toBe('payment_bounced');
+    expect(p.moneyDetected).toBe(true);
+    expect(p.guidance).not.toMatch(/awaiting deposit/i);
+    expect(p.guidance).not.toMatch(/unfunded|create a fresh|about 10 seconds/i);
+    expect(p.guidance).toMatch(/not pay again/i);
+    expect(p.guidance).toMatch(/received but this order could not be completed automatically/);
+    expect(p.guidance).toMatch(/top-up or a refund/);
+    expect(p.guidance).toMatch(/within 1 hour, contact ROZO support and quote the order id/);
+    expect(p.guidance).toContain(p.support.email);
+  };
+
+  it('with no source txHash and no received amount', async () => {
+    const p = await status({ ...bouncedOrder, source: ltc });
+    expectBounced(p);
+    expect(p.payin.txHash).toBeNull();
+  });
+  it('with a source txHash', async () => {
+    const p = await status({ ...bouncedOrder, source: { ...ltc, txHash: 'abc123', amountReceived: '0.2499' } });
+    expectBounced(p);
+    expect(p.payin.txHash).toBe('abc123');
+  });
+  it('past its expiry it is still not "expired unfunded"', async () => {
+    expectBounced(await status({ ...bouncedOrder, expiresAt: new Date(Date.now() - 3600_000).toISOString(), source: ltc }));
+  });
+  it('with an underpay record it does not suggest sending the difference', async () => {
+    const p = await status({ ...bouncedOrder, source: ltc, amountMismatch: { direction: 'underpay', expectedAmount: '0.25', receivedAmount: '0.2499', remainingAmount: '0.0001', currency: 'LTC', canTopUp: true } });
+    expectBounced(p);
+    expect(p.guidance).not.toMatch(/missing amount/);
+    expect(p.unsettledPayin.kind).toBe('underpaid');
+  });
+  it('a settled invoice still reads done', async () => {
+    const base = mockFetch({ payment: { ...bouncedOrder, source: ltc } });
+    const fn = (async (url: string, init?: RequestInit) =>
+      String(url).startsWith(`${MPP_BASE}/invoice-status`)
+        ? new Response(JSON.stringify({ coinbase: { settled: true, status: 'COMPLETED' } }), { status: 200, headers: { 'content-type': 'application/json' } })
+        : base.fn(url, init)) as unknown as typeof fetch;
+    const p = JSON.parse((await rpc('tools/call', { name: 'payment_status', arguments: { rozoPaymentId: ID } }, fn)).result.content[0].text);
+    expect(p.guidance).toBe('Done: the Coinbase invoice is settled.');
+  });
+  it('an ordinary unpaid order still awaits its deposit', async () => {
+    const p = await status();
+    expect(p.status).toBe('payment_unpaid');
+    expect(p.moneyDetected).toBe(false);
+    expect(p.guidance).toBe('Awaiting deposit. Poll again in about 10 seconds.');
+  });
+});
+
 describe('worker routes', () => {
   it('serves /healthz with the version and rejects GET /mcp', async () => {
     const worker = (await import('../src/index')).default;
