@@ -205,6 +205,21 @@ function unsettledPayin(payment: any): { kind: 'underpaid' | 'overpaid' | 'late'
   return null;
 }
 
+/**
+ * Upstream ended the order after the payer's coins arrived without delivering it (for example a slightly short LTC
+ * payment). The record can carry no source txHash or received amount, so the status alone decides (2026-12-22: such
+ * an order read "Awaiting deposit" here, which invites a second payment).
+ */
+function isBounced(status: unknown): boolean {
+  return status === 'payment_bounced';
+}
+
+const BOUNCED_GUIDANCE =
+  'Your payment was received but this order could not be completed automatically. Do NOT pay again and do not create a new order for this bill. ' +
+  'It is being handled by the ROZO team. ' +
+  `If it is not resolved within 1 hour, contact ROZO support and quote the order id (rozoPaymentId): ${SUPPORT.email}, X ${SUPPORT.x}, Discord ${SUPPORT.discord}. ` +
+  'You may poll again in about 5 minutes.';
+
 const HANDLED = 'The money is not lost. The ROZO team handles it, usually within 24 hours. Do NOT pay again and do not create a new order for this bill.';
 
 function unsettledGuidance(u: NonNullable<ReturnType<typeof unsettledPayin>>): string {
@@ -787,7 +802,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const source = payment?.source ?? {};
         const status = str(payment?.status);
         const unsettled = unsettledPayin(payment);
-        const funded = unsettled !== null || moneyDetected(source, status);
+        const bounced = isBounced(status);
+        const funded = bounced || unsettled !== null || moneyDetected(source, status);
         const settled = router?.coinbase?.settled === true;
         return ok({
           rozoPaymentId: id,
@@ -809,13 +825,16 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             confirmedAt: str(source.confirmedAt),
             senderAddressMasked: mask(source.senderAddress),
           },
-          ...(unsettled ? { unsettledPayin: unsettled } : {}),
+          // A bounced order is closed upstream: never advertise a top-up for it.
+          ...(unsettled ? { unsettledPayin: bounced ? { ...unsettled, canTopUp: false } : unsettled } : {}),
           payout: { txHash: str(payment?.destination?.txHash, 200), confirmedAt: str(payment?.destination?.confirmedAt) },
           support: SUPPORT,
           guidance: settled
             ? unsettled
               ? 'Done: the Coinbase invoice is settled. Nothing more to send, although this order itself received a different amount.'
               : 'Done: the Coinbase invoice is settled.'
+            : bounced
+              ? BOUNCED_GUIDANCE
             : unsettled
               ? unsettledGuidance(unsettled)
             : funded
