@@ -113,6 +113,8 @@ describe('upi_create_checkout', () => {
       [502, 'upstream_error', 'UPSTREAM_ERROR'],
       [400, 'merchant_not_approved', 'UPI_REFUSED'],
       [500, 'server_error', 'HTTP_500'],
+      [400, 'constructor', 'UPI_REFUSED'],
+      [400, 'toString', 'UPI_REFUSED'],
     ];
     for (const [status, type, code] of cases) {
       const { fn } = mockFetch({ status, body: { error: { message: 'Upstream said no.', type, code: status } } });

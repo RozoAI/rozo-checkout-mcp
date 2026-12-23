@@ -9,8 +9,8 @@
  *           -> 201 { order_id, base_amount_minor, service_fee_minor,
  *                    charged_amount_minor, markup_bps, quote_expires_at, ... }
  *
- * That call is public and keyless. It reads the payment link, locks the price
- * and saves a DRAFT order. No money moves and nothing payable exists until the
+ * That call is public and keyless. It reads the payment link, quotes it and
+ * saves a DRAFT order (MuggleLink checks the price again at the pay step). No money moves and nothing payable exists until the
  * payer signs in and pays on the page. Amount limits, country tier and identity
  * rules are enforced there, at the pay step, so this tool never promises that
  * the page will accept the payment.
@@ -103,7 +103,7 @@ const KNOWN_REFUSALS: Readonly<Record<string, { code: string; message: string }>
 /** A non-201 prepare answer -> a tool error. Nothing was created that can be paid. */
 export function upiFailure(status: number, body: any): { code: string; message: string; reason: string | null } {
   const type = typeof body?.error?.type === 'string' ? body.error.type : '';
-  const known = KNOWN_REFUSALS[type] ?? (status === 429 ? KNOWN_REFUSALS.rate_limit_exceeded : undefined);
+  const known = (Object.hasOwn(KNOWN_REFUSALS, type) ? KNOWN_REFUSALS[type] : undefined) ?? (status === 429 ? KNOWN_REFUSALS.rate_limit_exceeded : undefined);
   const reason = clean(body?.error?.message, 240);
   if (known) return { ...known, reason };
   if (status >= 400 && status < 500) return { code: 'UPI_REFUSED', message: 'MuggleLink refused this payment link for UPI.', reason };
@@ -128,11 +128,12 @@ export function registerUpiTools(server: McpServer, ctx: UpiToolContext): void {
       title: 'Start a UPI checkout (India)',
       description:
         'Starts paying an OpenRouter top-up or another Coinbase payment link by UPI, for a payer in India. ' +
-        'Takes the payment link URL, has MuggleLink read the invoice and lock the price, and returns checkoutUrl: the mugglelink.com page where the payer signs in with an email code, enters billing details and approves the payment in their UPI app (processed by Razorpay). ' +
-        'Also returns the invoice amount, the service fee and the total in USD, and quoteExpiresAt. The page converts the total to INR at checkout. ' +
+        'Takes the payment link URL, has MuggleLink read the invoice and quote it, and returns checkoutUrl: the mugglelink.com page where the payer signs in with an email code, enters billing details and approves the payment in their UPI app (processed by Razorpay). ' +
+        'Also returns the invoice amount, the service fee and the total in USD as quoted now, and quoteExpiresAt. The checkout page shows the final amount, converted to INR, and that is the amount that counts. ' +
         UPI_SCOPE +
         'This server cannot sign in, enter details or pay for the user, and cannot read the order afterwards: the checkout page shows progress and the receipt. ' +
-        'Per-order and daily limits and identity checks apply on the page and it can refuse a payment; a refused or abandoned checkout charges nothing. ' +
+        'Per-order and daily limits and identity checks apply on the page and it can refuse before any payment is made; that charges nothing. ' +
+        'If the payer approved the payment in their UPI app and the page has not confirmed it yet, the invoice is NOT unpaid: do not pay again by any method; wait, then contact support. ' +
         'Saves an unpaid draft order only; moves no funds. Do not also call create_deposit_order for the same link: pay an invoice by one method only.',
       inputSchema: {
         url: z.string().describe('Coinbase payment link: https://payments.coinbase.com/payment-links/pl_... or .../payment-sessions/paymentSession_...'),
@@ -192,8 +193,9 @@ export function registerUpiTools(server: McpServer, ctx: UpiToolContext): void {
           notes: [
             UPI_SCOPE.trim(),
             'Whoever opens checkoutUrl first and signs in owns this order: give it only to the payer.',
-            'Limits and identity checks apply on the page; if it refuses, nothing is charged and the invoice can be paid with crypto through create_deposit_order instead.',
-            'Do not pay the same invoice twice: once the UPI payment is approved, do not create or fund a crypto order for this link.',
+            'The amounts here are the quote at this moment. The checkout page shows the final amount; if it differs, the page is right.',
+            'Limits and identity checks apply on the page. If it refuses BEFORE the payer approves anything in the UPI app, nothing is charged and the invoice can be paid with crypto through create_deposit_order instead.',
+            'Once the payer has approved the payment in the UPI app, never pay this invoice again by any method, even if the page is slow, shows an error or the receipt is late. Wait, then write to support with the orderId.',
             'This server cannot read the order after this point. For help, the payer writes to ' + SUPPORT.email + ' with the orderId.',
           ],
         });
