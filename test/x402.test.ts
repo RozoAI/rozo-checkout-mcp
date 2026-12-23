@@ -219,7 +219,7 @@ describe('x402_topup', () => {
     const a = await call('x402_topup', args, net.fn, KEY);
     expect(a.payload.deposit.amount).toBe('5');
     expect(a.payload.creditUsd).toBe('4.95');
-    expect(a.payload.instructions.join(' ')).toContain('minus a 1% fee. Top ups sent from Ethereum pay at least $0.10.');
+    expect(a.payload.instructions.join(' ')).toContain('minus a 1% fee (rounded down to the cent). Top ups sent from Ethereum pay at least $0.10.');
     // No figure from the API: null, never the amount paid.
     const none = mockFetch({ 'POST /topup': () => reply({ ok: true, paymentId: 'pay_2', deposit }) });
     expect((await call('x402_topup', args, none.fn, KEY)).payload.creditUsd).toBeNull();

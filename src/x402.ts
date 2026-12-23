@@ -61,7 +61,7 @@ export const TOPUP_STABLE_ONLY =
   'x402 top ups accept USDC and USDT only. Holding a native coin or sats? Use create_deposit_order / ROZO Checkout to top up OpenRouter instead.';
 export const TOPUP_MIN_USD = 5;
 /** The fee comes out of the amount paid. The credited figure itself always comes from the API (creditUsd). */
-export const TOPUP_FEE_NOTE = 'The balance is credited the amount you pay minus a 1% fee. Top ups sent from Ethereum pay at least $0.10.';
+export const TOPUP_FEE_NOTE = 'The balance is credited the amount you pay minus a 1% fee (rounded down to the cent). Top ups sent from Ethereum pay at least $0.10.';
 
 export const RETRYABLE_503 = new Set(['X402_RETRY', 'X402_PAYER_MODE_CHANGED', 'X402_LEDGER_UNAVAILABLE']);
 const DISABLED = 'x402 payer not enabled for this key right now; nothing was charged. Try again later, or email hi@rozo.ai with the masked key.';
