@@ -22,7 +22,7 @@ describe('MCP discovery', () => {
     const html = await (await worker.fetch(new Request('https://mcp.rozo.ai/tools'), {
       EXPOSE_X402_TOOLS: '1', EXPOSE_AGENT_CHECKOUT_TOOLS: '1', EXPOSE_GIFT_TOOLS: '1',
     })).text();
-    expect(html.match(/<details>/g)).toHaveLength(13);
+    expect(html.match(/<details>/g)).toHaveLength(14);
     expect(html).toContain('payment_status');
     expect(html).not.toMatch(/x402_sign|gift_catalog_search|agent_checkout_request_payment/);
   });

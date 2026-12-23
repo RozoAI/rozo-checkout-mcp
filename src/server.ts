@@ -5,6 +5,7 @@ import { registerX402Tools } from './x402';
 import { registerFundingTools } from './funding';
 import { registerAgentCheckoutTools, type AcCredential } from './agent-checkout';
 import { registerGiftTools, type GiftCredential } from './gift';
+import { registerUpiTools } from './upi';
 import type { ClientForward } from './client-ip';
 import { SERVER_NAME, VERSION } from './version';
 import { ORDER_CAP_USD, capCreditsText, capInvoiceText } from './coins';
@@ -30,6 +31,7 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
         (gift
           ? 'Gift cards (beta): gift_catalog_search -> gift_product_detail -> gift_quote -> show the payable quote and get the user\'s explicit confirmation -> gift_create_order (one new idempotency_key per confirmation, reused on retries) -> the user pays next_action.payment once -> gift_order_status. Card codes are claimed only by the original buyer on the claim page with their Passkey; no tool reveals them. The buyer credential is set on the connection, never as an argument. '
           : '') +
+        'UPI (payers in India only): upi_create_checkout takes the payment link and returns a mugglelink.com checkout page; the payer signs in and pays there by UPI. Use one method per invoice, never UPI and a deposit order together. ' +
         'Stellar wallet: funding_capabilities -> stellar_wallet_quote -> stellar_wallet_create_order -> the user follows deposit.amountPolicy and min/max bounds, paying once before payBefore (USDC or USDT, same deposit address on Base, Ethereum, Arbitrum, Polygon) -> stellar_wallet_order_status -> if asked, stellar_wallet_get_signing_request, the receiver wallet signs once, stellar_wallet_submit_signed. Fees come from the quote. Never ask for a secret key.',
     },
   );
@@ -37,6 +39,7 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
   if (x402) registerX402Tools(server, { fetchFn: opts.fetchFn, connectionKey: opts.agentKey ?? null });
   if (agentCheckout) registerAgentCheckoutTools(server, { fetchFn: opts.fetchFn, credential: opts.acCredential ?? { state: 'missing' } });
   if (gift) registerGiftTools(server, { fetchFn: opts.fetchFn, credential: opts.giftCredential ?? { state: 'missing' } });
+  registerUpiTools(server, { fetchFn: opts.fetchFn, src: opts.src, now: opts.now });
   registerFundingTools(server,{ fetchFn: opts.fetchFn, now: opts.now, forward: opts.forward ?? null });
   return server;
 }
