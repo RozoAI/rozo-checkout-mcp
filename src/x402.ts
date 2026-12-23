@@ -60,6 +60,8 @@ const NON_STABLE_TOKENS = new Set(['ETH', 'BNB', 'SOL', 'POL', 'MATIC', 'XLM', '
 export const TOPUP_STABLE_ONLY =
   'x402 top ups accept USDC and USDT only. Holding a native coin or sats? Use create_deposit_order / ROZO Checkout to top up OpenRouter instead.';
 export const TOPUP_MIN_USD = 5;
+/** The fee comes out of the amount paid. The credited figure itself always comes from the API (creditUsd). */
+export const TOPUP_FEE_NOTE = 'The balance is credited the amount you pay minus the fee: 1%, rounded down to the cent. Top ups sent from Ethereum pay at least $0.10.';
 
 export const RETRYABLE_503 = new Set(['X402_RETRY', 'X402_PAYER_MODE_CHANGED', 'X402_LEDGER_UNAVAILABLE']);
 const DISABLED = 'x402 payer not enabled for this key right now; nothing was charged. Try again later, or email hi@rozo.ai with the masked key.';
@@ -217,12 +219,14 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
       title: 'Top up the x402 balance',
       description:
         'Fund a prepaid Rozo x402 balance with USDC or USDT, through a one-time deposit address you pay from your own wallet. ' +
-        'Same fields as POST /v1/x402/topup: amount (USD), token, chain. Topup coins: USDC/USDT on Ethereum, BNB Chain, Polygon, Solana, Arbitrum; USDC on Base, Stellar. ' +
+        'Same fields as POST /v1/x402/topup: amount (USD you pay), token, chain. ' +
+        TOPUP_FEE_NOTE +
+        ' Topup coins: USDC/USDT on Ethereum, BNB Chain, Polygon, Solana, Arbitrum; USDC on Base, Stellar. ' +
         'Native coins (ETH, BNB, SOL, ...) and BTC/Lightning are not accepted for top ups. Holding a native coin or sats? Use create_deposit_order / ROZO Checkout to top up OpenRouter instead. ' +
         PAY_LEG +
         ' Without an agent key, one is created and returned ONCE in this result: store it, it owns the balance. Minimum $5.',
       inputSchema: {
-        amount: z.string().max(16).describe('USD amount to credit, e.g. "20". Minimum 5.'),
+        amount: z.string().max(16).describe(`USD amount you pay, e.g. "20". ${TOPUP_FEE_NOTE} Minimum 5.`),
         token: z.string().min(2).max(8).describe('Coin you will send: USDC or USDT (USDT not on Base or Stellar).'),
         chain: z
           .enum(TOPUP_CHAINS, { error: `chain must be one of ${TOPUP_CHAINS.join(', ')}. ${TOPUP_STABLE_ONLY}` })
@@ -289,12 +293,14 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
             address,
             memo,
           },
-          creditUsd: pick(resp, 'creditUsd', 'credit', 'amountUsd') ?? amt,
+          // Net of the fee, from the API only: `amt` is what the payer sends, not what is credited.
+          creditUsd: pick(resp, 'creditUsd'),
           expiresAt: pick(resp, 'expiresAt', 'deposit.expiresAt'),
           instructions: [
             'Send exactly deposit.amount of deposit.token on deposit.chain to deposit.address, once, from your own wallet.',
             memo ? 'Include the memo exactly as given.' : 'No memo is used for this deposit.',
-            'The balance is credited after the deposit confirms. Then pay x402 endpoints with x402_sign.',
+            `The balance is credited after the deposit confirms. ${TOPUP_FEE_NOTE}`,
+            'Then pay x402 endpoints with x402_sign.',
           ],
           support: SUPPORT,
         });

@@ -167,10 +167,12 @@ describe('x402_sign', () => {
 describe('router response shapes', () => {
   it('reads paymentId + deposit.{chainId,tokenSymbol,address,amount} and withholds a different coin', async () => {
     const good = mockFetch({
-      'POST /topup': () => reply({ ok: true, paymentId: 'pay_1', deposit: { chainId: '900', tokenSymbol: 'USDT', address: SOL_DEPOSIT, amount: '20.2' } }),
+      'POST /topup': () => reply({ ok: true, paymentId: 'pay_1', deposit: { chainId: '900', tokenSymbol: 'USDT', address: SOL_DEPOSIT, amount: '20' }, creditUsd: '19.80' }),
     });
     const ok = await call('x402_topup', { amount: '20', token: 'USDT', chain: '900' }, good.fn, KEY);
     expect(ok.payload.orderId).toBe('pay_1');
+    expect(ok.payload.deposit.amount).toBe('20');
+    expect(ok.payload.creditUsd).toBe('19.80');
     expect(ok.payload.deposit.address).toBe(SOL_DEPOSIT);
     const bad = mockFetch({
       'POST /topup': () => reply({ ok: true, paymentId: 'pay_2', deposit: { chainId: '8453', tokenSymbol: 'USDC', address: '0x3333333333333333333333333333333333333333', amount: '20' } }),
@@ -201,7 +203,7 @@ describe('x402_topup', () => {
   it('creates a key when none is given, returns it once, and sends {amount, token, chain}', async () => {
     const { fn, calls } = mockFetch({
       'POST /keys': () => reply({ key: 'ak_new_9876543210fedcba' }),
-      'POST /topup': () => reply({ orderId: 'ord_1', depositAddress: SOL_DEPOSIT, payAmount: '20.2', token: 'USDT', chain: '900' }),
+      'POST /topup': () => reply({ orderId: 'ord_1', depositAddress: SOL_DEPOSIT, payAmount: '20', creditUsd: '19.80', token: 'USDT', chain: '900' }),
     });
     const out = await call('x402_topup', { amount: '20', token: 'usdt', chain: '900' }, fn);
     expect(out.isError).toBe(false);
@@ -212,9 +214,22 @@ describe('x402_topup', () => {
     expect(topup.headers.authorization).toBe('Bearer ak_new_9876543210fedcba');
   });
 
+  it('states the 1% fee and shows only the credited amount the API returns', async () => {
+    const deposit = { chainId: '8453', tokenSymbol: 'USDC', address: '0x2222222222222222222222222222222222222222', amount: '5' };
+    const args = { amount: '5', token: 'USDC', chain: '8453' };
+    const net = mockFetch({ 'POST /topup': () => reply({ ok: true, paymentId: 'pay_1', deposit, creditUsd: '4.95' }) });
+    const a = await call('x402_topup', args, net.fn, KEY);
+    expect(a.payload.deposit.amount).toBe('5');
+    expect(a.payload.creditUsd).toBe('4.95');
+    expect(a.payload.instructions.join(' ')).toContain('minus the fee: 1%, rounded down to the cent. Top ups sent from Ethereum pay at least $0.10.');
+    // No creditUsd from the API: null, never the amount paid.
+    const none = mockFetch({ 'POST /topup': () => reply({ ok: true, paymentId: 'pay_2', deposit, amountUsd: '5' }) });
+    expect((await call('x402_topup', args, none.fn, KEY)).payload.creditUsd).toBeNull();
+  });
+
   it('uses the connection key, never echoes it, and accepts Arbitrum USDT', async () => {
     const { fn, calls } = mockFetch({
-      'POST /topup': () => reply({ orderId: 'ord_2', depositAddress: '0x2222222222222222222222222222222222222222', payAmount: '10.1', token: 'USDT', chain: '42161' }),
+      'POST /topup': () => reply({ orderId: 'ord_2', depositAddress: '0x2222222222222222222222222222222222222222', payAmount: '10', creditUsd: '9.90', token: 'USDT', chain: '42161' }),
     });
     const out = await call('x402_topup', { amount: '10', token: 'USDT', chain: '42161' }, fn, KEY);
     expect(out.isError).toBe(false);
