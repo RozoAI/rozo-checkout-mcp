@@ -61,7 +61,7 @@ export const TOPUP_STABLE_ONLY =
   'x402 top ups accept USDC and USDT only. Holding a native coin or sats? Use create_deposit_order / ROZO Checkout to top up OpenRouter instead.';
 export const TOPUP_MIN_USD = 5;
 /** The fee comes out of the amount paid. The credited figure itself always comes from the API (creditUsd). */
-export const TOPUP_FEE_NOTE = 'The balance is credited the amount you pay minus a 1% fee (rounded down to the cent). Top ups sent from Ethereum pay at least $0.10.';
+export const TOPUP_FEE_NOTE = 'The balance is credited the amount you pay minus the fee: 1%, rounded down to the cent. Top ups sent from Ethereum pay at least $0.10.';
 
 export const RETRYABLE_503 = new Set(['X402_RETRY', 'X402_PAYER_MODE_CHANGED', 'X402_LEDGER_UNAVAILABLE']);
 const DISABLED = 'x402 payer not enabled for this key right now; nothing was charged. Try again later, or email hi@rozo.ai with the masked key.';
@@ -294,7 +294,7 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
             memo,
           },
           // Net of the fee, from the API only: `amt` is what the payer sends, not what is credited.
-          creditUsd: pick(resp, 'creditUsd', 'credit', 'amountUsd'),
+          creditUsd: pick(resp, 'creditUsd'),
           expiresAt: pick(resp, 'expiresAt', 'deposit.expiresAt'),
           instructions: [
             'Send exactly deposit.amount of deposit.token on deposit.chain to deposit.address, once, from your own wallet.',
