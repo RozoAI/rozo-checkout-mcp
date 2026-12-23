@@ -123,7 +123,7 @@ live entries' slug, name, site, blurb, rails, category and aliases into `SNAPSHO
 
 `src/payment-options.ts` holds OpenRouter's fees with the page they were read from and `THIRD_PARTY_AS_OF`. Re-check
 them on openrouter.ai and bump the date; leave a value out (`"unknown"`) rather than guess.
-| `x402_topup` (hidden unless `EXPOSE_X402_TOOLS=1`) | `{ amount, token, chain, agentKey? }` | Fund a prepaid Rozo x402 balance with USDC or USDT (one-time deposit address, you pay from your own wallet). Without an agent key, one is created and returned once. |
+| `x402_topup` (hidden unless `EXPOSE_X402_TOOLS=1`) | `{ amount, token, chain, agentKey? }` | Fund a prepaid Rozo x402 balance with USDC or USDT (one-time deposit address, you pay from your own wallet). `amount` is what you pay; the balance is credited that amount minus a 1% fee. Top ups sent from Ethereum pay at least $0.10. Without an agent key, one is created and returned once. |
 | `x402_sign` (hidden unless `EXPOSE_X402_TOOLS=1`) | `{ accepts, budget, idempotencyKey, x402Version?, resource?, agentKey? }` | For one requirement from an x402 `402` challenge, returns the `PAYMENT-SIGNATURE` value paid from that balance. You make and replay the HTTP request yourself. |
 
 ### x402 tools
