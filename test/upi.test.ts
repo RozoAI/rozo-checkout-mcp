@@ -73,7 +73,7 @@ describe('upi_create_checkout', () => {
     });
     expect(payload.userSteps).toHaveLength(5);
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ url: PREPARE, method: 'POST', redirect: 'error' });
+    expect(calls[0]).toMatchObject({ url: PREPARE, method: 'POST', redirect: 'manual' });
     // Only the canonical link goes upstream: the caller's query and fragment are dropped.
     expect(calls[0]!.body).toEqual({
       pay_url: LINK,

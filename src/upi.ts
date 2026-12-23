@@ -157,7 +157,8 @@ export function registerUpiTools(server: McpServer, ctx: UpiToolContext): void {
             attribution: { utm_source: 'rozo-checkout-mcp', utm_medium: 'mcp', ref: ctx.src.slice(0, 100) },
           },
           {},
-          { redirect: 'error' },
+          // workerd rejects redirect: 'error'; 'manual' turns a redirect into a non-201 answer.
+          { redirect: 'manual' },
         );
         if (res.status !== 201) {
           const f = upiFailure(res.status, res.json);
