@@ -88,6 +88,7 @@ describe('tools/list', () => {
       'stellar_wallet_quote',
       'stellar_wallet_submit_signed',
       'supported_coins',
+      'upi_create_checkout',
     ]);
     const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } }, fn);
     expect(init.result.instructions).not.toMatch(/x402/i);
@@ -143,10 +144,11 @@ describe('tools/list', () => {
       'stellar_wallet_quote',
       'stellar_wallet_submit_signed',
       'supported_coins',
+      'upi_create_checkout',
       'x402_sign',
       'x402_topup',
     ]);
-    const writers = ['create_deposit_order', 'x402_sign', 'x402_topup', 'stellar_wallet_create_order', 'stellar_wallet_get_signing_request', 'stellar_wallet_submit_signed'];
+    const writers = ['create_deposit_order', 'upi_create_checkout', 'x402_sign', 'x402_topup', 'stellar_wallet_create_order', 'stellar_wallet_get_signing_request', 'stellar_wallet_submit_signed'];
     for (const t of tools) {
       expect(t.title).toBeTruthy();
       expect(t.annotations.readOnlyHint).toBe(!writers.includes(t.name));

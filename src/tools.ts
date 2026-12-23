@@ -268,6 +268,11 @@ const TRON_TON_NOTE =
   'TRON charges 1% with a $0.30 minimum; TON charges 1%; the exact fees come with the order. These orders have no rozoPaymentId: check them with payment_status and the payment link url. ' +
   'Availability can change; quote_invoice reports whether TRON and TON are open for a given invoice.';
 
+/** Ways to pay that are not a coin. */
+const OTHER_METHODS = [
+  { method: 'UPI', region: 'India', tool: 'upi_create_checkout', note: 'Not a coin. For a payer in India with a UPI app: the tool returns a mugglelink.com checkout page where the payer signs in and pays. Limits and identity checks apply on that page.' },
+] as const;
+
 const WEB_ONLY_NOTE = 'webOnlyRoutes lists coins that checkout.rozo.ai (on its own pages) or ROZO chat accepts and this server cannot create orders for: send a payer holding one of them to that page.';
 
 /** Fetch the alpha capability, retrying once: the router answers from a short per-instance cache. */
@@ -479,7 +484,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
       inputSchema: {},
       annotations: { title: 'Supported coins', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    async () => ok({ supportedSources: ALL_SOURCES, webOnlyRoutes: WEB_ONLY_ROUTES, native: NATIVE_NOTE, tronTon: TRON_TON_NOTE, webOnly: WEB_ONLY_NOTE }),
+    async () => ok({ supportedSources: ALL_SOURCES, webOnlyRoutes: WEB_ONLY_ROUTES, otherMethods: OTHER_METHODS, native: NATIVE_NOTE, tronTon: TRON_TON_NOTE, webOnly: WEB_ONLY_NOTE }),
   );
 
   server.registerTool(

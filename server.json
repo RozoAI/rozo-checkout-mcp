@@ -3,7 +3,7 @@
   "name": "io.github.RozoAI/checkout",
   "title": "Rozo Checkout",
   "description": "Pay OpenRouter and other AI services with USDC, USDT, ETH, BNB, SOL, TRX, BTC, LTC, DOGE or BCH.",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "websiteUrl": "https://checkout.rozo.ai",
   "repository": {
     "url": "https://github.com/RozoAI/rozo-checkout-mcp",
