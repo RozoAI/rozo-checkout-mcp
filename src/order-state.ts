@@ -104,10 +104,51 @@ export function isBridgeOrder(o: any): boolean {
   return o?.appId === BRIDGE_APP_ID && typeof o.orderId === 'string' && o.orderId.startsWith(BRIDGE_ORDER_PREFIX);
 }
 
-type State = 'awaiting_payment' | 'processing' | 'completed' | 'expired' | 'bounced' | 'refunded' | 'needs_review' | 'unknown';
+type State = 'awaiting_payment' | 'started_unconfirmed' | 'processing' | 'completed' | 'expired' | 'bounced' | 'refunded' | 'needs_review' | 'unknown';
 
 const PROCESSING = new Set(['payment_payin_completed', 'payment_bridging', 'payment_payout_started']);
 const CONTACT = `Contact ${SUPPORT.email} with the rozoPaymentId.`;
+
+/**
+ * The one reader of received amounts of a bridge order. Nothing is coerced: [0] is not 0. Zero is decided on the digits,
+ * not on a float, so no positive amount is too small to count.
+ */
+export function readAmount(v: unknown): 'absent' | 'zero' | 'positive' | 'unreadable' {
+  if (v === undefined || v === null) return 'absent';
+  if (typeof v === 'number') return !Number.isFinite(v) || v < 0 ? 'unreadable' : v === 0 ? 'zero' : 'positive';
+  if (typeof v !== 'string' || !/^\d+(\.\d+)?$/.test(v)) return 'unreadable';
+  return /[1-9]/.test(v) ? 'positive' : 'zero';
+}
+
+/** Every field that says how much arrived. A mismatch without a received amount is unreadable too. */
+function receivedAmounts(o: Record<string, any>) {
+  const { source, amountMismatch } = o;
+  const list = [source?.amountReceived, source?.btc?.receivedSat, source?.btc?.receivedZat, source?.zec?.receivedSat, source?.zec?.receivedZat].map(readAmount);
+  if (amountMismatch !== undefined && amountMismatch !== null) {
+    const received = readAmount(amountMismatch.receivedAmount);
+    list.push(received === 'absent' ? 'unreadable' : received);
+  }
+  return list;
+}
+
+const UNREADABLE_RECEIVED_GUIDANCE = `The amount received for this order could not be read. Do not pay this order, do NOT pay again and do not create a new order. ${CONTACT}`;
+
+/** A pay-in is recorded on the order. payment_started is no record: the API looks for early or wrong-chain money on
+ * unpaid and expired orders only, so a started order can hold money that no field shows. */
+function payinRecorded(o: Record<string, any>): boolean {
+  return Boolean(o.source?.txHash || o.source?.confirmedAt) || receivedAmounts(o).includes('positive');
+}
+
+/** Did, or may, money have arrived for this bridge order? The amounts are checked before the general helpers run. */
+export function bridgeMoneyDetected(o: Record<string, any>): boolean {
+  if (!['payment_unpaid', 'payment_started', 'payment_expired'].includes(o.status)) return true;
+  return receivedAmounts(o).includes('unreadable') || payinRecorded(o) || fundsSeen(o) || unsettledPayin(o) !== null;
+}
+
+/** Time of an expiry, NaN when it is not a readable string. */
+export function parseExpiry(v: unknown): number {
+  return typeof v === 'string' ? Date.parse(v) : NaN;
+}
 
 /** State and advice of an order. Money that arrived is read the same way as in payment_status. */
 export function bridgeState(o: Record<string, any>, nowMs: number): { state: State; guidance: string } {
@@ -115,6 +156,8 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
   if (status === 'payment_payout_completed' || status === 'payment_completed') return { state: 'completed', guidance: 'Done: the recipient has been paid. Nothing more to send.' };
   if (status === 'payment_bounced') return { state: 'bounced', guidance: BOUNCED_GUIDANCE };
   if (status === 'payment_refunded') return { state: 'refunded', guidance: REFUNDED_GUIDANCE };
+  // Before every other reading: what arrived is not known.
+  if (receivedAmounts(o).includes('unreadable')) return { state: 'needs_review', guidance: UNREADABLE_RECEIVED_GUIDANCE };
   if (fundsSeen(o)) return { state: 'processing', guidance: FUNDS_SEEN_GUIDANCE };
   const unsettled = unsettledPayin(o);
   // Never a top-up, also when the API allows one: the deposit address is not validated again here.
@@ -127,13 +170,19 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
   }
   if (PROCESSING.has(status)) return { state: 'processing', guidance: 'Payment received; paying the recipient. Do NOT pay again; poll again in about 15 seconds.' };
   if (status === 'payment_unpaid' || status === 'payment_started' || status === 'payment_expired') {
-    if (moneyDetected(o.source, status)) return { state: 'processing', guidance: 'Funds detected. Do NOT pay again; poll again in about 15 seconds.' };
-    const expiresMs = Date.parse(String(o.expiresAt));
+    if (payinRecorded(o)) return { state: 'processing', guidance: 'Funds detected. Do NOT pay again; poll again in about 15 seconds.' };
+    const expiresMs = parseExpiry(o.expiresAt);
     if (status !== 'payment_expired' && !Number.isFinite(expiresMs)) {
       return { state: 'unknown', guidance: `The expiry of this order could not be read, so do not pay it. If a payment was sent, do NOT pay again. ${CONTACT}` };
     }
     if (status === 'payment_expired' || expiresMs <= nowMs) {
-      return { state: 'expired', guidance: `Expired, no payment seen. Do not pay this order. If nothing was sent, get a new bridge_quote. If a payment was sent, do NOT pay again. ${CONTACT}` };
+      return { state: 'expired', guidance: `Expired, no payment seen. Do not pay this order. If nothing was sent, request a new quote. If you did send funds, contact support with the order id (rozoPaymentId) at ${SUPPORT.email} and do NOT pay again.` };
+    }
+    if (status === 'payment_started') {
+      return {
+        state: 'started_unconfirmed',
+        guidance: 'A payment was started for this order. If you already sent it, do NOT send again; check status again shortly. If you have not sent anything, do not pay this order: request a new quote.',
+      };
     }
     return { state: 'awaiting_payment', guidance: 'No payment seen yet. If it was already sent, wait and poll again in about 15 seconds; do not send it twice.' };
   }

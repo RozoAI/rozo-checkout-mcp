@@ -28,7 +28,7 @@ import { canonicalAddress, sameAddress, solanaBytes, type AddressFamily } from '
 import { INTENTS_BASE, UpstreamError, rawRequest, type FetchLike, type RawResponse } from './api';
 import { isBlacklisted } from './blacklist';
 import { withClientIp, type ClientForward } from './client-ip';
-import { BRIDGE_APP_ID, BRIDGE_ORDER_PREFIX, bridgeState, isBridgeOrder } from './order-state';
+import { BRIDGE_APP_ID, BRIDGE_ORDER_PREFIX, bridgeState, parseExpiry } from './order-state';
 import { SUPPORT } from './support';
 
 export { BRIDGE_APP_ID, bridgeState };
@@ -68,6 +68,12 @@ const BURN = new Set([
   'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
 ]);
 const TOKEN_CONTRACTS = new Set(CHAIN_KEYS.flatMap((k) => [chainOf(k).usdc, chainOf(k).usdt ?? '']).filter(Boolean));
+
+/** Money sent here is lost. The same rule for the recipient and for a deposit address. */
+function isBurnOrToken(family: AddressFamily, address: string): boolean {
+  const key = family === 'evm' ? address.toLowerCase() : address;
+  return BURN.has(key) || TOKEN_CONTRACTS.has(key);
+}
 
 /** What the recipient can get, in micro USDC (Scan & Pay SCAN_MIN_MICROS, SCAN_MAX_MICROS): 0.01 to 10,000. */
 export const BRIDGE_MIN_MICROS = 10_000n;
@@ -161,8 +167,7 @@ function planFrom(i: PlanInput): Plan {
       `destinationAddress is not a valid ${to.label} wallet address. Ask the user to copy it again from the recipient; never correct it yourself.`,
     );
   }
-  const key = to.family === 'evm' ? address.toLowerCase() : address;
-  if (BURN.has(key) || TOKEN_CONTRACTS.has(key)) {
+  if (isBurnOrToken(to.family, address)) {
     throw new BridgeError('BAD_DESTINATION_ADDRESS', 'destinationAddress is a burn address or a token contract, not a wallet. Money sent there is lost.');
   }
   const amount = toMicros(i.amount.trim());
@@ -204,6 +209,9 @@ interface Price {
 const statedToken = (c: Chain, stated: unknown, address: string, symbol: string): boolean =>
   stated === null || stated === undefined || sameAddress(c.family, stated, address) || (c.family === 'stellar' && stated === tokenRef(c, address, symbol));
 
+/** The API gives a chain id as a string or a number. */
+const chainIdOf = (v: Record<string, any>): string | null => (typeof v.chainId === 'string' || typeof v.chainId === 'number' ? String(v.chainId) : null);
+
 /** Reads the price of a quote or order that is exactly the plan; null on any difference. */
 function priceOf(body: unknown, p: Plan): Price | null {
   const d = obj(body);
@@ -212,8 +220,8 @@ function priceOf(body: unknown, p: Plan): Price | null {
   const from = chainOf(p.from);
   const to = chainOf(p.to);
   if (d.type !== 'exactOut' || d.appId !== BRIDGE_APP_ID) return null;
-  if (String(src.chainId) !== from.id || src.tokenSymbol !== p.token || !statedToken(from, src.tokenAddress, sourceContract(p), p.token)) return null;
-  if (String(dst.chainId) !== to.id || dst.tokenSymbol !== 'USDC' || !statedToken(to, dst.tokenAddress, to.usdc, 'USDC')) return null;
+  if (chainIdOf(src) !== from.id || src.tokenSymbol !== p.token || !statedToken(from, src.tokenAddress, sourceContract(p), p.token)) return null;
+  if (chainIdOf(dst) !== to.id || dst.tokenSymbol !== 'USDC' || !statedToken(to, dst.tokenAddress, to.usdc, 'USDC')) return null;
   if (!sameAddress(to.family, dst.receiverAddress, p.address) || (dst.receiverMemo ?? null) !== null) return null;
   const send = toMicros(src.amount);
   const fee = toMicros(src.fee);
@@ -364,13 +372,14 @@ function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: str
   const to = chainOf(p.to);
   const address = str(src.receiverAddress);
   const memoOf = depositMemo(from.family, src);
-  const expiresMs = Date.parse(String(o.expiresAt));
+  const expiresMs = parseExpiry(o.expiresAt);
   // A Solana deposit address may be a program derived one; a Stellar one is shared, so it is useless without its memo.
   const valid = address && (from.family === 'solana' ? solanaBytes(address) : canonicalAddress(from.family, address));
   if (!valid || !Number.isFinite(expiresMs) || memoOf === 'unusable') {
     return fail('DEPOSIT_INCOMPLETE', `The order carries no complete and usable deposit instruction. Do not pay it. ${DO_NOT_REPEAT}`, base);
   }
   if (isBlacklisted(address)) return fail('BLACKLIST_HIT', 'The deposit address matches a known compromised address. Do NOT send anything.', base);
+  if (isBurnOrToken(from.family, address)) return fail('BAD_DEPOSIT_ADDRESS', `The deposit address is a burn address or a token contract. Do NOT send anything. ${DO_NOT_REPEAT}`, base);
   const memo = memoOf?.memo ?? null;
   const memoType = memoOf?.type ?? null;
   const amount = fromMicros(send);
@@ -383,6 +392,8 @@ function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: str
     fee: { token: p.token, amount: fromMicros(price.fee), includedInDeposit: true },
     payPage: PAY_PAGE + o.id,
     instructions: [
+      // A payment that was just sent may not be visible upstream yet.
+      ...(replayed ? ['If you already sent this payment, do NOT send again; check bridge_status.'] : []),
       `Pay ONCE, from the user's own wallet, before ${expiresAt}: either on payPage, or by sending EXACTLY ${amount} ${p.token} on ${from.label} to deposit.address${memo ? ` with deposit.memo${memoType ? ` as a memo of type ${memoType}` : ''}` : ''}. Never both.`,
       ...(memo ? ['The memo is required: a payment without it is not matched to this order.'] : []),
       'Another chain, another token or a second payment needs manual handling. This server never holds keys or funds.',
@@ -425,7 +436,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         if (!Array.isArray(res.json?.data)) throw new BridgeError('BRIDGE_UNAVAILABLE', UNAVAILABLE);
         const rows: Record<string, any>[] = res.json.data.map(obj);
         const live = (k: BridgeChain, token: string, field: 'providers' | 'destinationProviders') =>
-          rows.some((r) => String(r.chainId) === chainOf(k).id && r.tokenSymbol === token && Array.isArray(r[field]) && r[field].length > 0);
+          rows.some((r) => chainIdOf(r) === chainOf(k).id && r.tokenSymbol === token && Array.isArray(r[field]) && r[field].length > 0);
         const row = (k: BridgeChain) => ({ chain: k, name: chainOf(k).label, chainId: chainOf(k).id });
         return ok({
           sources: CHAIN_KEYS.map((k) => ({ ...row(k), tokens: (['USDC', 'USDT'] as const).filter((t) => (t === 'USDC' || chainOf(k).usdt) && live(k, t, 'providers')) })).filter((r) => r.tokens.length > 0),
@@ -534,7 +545,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         if (fresh.send !== send) return fail('PRICE_CHANGED', 'The price has changed since this quote. Nothing was created. Quote again and ask the user to confirm the new quote.');
 
         const res = await callOrNull(f, 'POST', `${INTENTS_BASE}/payments`, requestBody(p, orderId));
-        if ((res?.status === 200 || res?.status === 201) && UUID_RE.test(String(res.json?.id)) && res.json.orderId === orderId) {
+        if ((res?.status === 200 || res?.status === 201) && typeof res.json?.id === 'string' && UUID_RE.test(res.json.id) && res.json.orderId === orderId) {
           if (res.status === 201) return orderResult(res.json, p, send, quoteId, false, now());
           // 200 is a snapshot of an order that existed already: it may be paid by now, so only a fresh read decides.
           const current = await readOrder(f, { id: res.json.id }).catch(() => null);
@@ -583,24 +594,24 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
             ? fail('NO_ORDER', 'This quote has no order. If bridge_create_order was called less than 30 seconds ago, check once more. After that it is safe to call it again with the SAME quoteId and values: one quoteId can only make one order.')
             : fail('ORDER_NOT_FOUND', 'No order has this rozoPaymentId. Check the id. Do not pay again.');
         }
-        if (!isBridgeOrder(o)) {
-          return fail('NOT_A_BRIDGE_ORDER', 'This order was not made with bridge_create_order. Use payment_status.');
-        }
+        // The bridge rules apply to whatever order this is, also when the answer lost its appId or orderId.
         const src = obj(o.source);
         const dst = obj(o.destination);
         const { state, guidance } = bridgeState(o, now());
         const refund = str(o.refundStatus, 32);
+        // Nothing to pay from: a second payment is the risk in this state.
+        const hideAmounts = state === 'started_unconfirmed';
         return ok({
           rozoPaymentId: o.id,
           status: str(o.status, 40),
           state,
           expiresAt: str(o.expiresAt, 40),
-          payin: { chainId: str(src.chainId, 16), token: str(src.tokenSymbol, 16), expected: str(src.amount, 40), received: str(src.amountReceived, 40), txHash: str(src.txHash) },
-          payout: { chainId: str(dst.chainId, 16), token: str(dst.tokenSymbol, 16), amount: str(dst.amount, 40), txHash: str(dst.txHash) },
+          payin: { chainId: str(src.chainId, 16), token: str(src.tokenSymbol, 16), expected: hideAmounts ? null : str(src.amount, 40), received: str(src.amountReceived, 40), txHash: str(src.txHash) },
+          payout: { chainId: str(dst.chainId, 16), token: str(dst.tokenSymbol, 16), amount: hideAmounts ? null : str(dst.amount, 40), txHash: str(dst.txHash) },
           ...(refund && refund !== 'none' ? { refund: { status: refund, txHash: str(o.refundTxHash) } } : {}),
           guidance:
             state === 'awaiting_payment'
-              ? `${guidance} To see the deposit instruction again, call bridge_create_order with the same quoteId and values: it returns this same order.`
+              ? `${guidance} If bridge_create_order answered PRICE_CHANGED for it, this order is not payable: do not pay it, request a new quote. Otherwise, to see the deposit instruction again, call bridge_create_order with the same quoteId and values.`
               : guidance,
           support: SUPPORT,
         });
