@@ -169,6 +169,17 @@ describe('flag', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('without the first flag the public answers are the same bytes, with 14 tools', async () => {
+    const { fn, calls } = router();
+    const init = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } };
+    for (const [method, params] of [['initialize', init], ['tools/list', {}], ...CATALOG_TOOLS.map((name) => ['tools/call', { name, arguments: {} }] as const)] as const) {
+      const [unset, orderOnly] = await Promise.all([{}, { EXPOSE_GIFT_ORDER_TOOLS: '1' }].map(async (flags) => (await handleMcp(mcpRequest(method, params), fn, flags)).text()));
+      expect(orderOnly).toBe(unset);
+      if (method === 'tools/list') expect(JSON.parse(unset!).result.tools).toHaveLength(14);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
   it('existing tools are still listed with the flag on; schemas have no credential field', async () => {
     const { fn } = router();
     const tools = await list(ON, fn);
@@ -703,11 +714,17 @@ describe('web session token is refused by design', () => {
 
 describe('current purchase API: ids, custom amounts, quota errors, descriptions', () => {
   const RANGE = { min: '15', max: '250', step: '5', currency: 'USD' };
+  const openaiSchema = (range: any, id = 'openai-usa') => {
+    const base = schemaFor(id, ['openai-usa<&>10', 'openai-usa<&>20']);
+    if (!range) return base;
+    const face_amount = { type: 'string', 'x-minimum': range.min, 'x-maximum': range.max, 'x-step': range.step, 'x-step-origin': range.min };
+    return { ...base, required: ['product_id', 'source'], oneOf: [{ required: ['package_id'] }, { required: ['face_amount'] }], properties: { ...base.properties, face_amount } };
+  };
   const openai = (range: unknown = RANGE) => ({
     ...catalogItem('openai-usa', 'OpenAI (US only)'),
     packages: [{ package_id: 'openai-usa<&>10', face_amount: '10' }, { package_id: 'openai-usa<&>20', face_amount: '20' }],
     ...(range ? { range } : {}),
-    purchase_schema: { type: 'object', required: ['product_id', 'source'], oneOf: [{ required: ['package_id'] }, { required: ['face_amount'] }] },
+    purchase_schema: openaiSchema(range),
   });
   const customQuote = { ...quote(BRANDS[0]!), product_id: 'openai-usa', package_id: null, amount_type: 'custom', face: { amount: '25', currency: 'USD' }, total: { amount: '25', currency: 'USDC' } };
   const SRC = { chainId: '8453', tokenSymbol: 'USDC' };
@@ -717,7 +734,7 @@ describe('current purchase API: ids, custom amounts, quota errors, descriptions'
 
   it('product ids follow the Router rule: up to 128 chars, underscore allowed', async () => {
     for (const id of ['a_b-c1', '1' + 'x'.repeat(127)]) {
-      const { fn, calls } = fixed({ status: 200, json: { ...openai(), product_id: id } });
+      const { fn, calls } = fixed({ status: 200, json: { ...openai(), product_id: id, purchase_schema: openaiSchema(RANGE, id) } });
       const out = await call('gift_product_detail', { product_id: id }, fn);
       expect(out.isError).toBe(false);
       expect(out.summary).toContain(id);
@@ -736,6 +753,33 @@ describe('current purchase API: ids, custom amounts, quota errors, descriptions'
     const out = await call('gift_product_detail', { product_id: 'openai-usa' }, fixed({ status: 200, json: openai() }).fn);
     expect(out.payload).toEqual(openai());
     expect(out.summary).toContain('Custom face_amount from 15 to 250 USD in steps of 5');
+  });
+
+  it('gift_product_detail refuses a range that is incomplete, contradictory or not in the schema', async () => {
+    const changed = (change: (d: any) => void) => {
+      const d: any = structuredClone(openai());
+      change(d);
+      return d;
+    };
+    for (const d of [
+      ...[{}, null, { ...RANGE, min: undefined }, { ...RANGE, max: 250 }, { ...RANGE, step: '0' }, { ...RANGE, min: '0' }, { ...RANGE, min: '300' }, { ...RANGE, currency: 'EUR' }, { ...RANGE, currency: undefined }, { ...RANGE, max: '200' }]
+        .map((range) => changed((x) => (x.range = range))),
+      changed((x) => delete x.range), changed((x) => delete x.purchase_schema.properties.face_amount),
+    ]) {
+      const out = await call('gift_product_detail', { product_id: 'openai-usa' }, fixed({ status: 200, json: d }).fn);
+      expect(out.payload, JSON.stringify(d.range)).toEqual({ error: { code: 'PRODUCT_INCOMPLETE', message: expect.any(String) } });
+    }
+    // A product sold only by range has no package and is complete.
+    const only = changed((x) => { x.packages = []; x.purchase_schema.properties.package_id.enum = []; });
+    const out = await call('gift_product_detail', { product_id: 'openai-usa' }, fixed({ status: 200, json: only }).fn);
+    expect(out.summary).toMatch(/Packages: none\. Custom face_amount from 15 to 250 USD in steps of 5\. Use purchase_schema .* then gift_quote\.$/);
+  });
+
+  it('the amount check of gift_quote does not depend on the content of the purchase schema', async () => {
+    const hollow = { type: 'object', required: ['product_id', 'source'], properties: {} };
+    const { fn, calls } = shop({ status: 200, json: { ...openai(), purchase_schema: hollow } });
+    expect((await call('gift_quote', ARGS, fn)).payload).toEqual(shown(customQuote));
+    expect(posts(calls)).toHaveLength(1);
   });
 
   it('gift_quote sends face_amount instead of package_id, unchanged', async () => {
@@ -1383,6 +1427,82 @@ describe('catalog paging', () => {
   });
 });
 
+describe('availability is only what the Router says', () => {
+  const b = BRANDS[0]!;
+  const both = async (name: string, args: unknown, json: unknown) => Promise.all([ON, CATALOG_ONLY].map((e) => call(name, args, fixed({ status: 200, json }).fn, HDR, e)));
+  const T = '2026-12-08T10:00:00.000Z';
+  const none = { packages: [], purchase_schema: schemaFor(b.product_id, []) };
+  const LEADS_ON = /then gift_quote|can buy on the Rozo website|to buy, the user can continue/;
+
+  it.each([
+    ['buyable', 'available', T, `buyable, in stock when last checked at ${T}`],
+    ['buyable', 'available', null, 'buyable, in stock when last checked (time not given)'],
+    ['buyable', 'sold_out', T, `sold out when last checked at ${T}, cannot be bought now`],
+    ['buyable', 'unknown', null, 'stock unknown, not confirmed as available'],
+    ['buyable', 'unknown', T, 'stock unknown, not confirmed as available'],
+    ['browse_only', 'available', T, `browse_only, not purchasable now, in stock when last checked at ${T}`],
+    ['browse_only', 'sold_out', T, `browse_only, not purchasable now, sold out when last checked at ${T}`],
+    ['browse_only', 'unknown', null, 'browse_only, not purchasable now, stock unknown'],
+  ])('%s and %s (%s) in search and detail', async (purchase_status, inventory_status, observed_at, text) => {
+    const state = { purchase_status, inventory_status, observed_at };
+    const line = `Netflix (netflix-usa, US, USD, ${text})`;
+    const items = [{ ...catalogItem('netflix-usa', 'Netflix'), ...state }];
+    for (const out of await both('gift_catalog_search', { query: 'netflix' }, { items })) {
+      expect(out.summary).toContain(line);
+      expect(out.payload).toEqual({ items });
+    }
+    const usable = purchase_status === 'buyable' && inventory_status === 'available';
+    // The Router lists no packages without stock; if it ever did, the status would still decide.
+    for (const extra of usable ? [{}] : [{}, none]) {
+      const body = { ...detail(b), ...state, ...extra };
+      for (const out of await both('gift_product_detail', { product_id: b.product_id }, body)) {
+        expect(out.isError).toBe(false);
+        expect(out.payload).toEqual(body);
+        expect(out.summary).toContain(line);
+        expect(LEADS_ON.test(out.summary)).toBe(usable);
+        if (purchase_status === 'browse_only') expect(out.summary).toMatch(/Not purchasable now: the Router only lists this product/);
+        else if (inventory_status === 'sold_out') expect(out.summary).toMatch(/Not purchasable now: it is sold out/);
+        else if (inventory_status === 'unknown') expect(out.summary).toMatch(/stock is unknown: do not say that it is available or sold out/);
+      }
+    }
+  });
+
+  it('an available product without an amount or a payment source is not purchasable', async () => {
+    for (const out of await both('gift_product_detail', { product_id: b.product_id }, { ...detail(b), ...none })) {
+      expect(out.summary).toMatch(/no package or amount can be chosen/);
+      expect(out.summary).not.toMatch(LEADS_ON);
+    }
+    const withSources = (chains: string[], pairs: unknown[]) => {
+      const d: any = structuredClone(detail(b));
+      d.purchase_schema.properties.source.properties.chainId.enum = chains;
+      d.purchase_schema.properties.source['x-allowed-pairs'] = pairs;
+      return d;
+    };
+    for (const out of await both('gift_product_detail', { product_id: b.product_id }, withSources([], []))) {
+      expect(out.summary).toMatch(/no payment source is open/);
+      expect(out.summary).not.toMatch(LEADS_ON);
+    }
+    // Open only on chains that are not offered here: the website can still sell it.
+    const elsewhere = withSources(['1500', 'lightning'], [{ chainId: '1500', tokenSymbol: 'USDC' }, { chainId: 'lightning', tokenSymbol: 'BTC' }]);
+    const [all, first] = await both('gift_product_detail', { product_id: b.product_id }, elsewhere);
+    expect(all!.summary).toMatch(/None of its payment sources is offered through this connector; the user can buy on the Rozo website\.$/);
+    expect(all!.summary).not.toMatch(/gift_quote/);
+    expect(first!.summary).toMatch(/to buy, the user can continue on the Rozo website\.$/);
+  });
+
+  it('the descriptions separate stock from purchase_status', async () => {
+    for (const flags of [ON, CATALOG_ONLY]) {
+      const tools = (await list(flags, router().fn)).filter((t) => CATALOG_TOOLS.includes(t.name));
+      expect(tools).toHaveLength(2);
+      for (const { description } of tools) {
+        expect(description).toMatch(/inventory_status is the stock when last checked \(observed_at\).*"unknown" \(not known: never call such an item available\)/);
+        expect(description).toMatch(/purchase_status is not stock: "buyable" only means the product is open for sale, even while sold out or unknown/);
+        expect(description).not.toMatch(/it is on sale|can be quoted and ordered|\blive\b/i);
+      }
+    }
+  });
+});
+
 describe('a catalog answer that cannot be read is an error, never an empty result', () => {
   const b = BRANDS[0]!;
   const both = async (name: string, args: unknown, json: unknown) => Promise.all([ON, CATALOG_ONLY].map((env) => call(name, args, fixed({ status: 200, json }).fn, HDR, env)));
@@ -1418,7 +1538,35 @@ describe('a catalog answer that cannot be read is an error, never an empty resul
       }
     }
     // Sold out: no packages is an answer.
-    for (const out of await both('gift_product_detail', { product_id: b.product_id }, { ...detail(b), packages: [] })) expect(out.summary).toContain('Packages: none.');
+    const none = { ...detail(b), inventory_status: 'sold_out', packages: [], purchase_schema: schemaFor(b.product_id, []) };
+    for (const out of await both('gift_product_detail', { product_id: b.product_id }, none)) {
+      expect(out.payload).toEqual(none);
+      expect(out.summary).toContain('Packages: none.');
+    }
+  });
+
+  it('a detail that does not say how to buy is refused and nothing of it is shown', async () => {
+    const changed = (edit: (properties: any, schema: any) => void) => {
+      const d: any = structuredClone(detail(b));
+      edit(d.purchase_schema.properties, d.purchase_schema);
+      return d;
+    };
+    for (const d of [
+      changed((_, x) => (x.properties = {})), changed((_, x) => delete x.properties), changed((_, x) => (x.properties = null)), changed((_, x) => (x.properties = [])),
+      ...['product_id', 'package_id', 'source'].flatMap((k) => [changed((p) => delete p[k]), changed((p) => (p[k] = null)), changed((p) => (p[k] = {}))]),
+      changed((p) => (p.product_id.const = 'steam-usa')),
+      changed((p) => (p.package_id.enum = [])), changed((p) => p.package_id.enum.pop()), changed((p) => p.package_id.enum.push('other<&>1')), changed((p) => (p.package_id.enum[0] = 'other<&>1')), changed((p) => p.package_id.enum.push(1)),
+      changed((p) => delete p.source.properties), changed((p) => delete p.source.properties.chainId.enum), changed((p) => (p.source.properties.chainId.enum = [])),
+      changed((p) => delete p.source['x-allowed-pairs']), changed((p) => (p.source['x-allowed-pairs'] = 'x')), changed((p) => (p.source['x-allowed-pairs'] = [{}])),
+      changed((p) => p.source['x-allowed-pairs'].push(null)), changed((p) => p.source['x-allowed-pairs'].push({ chainId: '8453' })),
+      { ...detail(b), packages: [] }, { ...detail(b), packages: [{ package_id: b.packages[0], face_amount: '0' }, { package_id: b.packages[1], face_amount: '60' }] },
+    ]) {
+      for (const out of await both('gift_product_detail', { product_id: b.product_id }, d)) {
+        expect(out.payload, JSON.stringify(d)).toEqual({ error: { code: 'PRODUCT_INCOMPLETE', message: expect.stringMatching(/without complete purchase details.*Do not tell the user that it can be bought/) } });
+        expect(out.isError).toBe(true);
+        expect(out.raw).not.toMatch(/Netflix|Packages:|gift_quote|Rozo website/);
+      }
+    }
   });
 
   it('detail of another product is refused and nothing of it is shown', async () => {
