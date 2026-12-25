@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { makeApi, type FetchLike } from './api';
 import { registerTools } from './tools';
-import { registerX402Tools } from './x402';
+import { registerX402Tools, type AgentKey } from './x402';
 import { registerFundingTools } from './funding';
 import { registerAgentCheckoutTools, type AcCredential } from './agent-checkout';
 import { registerGiftTools, type GiftCredential } from './gift';
@@ -11,7 +11,7 @@ import type { ClientForward } from './client-ip';
 import { SERVER_NAME, VERSION } from './version';
 import { ORDER_CAP_USD, capCreditsText, capInvoiceText } from './coins';
 
-export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () => number; agentKey?: string | null; forward?: ClientForward; x402?: boolean; agentCheckout?: boolean; acCredential?: AcCredential; gift?: boolean; giftOrders?: boolean; giftCredential?: GiftCredential; bridge?: boolean }): McpServer {
+export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () => number; agentKey?: AgentKey; forward?: ClientForward; x402?: boolean; agentCheckout?: boolean; acCredential?: AcCredential; gift?: boolean; giftOrders?: boolean; giftCredential?: GiftCredential; bridge?: boolean }): McpServer {
   const x402 = opts.x402 === true;
   const agentCheckout = opts.agentCheckout === true;
   const gift = opts.gift === true;
@@ -25,7 +25,7 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
         'Offer a native coin only when quote_invoice lists it in supportedSources for that invoice; a native order is exact-out, priced until quoteExpiresAt, up to ' + capCreditsText(ORDER_CAP_USD).replace(' credits', ' OpenRouter credits') + ' per invoice (about ' + capInvoiceText(ORDER_CAP_USD) + '; POL included).' +
         'TRON and TON: offer them when quote_invoice lists them; create_deposit_order returns one exact amount, address and (TON, when required) comment until expiresAt; send it exactly once, then call payment_status with the url (no rozoPaymentId). ' +
         (x402
-          ? 'x402 APIs: x402_topup funds a prepaid Rozo balance with USDC or USDT only (native coins and Lightning are for create_deposit_order); x402_sign returns a PAYMENT-SIGNATURE for one 402 requirement (USDC on Base only; Solana later). You make the paid HTTP request yourself. '
+          ? 'x402 APIs: x402_topup funds a prepaid Rozo balance with USDC or USDT only (native coins and Lightning are for create_deposit_order); x402_sign returns a PAYMENT-SIGNATURE for one 402 requirement (USDC on Base only; Solana later). You make the paid HTTP request yourself. The agent key is set on the connection, never as an argument. '
           : '') +
         (agentCheckout
           ? 'Agent Checkout (bound agents): agent_checkout_request_payment asks the owner to pay a Coinbase payment link; nothing is paid until the owner approves in Discord; then agent_checkout_request_status. The credential is set on the connection, never as an argument. '
@@ -44,7 +44,7 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
     },
   );
   registerTools(server, { api: makeApi(opts.fetchFn), src: opts.src, now: opts.now, fetchFn: opts.fetchFn });
-  if (x402) registerX402Tools(server, { fetchFn: opts.fetchFn, connectionKey: opts.agentKey ?? null });
+  if (x402) registerX402Tools(server, { fetchFn: opts.fetchFn, agentKey: opts.agentKey ?? { state: 'missing' } });
   if (agentCheckout) registerAgentCheckoutTools(server, { fetchFn: opts.fetchFn, credential: opts.acCredential ?? { state: 'missing' } });
   if (gift) registerGiftTools(server, { fetchFn: opts.fetchFn, credential: opts.giftCredential ?? { state: 'missing' }, now: opts.now, orders: opts.giftOrders === true });
   registerUpiTools(server, { fetchFn: opts.fetchFn, src: opts.src, now: opts.now });

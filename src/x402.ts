@@ -3,15 +3,17 @@
  *
  * Contract (rozo-mpprouter /v1/x402/*, same as the @rozoai/checkout CLI):
  *
- *   POST /v1/x402/keys    {}                                       -> { key }  (returned once)
+ *   POST /v1/x402/keys    {}                                       -> the key, once (called by the user, never by this server)
  *   POST /v1/x402/topup   { amount, token, chain }                 -> one-time deposit order
  *   POST /v1/x402/sign    { accepts, budget, idempotencyKey, ... } -> { paymentSignature } (PAYMENT-SIGNATURE value)
  *   Authorization: Bearer <agent key ak_...>
  *   503 = the payer is off for this key ("x402 payer not enabled").
  *
- * This server stores nothing. The agent key comes from the MCP connection's
- * Authorization header, or the tool's agentKey argument, and is forwarded to
- * Rozo only. It is never echoed back except once, when x402_topup creates it.
+ * Credential rule (same as the gift tools): the agent key comes ONLY from the
+ * MCP connection's headers ("X-Rozo-X402-Agent-Key", preferred, or
+ * "Authorization: Bearer ak_..."). It is never a tool argument, never created
+ * by a tool, never part of a result or an error, never stored, and is
+ * forwarded only to Rozo's x402 API.
  *
  * Payment leg: USDC on Base (eip155:8453) only, x402 scheme "exact". Solana
  * USDC is still recognized (constants and v1 alias kept) but refused with a
@@ -27,6 +29,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { UpstreamError, type FetchLike } from './api';
 import { isBlacklisted } from './blacklist';
+import { holdsCredential, maskCredentials } from './gift';
 import { SUPPORT } from './support';
 import { CLIENT_LABEL } from './version';
 
@@ -64,32 +67,48 @@ export const TOPUP_MIN_USD = 5;
 export const TOPUP_FEE_NOTE = 'The balance is credited the amount you pay minus the fee: 1%, rounded down to the cent. Top ups sent from Ethereum pay at least $0.10.';
 
 export const RETRYABLE_503 = new Set(['X402_RETRY', 'X402_PAYER_MODE_CHANGED', 'X402_LEDGER_UNAVAILABLE']);
-const DISABLED = 'x402 payer not enabled for this key right now; nothing was charged. Try again later, or email hi@rozo.ai with the masked key.';
+const DISABLED = 'x402 payer not enabled for this key right now; nothing was charged. Try again later, or email hi@rozo.ai (never send the key itself).';
 export const SOLANA_COMING_LATER = 'Solana payment leg is coming later';
 /** Networks this payer signs for today. */
 export const PAYABLE_NETWORKS = new Set<string>([NETWORK_BASE]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export const KEY_RE = /^ak_[A-Za-z0-9_-]{8,200}$/;
+/** Header that carries the agent key. "Authorization: Bearer ak_..." also works. */
+export const X402_KEY_HEADER = 'x-rozo-x402-agent-key';
+/** An agent key exactly as Rozo issues it: ak_ + 43 base64url characters. */
+const KEY_RE = /^ak_[A-Za-z0-9_-]{43}$/;
+
+export type AgentKey = { state: 'ok'; value: string } | { state: 'missing' } | { state: 'malformed' };
+
+const SET_HEADER = 'set it on this MCP connection as header "X-Rozo-X402-Agent-Key: ak_..." (or "Authorization: Bearer ak_...")';
+const KEY_REQUIRED =
+  'This tool needs a Rozo x402 agent key, read only from the headers of the MCP connection. The user creates one in their own terminal with ' +
+  `"curl -X POST ${X402_BASE}/keys" (it is shown once and owns the balance), stores it securely, and then has to ${SET_HEADER}. ` +
+  'Do not run that command for the user, and never ask for the key in the chat or a tool argument.';
+const KEY_MALFORMED =
+  'The x402 agent key configured on this MCP connection is malformed (it is ak_ followed by 43 characters). ' +
+  `Ask the user to check the connector configuration and ${SET_HEADER}. Never ask for the key in the chat.`;
+/** Fixed answer for a key in a tool argument. The value is never repeated and nothing is sent. */
+export const KEY_IN_ARGUMENT =
+  'An argument of this call looks like a credential, so nothing was sent. An agent key must never be pasted into the chat or a tool argument. ' +
+  `Tell the user to treat it as exposed: email ${SUPPORT.email} to have it suspended (without sending the key itself), create a new one, and ${SET_HEADER}.`;
 
 type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
 
+/** Output boundary: every result, success or error, is masked, so nothing Rozo echoes can carry a credential. */
 function ok(payload: unknown): ToolResult {
-  return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }] };
+  return { content: [{ type: 'text', text: maskCredentials(JSON.stringify(payload, null, 2)) }] };
 }
 
 function fail(code: string, message: string, extra: Record<string, unknown> = {}): ToolResult {
-  return { content: [{ type: 'text', text: JSON.stringify({ error: { code, message }, ...extra }, null, 2) }], isError: true };
+  return { ...ok({ error: { code, message }, ...extra }), isError: true };
 }
 
 function short(v: unknown, max = 300): string {
-  return String(v ?? '')
+  // Masked before the cut, so a truncated key cannot get past the output mask.
+  return maskCredentials(String(v ?? ''))
     .replace(/[\p{Cc}\p{Cf}]/gu, ' ')
     .replace(/\bak_[A-Za-z0-9_-]{8,}/g, 'ak_<redacted>')
     .slice(0, max);
-}
-
-function maskKey(key: string): string {
-  return key.length <= 10 ? '<redacted>' : `${key.slice(0, 3)}...${key.slice(-4)}`;
 }
 
 /** One call to Rozo's x402 API. A 503 becomes X402_PAYER_DISABLED. */
@@ -181,22 +200,25 @@ function rawUnsupportedReason(req: any): string | null {
 
 export interface X402Context {
   fetchFn: FetchLike;
-  /** Agent key from the MCP connection's Authorization header, if any. */
-  connectionKey: string | null;
+  /** Agent key from the MCP connection's headers. */
+  agentKey: AgentKey;
 }
 
-/** Bearer ak_... from an incoming request, or null. */
-export function agentKeyFromRequest(request: Request): string | null {
-  const h = request.headers.get('authorization') ?? '';
-  const m = /^Bearer\s+(ak_[A-Za-z0-9_-]{8,200})\s*$/i.exec(h);
-  return m?.[1] ?? null;
-}
-
-function resolveKey(ctx: X402Context, arg: string | undefined): { key: string | null; bad: boolean } {
-  if (arg !== undefined && arg !== '') {
-    return KEY_RE.test(arg) ? { key: arg, bad: false } : { key: null, bad: true };
+/**
+ * The agent key from an incoming MCP request. The dedicated header wins;
+ * otherwise "Authorization: Bearer ak_...". gb_ (gift) and ac_ (Agent
+ * Checkout) bearers are left to their own readers and are never read here.
+ */
+export function agentKeyFromRequest(request: Request): AgentKey {
+  const dedicated = (request.headers.get(X402_KEY_HEADER) ?? '').trim();
+  if (dedicated) {
+    const v = dedicated.replace(/^Bearer\s+/i, '').trim();
+    return KEY_RE.test(v) ? { state: 'ok', value: v } : { state: 'malformed' };
   }
-  return { key: ctx.connectionKey, bad: false };
+  const m = /^Bearer\s+(\S+)\s*$/i.exec(request.headers.get('authorization') ?? '');
+  const token = m?.[1] ?? '';
+  if (!token.startsWith('ak_')) return { state: 'missing' };
+  return KEY_RE.test(token) ? { state: 'ok', value: token } : { state: 'malformed' };
 }
 
 function fromError(err: unknown): ToolResult {
@@ -206,14 +228,35 @@ function fromError(err: unknown): ToolResult {
 
 const PAY_LEG = 'The x402 payment leg is USDC on Base (eip155:8453) only, scheme "exact"; Solana payment leg is coming later. USDT can fund the balance (x402_topup) but never pays a seller directly.';
 
-const agentKeySchema = z
-  .string()
-  .max(220)
-  .optional()
-  .describe('Agent key (ak_...). Prefer setting it once as "Authorization: Bearer ak_..." on the MCP connection; this argument overrides that. Never share it.');
+/** Schema error text: an argument the schema refuses never reaches the guard in `tool`, but gets the same answer. */
+const argError = (help?: string) => ({ error: (issue: { input?: unknown }) => (holdsCredential(issue.input) ? KEY_IN_ARGUMENT : help) });
+const arg = (max: number) => z.string(argError()).max(max, argError());
+const jsonObject = () => z.record(z.string(), z.unknown(), argError());
+
+/** An object schema that refuses unknown arguments, agentKey included. The refused name is not repeated: it is text from the caller. */
+const strictInput = (shape: z.ZodRawShape) =>
+  z.strictObject(
+    shape,
+    argError(`Unknown argument, so nothing was sent. This tool takes only: ${Object.keys(shape).join(', ')}. The agent key is never an argument: ${SET_HEADER}.`),
+  );
 
 export function registerX402Tools(server: McpServer, ctx: X402Context): void {
-  server.registerTool(
+  const requiredKey = (): string | ToolResult => {
+    if (ctx.agentKey.state === 'ok') return ctx.agentKey.value;
+    return ctx.agentKey.state === 'malformed' ? fail('X402_KEY_MALFORMED', KEY_MALFORMED) : fail('X402_NO_KEY', KEY_REQUIRED);
+  };
+
+  /**
+   * The only way an x402 tool is registered. The input schema is strict,
+   * because the SDK otherwise drops unknown arguments before the handler sees
+   * them; the credential guard then runs before every handler, for every argument.
+   */
+  const tool = ((name: string, config: any, handler: (args: any, extra: any) => Promise<ToolResult>) =>
+    (server.registerTool as any).call(server, name, { ...config, inputSchema: strictInput(config.inputSchema) }, async (args: any, extra: any) =>
+      holdsCredential(args) ? fail('CREDENTIAL_IN_ARGUMENT', KEY_IN_ARGUMENT) : handler(args, extra),
+    )) as unknown as typeof server.registerTool;
+
+  tool(
     'x402_topup',
     {
       title: 'Top up the x402 balance',
@@ -224,18 +267,17 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
         ' Topup coins: USDC/USDT on Ethereum, BNB Chain, Polygon, Solana, Arbitrum; USDC on Base, Stellar. ' +
         'Native coins (ETH, BNB, SOL, ...) and BTC/Lightning are not accepted for top ups. Holding a native coin or sats? Use create_deposit_order / ROZO Checkout to top up OpenRouter instead. ' +
         PAY_LEG +
-        ' Without an agent key, one is created and returned ONCE in this result: store it, it owns the balance. Minimum $5.',
+        ' The agent key is read only from the headers of the MCP connection, never from an argument. Minimum $5.',
       inputSchema: {
-        amount: z.string().max(16).describe(`USD amount you pay, e.g. "20". ${TOPUP_FEE_NOTE} Minimum 5.`),
-        token: z.string().min(2).max(8).describe('Coin you will send: USDC or USDT (USDT not on Base or Stellar).'),
+        amount: arg(16).describe(`USD amount you pay, e.g. "20". ${TOPUP_FEE_NOTE} Minimum 5.`),
+        token: arg(8).min(2, argError()).describe('Coin you will send: USDC or USDT (USDT not on Base or Stellar).'),
         chain: z
-          .enum(TOPUP_CHAINS, { error: `chain must be one of ${TOPUP_CHAINS.join(', ')}. ${TOPUP_STABLE_ONLY}` })
+          .enum(TOPUP_CHAINS, argError(`chain must be one of ${TOPUP_CHAINS.join(', ')}. ${TOPUP_STABLE_ONLY}`))
           .describe('Chain id: "1" Ethereum, "56" BNB Chain, "137" Polygon, "900" Solana, "42161" Arbitrum, "8453" Base, "1500" Stellar.'),
-        agentKey: agentKeySchema,
       },
       annotations: { title: 'Top up the x402 balance', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    async ({ amount, token, chain, agentKey }) => {
+    async ({ amount, token, chain }) => {
       try {
         const amt = amount.trim();
         if (!/^\d+(\.\d{1,2})?$/.test(amt)) return fail('BAD_VALUE', 'amount must be a USD amount like "20" or "20.50".');
@@ -248,17 +290,8 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
         if (!row || !(row.tokens as readonly string[]).includes(tok)) {
           return fail('UNSUPPORTED_SOURCE', `${tok} on ${row?.name ?? chain} is not a topup coin.`, { topupSources: TOPUP_SOURCES });
         }
-        const resolved = resolveKey(ctx, agentKey);
-        if (resolved.bad) return fail('BAD_KEY', 'agentKey must look like ak_...');
-        let key = resolved.key;
-        let createdKey: string | null = null;
-        if (!key) {
-          const k = await x402Request(ctx.fetchFn, 'POST', '/keys', null, {});
-          const newKey = pick(k, 'key', 'agentKey', 'apiKey');
-          if (typeof newKey !== 'string' || !KEY_RE.test(newKey)) return fail('X402_BAD_KEY', 'Rozo did not return an agent key.');
-          key = newKey;
-          createdKey = newKey;
-        }
+        const key = requiredKey();
+        if (typeof key !== 'string') return key;
         // `source` repeats the choice in create-invoice's shape: a router reading
         // only `source` would otherwise fall back to its default coin.
         const resp = await x402Request(ctx.fetchFn, 'POST', '/topup', key, {
@@ -279,12 +312,6 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
         }
         const memo = pick(resp, 'memo', 'receiverMemo', 'deposit.memo');
         return ok({
-          ...(createdKey
-            ? {
-                agentKey: createdKey,
-                agentKeyNotice: 'New agent key, shown only this once. Store it securely (it owns your x402 balance) and pass it as "Authorization: Bearer <key>" on the MCP connection from now on.',
-              }
-            : { agentKeyMasked: maskKey(key) }),
           orderId: pick(resp, 'paymentId', 'orderId', 'rozoPaymentId', 'id'),
           deposit: {
             chain: gotChain ?? chain,
@@ -310,7 +337,7 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
     },
   );
 
-  server.registerTool(
+  tool(
     'x402_sign',
     {
       title: 'Sign an x402 payment',
@@ -319,23 +346,22 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
         'Returns the value to send in the PAYMENT-SIGNATURE header (x402 v1: X-PAYMENT); replay the same request with it. ' +
         'Same fields as POST /v1/x402/sign: accepts, budget, idempotencyKey. ' +
         PAY_LEG +
-        ' Generate one idempotencyKey (UUID) per payment and reuse it on every retry: the same key returns the same signature instead of charging twice. ' +
+        ' The agent key is read only from the headers of the MCP connection, never from an argument. Generate one idempotencyKey (UUID) per payment and reuse it on every retry: the same key returns the same signature instead of charging twice. ' +
         'Never send Rozo your request body, headers or the seller API keys; only the accepts entry. A 503 (other than X402_RETRY) means the x402 payer is not enabled for this key; nothing was charged.',
       inputSchema: {
         accepts: z
-          .array(z.record(z.string(), z.unknown()))
-          .min(1)
-          .max(8)
+          .array(jsonObject(), argError())
+          .min(1, argError())
+          .max(8, argError())
           .describe('Payment requirement(s) copied verbatim from the 402 challenge "accepts" list. Pass the one you chose.'),
-        budget: z.string().max(16).describe('Most this one payment may cost, in USD, e.g. "0.50". Rozo refuses to sign above it.'),
-        idempotencyKey: z.string().max(64).describe('UUID you generate once per payment and reuse on retries.'),
-        x402Version: z.number().int().min(1).max(9).optional().describe('x402Version from the challenge (2 if it came in the PAYMENT-REQUIRED header).'),
-        resource: z.record(z.string(), z.unknown()).optional().describe('The "resource" object from the challenge, if present.'),
-        agentKey: agentKeySchema,
+        budget: arg(16).describe('Most this one payment may cost, in USD, e.g. "0.50". Rozo refuses to sign above it.'),
+        idempotencyKey: arg(64).describe('UUID you generate once per payment and reuse on retries.'),
+        x402Version: z.number(argError()).int().min(1).max(9).optional().describe('x402Version from the challenge (2 if it came in the PAYMENT-REQUIRED header).'),
+        resource: jsonObject().optional().describe('The "resource" object from the challenge, if present.'),
       },
       annotations: { title: 'Sign an x402 payment', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ accepts, budget, idempotencyKey, x402Version, resource, agentKey }) => {
+    async ({ accepts, budget, idempotencyKey, x402Version, resource }) => {
       try {
         if (!UUID_RE.test(idempotencyKey)) return fail('BAD_VALUE', 'idempotencyKey must be a UUID. Generate one per payment and reuse it on retries.');
         if (!/^\d+(\.\d{1,6})?$/.test(budget.trim())) return fail('BAD_VALUE', 'budget must be a USD amount like "0.50".');
@@ -347,11 +373,8 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
         for (const req of accepts) {
           if (isBlacklisted((req as any).payTo)) return fail('BLACKLIST_HIT', 'payTo matches a known compromised address. Refusing to pay.');
         }
-        const resolved = resolveKey(ctx, agentKey);
-        if (resolved.bad) return fail('BAD_KEY', 'agentKey must look like ak_...');
-        if (!resolved.key) {
-          return fail('X402_NO_KEY', 'No agent key. Call x402_topup first (it creates one), then send it as "Authorization: Bearer ak_..." or the agentKey argument.');
-        }
+        const key = requiredKey();
+        if (typeof key !== 'string') return key;
         const body = {
           ...(x402Version !== undefined ? { x402Version } : {}),
           ...(resource !== undefined ? { resource } : {}),
@@ -361,7 +384,7 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
           maxAmountUsd: budget.trim(),
           idempotencyKey,
         };
-        const resp = await x402Request(ctx.fetchFn, 'POST', '/sign', resolved.key, body);
+        const resp = await x402Request(ctx.fetchFn, 'POST', '/sign', key, body);
         const signature =
           pick(resp, 'paymentSignature', 'PAYMENT-SIGNATURE', 'signature', 'headerValue', 'header.value') ??
           (resp?.paymentPayload && typeof resp.paymentPayload === 'object' ? btoa(JSON.stringify(resp.paymentPayload)) : null);

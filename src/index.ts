@@ -3,7 +3,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { srcFromRequestUrl } from './attribution';
 import { buildServer } from './server';
 import { clientForwardFrom } from './client-ip';
-import { agentKeyFromRequest } from './x402';
+import { agentKeyFromRequest, X402_KEY_HEADER } from './x402';
 import { acCredentialFromRequest } from './agent-checkout';
 import { giftCredentialFromRequest } from './gift';
 import { SERVER_NAME, VERSION } from './version';
@@ -75,22 +75,24 @@ export function bridgeToolsEnabled(env: Env): boolean {
 
 export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch, env: Env = {}): Promise<Response> {
   // Stateless: a fresh server + transport per request, no session ids.
-  // The optional x402 agent key travels as "Authorization: Bearer ak_..." on the
-  // MCP request. It is forwarded to Rozo's x402 API only and never stored.
+  // The x402 agent key travels as "X-Rozo-X402-Agent-Key" or "Authorization:
+  // Bearer ak_..."; it is read only while the x402 tools are on, forwarded to
+  // Rozo's x402 API only, never stored, logged or echoed.
   // The Agent Checkout credential travels as "Authorization: Bearer ac_..." or
   // "X-Rozo-Agent-Checkout-Credential"; it is forwarded to mpprouter's
   // /v1/agent-checkout API only, never stored, logged or echoed.
   // The gift buyer credential travels as "X-Rozo-Gift-Buyer-Token" or
   // "Authorization: Bearer gb_live_..."; it is forwarded to mpprouter's gift
   // purchase API (/v1/catalog, /v1/quotes, /v1/orders) only, same rules.
+  const x402 = x402ToolsEnabled(env);
   const agentCheckout = agentCheckoutToolsEnabled(env);
   const gift = giftToolsEnabled(env);
   const server = buildServer({
     fetchFn: (u, i) => fetchFn(u, i),
     src: srcFromRequestUrl(request.url),
-    agentKey: agentKeyFromRequest(request),
     forward: clientForwardFrom(request, env.ROZO_PROXY_SECRET),
-    x402: x402ToolsEnabled(env),
+    x402,
+    agentKey: x402 ? agentKeyFromRequest(request) : { state: 'missing' },
     agentCheckout,
     acCredential: agentCheckout ? acCredentialFromRequest(request) : { state: 'missing' },
     gift,
@@ -114,7 +116,12 @@ export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch,
 export default {
   async fetch(request: Request, env: Env = {}): Promise<Response> {
     const { pathname } = new URL(request.url);
-    if (request.method === 'OPTIONS') return withCors(new Response(null, { status: 204 }));
+    if (request.method === 'OPTIONS') {
+      const res = withCors(new Response(null, { status: 204 }));
+      // Named only while the x402 tools are on, so the public answer is unchanged.
+      if (x402ToolsEnabled(env)) res.headers.set('access-control-allow-headers', `${CORS['access-control-allow-headers']}, ${X402_KEY_HEADER}`);
+      return res;
+    }
     if (pathname === '/healthz') return json({ ok: true, name: SERVER_NAME, version: VERSION });
     if ((request.method === 'GET' || request.method === 'HEAD') &&
         (pathname === '/tools' || ((pathname === '/' || pathname === '/mcp') && wantsPage(request)))) {

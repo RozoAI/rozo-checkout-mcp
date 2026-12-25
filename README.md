@@ -123,8 +123,8 @@ live entries' slug, name, site, blurb, rails, category and aliases into `SNAPSHO
 
 `src/payment-options.ts` holds OpenRouter's fees with the page they were read from and `THIRD_PARTY_AS_OF`. Re-check
 them on openrouter.ai and bump the date; leave a value out (`"unknown"`) rather than guess.
-| `x402_topup` (hidden unless `EXPOSE_X402_TOOLS=1`) | `{ amount, token, chain, agentKey? }` | Fund a prepaid Rozo x402 balance with USDC or USDT (one-time deposit address, you pay from your own wallet). `amount` is what you pay; the balance is credited that amount minus the fee: 1%, rounded down to the cent. Top ups sent from Ethereum pay at least $0.10. Without an agent key, one is created and returned once. |
-| `x402_sign` (hidden unless `EXPOSE_X402_TOOLS=1`) | `{ accepts, budget, idempotencyKey, x402Version?, resource?, agentKey? }` | For one requirement from an x402 `402` challenge, returns the `PAYMENT-SIGNATURE` value paid from that balance. You make and replay the HTTP request yourself. |
+| `x402_topup` (hidden unless `EXPOSE_X402_TOOLS=1`) | `{ amount, token, chain }` | Fund a prepaid Rozo x402 balance with USDC or USDT (one-time deposit address, you pay from your own wallet). `amount` is what you pay; the balance is credited that amount minus the fee: 1%, rounded down to the cent. Top ups sent from Ethereum pay at least $0.10. Needs the agent key header (below); it never creates a key. |
+| `x402_sign` (hidden unless `EXPOSE_X402_TOOLS=1`) | `{ accepts, budget, idempotencyKey, x402Version?, resource? }` | For one requirement from an x402 `402` challenge, returns the `PAYMENT-SIGNATURE` value paid from that balance. You make and replay the HTTP request yourself. |
 
 ### x402 tools
 
@@ -142,10 +142,22 @@ Polygon, Arbitrum and USDC on Solana, BNB Chain, Ethereum, Polygon, Arbitrum, Ba
 `X402_TOPUP_SOURCE_UNSUPPORTED`. USDT only funds the balance; sellers are paid in USDC. Holding a native coin
 or sats? Use them to top up OpenRouter with ROZO Checkout (`create_deposit_order`, or https://checkout.rozo.ai).
 
-- Agent key: set it once on the connection as `Authorization: Bearer ak_...`
-  (`claude mcp add --transport http rozo-checkout <url> --header "Authorization: Bearer ak_..."`), or pass
-  `agentKey` per call. The server never stores it and never echoes it, except the one time
-  `x402_topup` creates it.
+- Agent key (`ak_` + 43 characters): the user creates it in their own terminal with
+  `curl -X POST https://apiserver.mpprouter.dev/v1/x402/keys` (it is shown once and owns the balance) and
+  sets it on the MCP connection:
+
+  ```bash
+  claude mcp add --transport http rozo-checkout <url> \
+    --header "X-Rozo-X402-Agent-Key: ak_..."
+  ```
+
+  `Authorization: Bearer ak_...` also works; when both are set, `X-Rozo-X402-Agent-Key` wins, and a malformed
+  value there is refused (`X402_KEY_MALFORMED`), never replaced by the other header. Without a key both tools
+  answer `X402_NO_KEY` and Rozo is not called.
+- The key is never a tool argument, a result, an error text or a log line, and the server does not store it.
+  Both tools refuse unknown arguments, `agentKey` included, and any call whose arguments contain a credential
+  (`CREDENTIAL_IN_ARGUMENT`); nothing is sent and the value is not repeated. Credential shapes in Rozo's answers
+  are masked.
 - Idempotency: generate one UUID per payment and reuse it on every retry of `x402_sign`; the same key
   returns the same signature instead of charging twice. Error results carry the key back.
 - A `503` from Rozo (other than the retryable `X402_RETRY`, `X402_PAYER_MODE_CHANGED`,

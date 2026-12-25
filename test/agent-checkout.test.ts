@@ -5,7 +5,7 @@ import { X402_BASE } from '../src/x402';
 
 const CRED = 'ac_test_' + 'A'.repeat(20) + '_-' + 'b'.repeat(21); // 43 base64url chars
 const CRED2 = 'ac_live_' + 'Z'.repeat(43);
-const AK = 'ak_testkey_1234567890';
+const AK = 'ak_testkey_' + '1234567890'.repeat(4).slice(0, 35); // synthetic, 43 chars after the prefix
 const LINK = 'https://payments.coinbase.com/payment-links/pl_01TEST';
 const SR_ID = '0f8fad5b-d9cb-469f-a165-70867728950e';
 const ON: Env = { EXPOSE_AGENT_CHECKOUT_TOOLS: '1' };
