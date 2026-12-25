@@ -31,6 +31,7 @@ import {
   BOUNCED_GUIDANCE,
   FUNDS_SEEN_GUIDANCE,
   REFUNDED_GUIDANCE,
+  bridgeMoneyDetected,
   bridgeState,
   fundsSeen,
   isBounced,
@@ -753,12 +754,12 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         }
         const source = payment?.source ?? {};
         const status = str(payment?.status);
-        const unsettled = unsettledPayin(payment);
+        const unsettled = bridge ? null : unsettledPayin(payment);
         const bounced = isBounced(status);
         const seen = fundsSeen(payment);
         // A refunded order was paid, also when no pay-in is recorded on it.
         const refunded = status === 'payment_refunded';
-        const funded = bounced || refunded || seen || unsettled !== null || moneyDetected(source, status);
+        const funded = bridge ? bridgeMoneyDetected(payment) : bounced || refunded || seen || unsettled !== null || moneyDetected(source, status);
         const settled = router?.coinbase?.settled === true;
         return ok({
           rozoPaymentId: id,
@@ -774,7 +775,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           payin: {
             chainId: str(source.chainId),
             tokenSymbol: str(source.tokenSymbol),
-            expected: str(source.amount),
+            expected: bridge?.state === 'started_unconfirmed' ? null : str(source.amount),
             amountUnit: str(source.amountUnit),
             received: str(source.amountReceived),
             txHash: str(source.txHash, 200),
@@ -782,7 +783,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             senderAddressMasked: mask(source.senderAddress),
           },
           // A bounced or refunded order is closed upstream, and funds already seen may cover the rest: never advertise a top-up then.
-          ...(unsettled && !bridge ? { unsettledPayin: bounced || refunded || seen ? { ...unsettled, canTopUp: false } : unsettled } : {}),
+          ...(unsettled ? { unsettledPayin: bounced || refunded || seen ? { ...unsettled, canTopUp: false } : unsettled } : {}),
           payout: { txHash: str(payment?.destination?.txHash, 200), confirmedAt: str(payment?.destination?.confirmedAt) },
           support: SUPPORT,
           guidance: bridge
