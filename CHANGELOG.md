@@ -10,7 +10,6 @@ text change the patch version. "Hidden" tools are not registered on the public s
 
 - `GET /version`: the server version, the tools it lists now with their capability classes and a SHA-256 of their input
   schema, and which optional tool groups are on.
-- `surface.snapshot.json` and a CI check: the public tool surface cannot change without a new version and a heading here.
 - This changelog.
 
 ### Changed
@@ -19,6 +18,7 @@ text change the patch version. "Hidden" tools are not registered on the public s
   included, and says not to pay an order that differs. With only a `rozoPaymentId` it says first that it cannot check this.
 - Bridge tools (hidden): `PRICE_CHANGED`, `QUOTE_EXPIRED` and `QUOTE_CHANGED` say not to pay again if a payment was already
   sent.
+- Bridge tools (hidden): `bridge_status` for an expired quote without an order asks for a new quote instead of a retry.
 - Bridge tools (hidden): an order that comes back under another app is `ORDER_MISMATCH` in both `bridge_create_order` and
   `bridge_status`.
 

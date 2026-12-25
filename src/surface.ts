@@ -1,4 +1,4 @@
-/** The tool surface as GET /version and surface.snapshot.json give it: names, capability classes, schema digests. */
+/** The tool surface as GET /version gives it: names, capability classes, schema digests. */
 import { TOOL_CAPABILITIES, type Capability } from './server';
 import { sha256Hex } from './sha256';
 

@@ -15,7 +15,7 @@ import { ORDER_CAP_USD, capCreditsText, capInvoiceText } from './coins';
  * What a tool can do, for GET /version:
  *   read                  looks something up
  *   quote                 prices something
- *   create_order          a write: creates or advances an order, or spends a balance
+ *   create_order          a write: creates or advances an order, opens an invoice, or spends a balance
  *   payment_instructions  the answer can carry what to pay, or what to sign
  */
 export type Capability = 'read' | 'quote' | 'create_order' | 'payment_instructions';
@@ -39,7 +39,8 @@ export const TOOL_CAPABILITIES: Readonly<Record<string, readonly Capability[]>> 
   // registerGiftTools
   gift_catalog_search: ['read'],
   gift_product_detail: ['read'],
-  gift_quote: ['quote'],
+  // A payable quote opens a supplier invoice.
+  gift_quote: ['quote', 'create_order'],
   gift_create_order: ['create_order', 'payment_instructions'],
   gift_order_status: ['read', 'payment_instructions'],
   gift_list_orders: ['read', 'payment_instructions'],

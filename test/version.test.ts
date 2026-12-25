@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 // @ts-ignore: @types/node is not installed (Workers types only); vitest runs these tests in Node.
 import { createHash } from 'node:crypto';
-import worker, { handleMcp, type Env } from '../src/index';
+// @ts-ignore: see above.
+import { readFileSync } from 'node:fs';
+import worker, { type Env } from '../src/index';
 import { TOOL_CAPABILITIES } from '../src/server';
 import { canonicalJson } from '../src/surface';
+import { VERSION } from '../src/version';
 import pkg from '../package.json';
 
 const FLAGS = ['EXPOSE_BRIDGE_TOOLS', 'EXPOSE_GIFT_TOOLS', 'EXPOSE_GIFT_ORDER_TOOLS', 'EXPOSE_X402_TOOLS', 'EXPOSE_AGENT_CHECKOUT_TOOLS'] as const;
@@ -14,14 +17,14 @@ const COMBINATIONS: Env[] = Array.from({ length: 2 ** FLAGS.length }, (_, n) => 
 
 const get = (env: Env, init?: RequestInit) => worker.fetch(new Request('https://mcp.rozo.ai/version', init), env);
 
+/** tools/list of the public route itself, so that nothing between the route and the tools is skipped. */
 async function listed(env: Env): Promise<any[]> {
-  const res = await handleMcp(
+  const res = await worker.fetch(
     new Request('https://mcp.rozo.ai/mcp', {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     }),
-    fetch,
     env,
   );
   return ((await res.json()) as any).result.tools;
@@ -30,6 +33,11 @@ async function listed(env: Env): Promise<any[]> {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('GET /version', () => {
+  it('gives the version of package.json, which CHANGELOG.md describes', () => {
+    expect(VERSION).toBe(pkg.version);
+    expect(readFileSync('CHANGELOG.md', 'utf8')).toMatch(new RegExp(`^## \\[${pkg.version.replaceAll('.', '\\.')}\\] - `, 'm'));
+  });
+
   it('with every flag off: 14 tools, every switch false, never cached', async () => {
     const res = await get({});
     expect(res.status).toBe(200);

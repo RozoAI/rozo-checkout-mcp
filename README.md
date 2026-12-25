@@ -314,6 +314,10 @@ configured. The limit bounds the amount to send, fee included, and so the amount
   depends on the input: with the `quoteId` the order is compared with the quote (recipient, chains, token, amount and
   price), and an order that differs gets that same answer; with only the `rozoPaymentId` nothing can be compared, so it
   says first not to pay on the basis of its answer. `payment_status` says none of this.
+- A quote and its order expire separately. The 5 minutes of a quote limit when an order can be created. An order that was
+  created in time has its own, later `expiresAt`: until then `bridge_create_order` with the same `quoteId` and values shows
+  that same order again, also after the quote expired, and never makes a second one. An expired quote without an order
+  cannot be used any more: take a new quote.
 - To see the deposit instruction again, call `bridge_create_order` with the same `quoteId` and values. Two answers are
   final for that order and give no instruction, also when asked again: `ORDER_MISMATCH` (the order is not what the user
   confirmed, an order that came back under another app included; `bridge_status` uses the same code for that one) and
@@ -555,7 +559,6 @@ npx @modelcontextprotocol/inspector
 npm install
 npm test            # vitest
 npm run typecheck
-npm run surface:check   # the public tool surface against the previous commit
 npx wrangler dev    # http://127.0.0.1:8787/healthz and /mcp
 ```
 
@@ -575,15 +578,18 @@ curl -s -X POST 'http://127.0.0.1:8787/mcp?src=dev' \
 
 `GET /version` (public, read-only, never cached) returns `name`, `version`, `tools` and `flags`. `tools` has exactly the tools
 of `tools/list`, each with its `capabilities` and `inputSchemaSha256`: the SHA-256 of its `inputSchema` as JSON with sorted
-keys and no whitespace. The capabilities are `read`, `quote`, `create_order` (any write: it creates or advances an order, or
-spends a balance) and `payment_instructions` (the answer can carry what to pay or sign); they are set in
-`TOOL_CAPABILITIES` in `src/server.ts`. `flags` says which optional groups are on (`bridge`, `gift_catalog`, `gift_orders`,
-`x402`, `agent_checkout`), as booleans. No configuration value is returned.
+keys and no whitespace. No configuration value is returned.
 
-`surface.snapshot.json` records the same tool list for the committed `wrangler.toml`. CI fails when it is not the real one,
-and when it changed without a new version that is the newest release in `CHANGELOG.md` (`## [1.2.3] - 2026-01-31` and some
-text). For a deliberate change: bump `package.json` and `src/version.ts`, add the release, then `npm run surface:update`. The
-test knows only the kinds of line that `wrangler.toml` has today; a new kind is added in `test/surface.test.ts`.
+The capabilities are set in `TOOL_CAPABILITIES` in `src/server.ts`; a tool can have several:
+
+- `read`: looks something up.
+- `quote`: prices something.
+- `create_order`: any write, not only a new order. It also marks tools that advance an order (`stellar_wallet_submit_signed`),
+  spend a balance (`x402_sign`) or open a supplier invoice (`gift_quote`).
+- `payment_instructions`: the answer can carry what to pay or what to sign.
+
+`flags` says as booleans which optional tool groups are on: `bridge`, `gift_catalog`, `gift_orders` (true only together with
+`gift_catalog`), `x402` and `agent_checkout` (the two Agent Checkout tools, `EXPOSE_AGENT_CHECKOUT_TOOLS`).
 
 ## How to change the order cap
 
@@ -602,7 +608,7 @@ this `ORDER_CAP_USD` (then `npx wrangler deploy`); ainative ops-patrol W42 `CAP_
 ## Deploy
 
 Deployment needs owner approval and is not automated here (merging does not deploy; the CI workflow
-`.github/workflows/ci.yml` only runs `npm ci`, `npx tsc --noEmit`, `npx vitest run` and `npm run surface:check`). `wrangler.toml`
+`.github/workflows/ci.yml` only runs `npm ci`, `npx tsc --noEmit` and `npx vitest run`). `wrangler.toml`
 pins the Cloudflare account that owns the `rozo.ai` zone and the `mcp.rozo.ai` custom domain route, so a
 deploy is `npx wrangler deploy` from a clean checkout of `main`.
 

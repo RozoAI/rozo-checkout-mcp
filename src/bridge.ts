@@ -333,6 +333,12 @@ async function newQuoteId(p: Plan, send: bigint, expiresMs: number): Promise<str
   return `bq1_${expires}_${nonce}_${await quoteDigest(p, send, expires, nonce)}`;
 }
 
+/** Is the time to create an order from this quote over? An order it made before has its own expiry. */
+function quoteExpired(quoteId: string, nowMs: number): boolean {
+  const parts = QUOTE_ID_RE.exec(quoteId);
+  return parts === null || parseInt(parts[1]!, 36) <= nowMs;
+}
+
 /** The one upstream orderId of a quote. */
 export async function bridgeOrderId(quoteId: string): Promise<string> {
   return BRIDGE_ORDER_PREFIX + (await sha256Hex(`rozo-mcp-bridge-order:v1\n${quoteId}`)).slice(0, 40);
@@ -635,7 +641,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
           return orderResult(latest, p, send, quoteId, true, now());
         }
 
-        const expired = () => parseInt(parts[1]!, 36) <= now();
+        const expired = () => quoteExpired(quoteId, now());
         const refuseExpired = () => fail('QUOTE_EXPIRED', `This quote has expired and has no order. Nothing was created, so there is nothing to pay. ${START_OVER}`);
         if (expired()) return refuseExpired();
         const [fresh] = await Promise.all([readQuote(f, p), p.to === 'stellar' ? requireTrustline(f, p.address, p.amount) : null]);
@@ -689,6 +695,9 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         const o = await readOrder(f, id !== undefined ? { id } : { orderId: await bridgeOrderId(quoteId!) });
         if (o === null) return fail('STATUS_UNAVAILABLE', 'The order status is not available right now. Do not pay again; retry in a minute.');
         if (o === 'none') {
+          if (quoteId !== undefined && quoteExpired(quoteId, now())) {
+            return fail('NO_ORDER', `This quote has no order and has expired, so it cannot make one any more. If bridge_create_order was called less than 30 seconds ago, check once more. ${START_OVER}`);
+          }
           return quoteId !== undefined
             ? fail('NO_ORDER', 'This quote has no order. If bridge_create_order was called less than 30 seconds ago, check once more. After that it is safe to call it again with the SAME quoteId and values: one quoteId can only make one order.')
             : fail('ORDER_NOT_FOUND', 'No order has this rozoPaymentId. Check the id. Do not pay again.');

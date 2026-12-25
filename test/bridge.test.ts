@@ -506,6 +506,33 @@ describe('bridge_create_order', () => {
     expect(down.creates()).toHaveLength(0);
   });
 
+  it('the order outlives its quote: the same order is shown until its own expiry, and never a second one', async () => {
+    const start = Date.now();
+    vi.useFakeTimers({ now: start, toFake: ['Date'] });
+    try {
+      const b = backend();
+      const args = await confirmed(b.fn);
+      const first = await call('bridge_create_order', args, b.fn);
+      expect(first.isError).toBe(false);
+      expect(first.p.replayed).toBe(false);
+      vi.setSystemTime(start + 6 * 60_000);
+      const again = await call('bridge_create_order', args, b.fn);
+      expect(again.isError).toBe(false);
+      expect(again.p).toMatchObject({ rozoPaymentId: ORDER_ID, replayed: true, deposit: first.p.deposit });
+      expect(again.p.instructions[0]).toBe('If you already sent this payment, do NOT send again; check bridge_status.');
+      expect((await call('bridge_status', { quoteId: args.quoteId }, b.fn)).p).toMatchObject({ rozoPaymentId: ORDER_ID, state: 'awaiting_payment' });
+      // The order of the double expires after an hour.
+      vi.setSystemTime(start + 61 * 60_000);
+      const over = await call('bridge_create_order', args, b.fn);
+      expect(over.p).toMatchObject({ error: { code: 'ORDER_NOT_PAYABLE' }, state: 'expired' });
+      expect(over.p.deposit).toBeUndefined();
+      expect(over.text).not.toContain(SOL_OFF_CURVE);
+      expect(b.creates()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a slow re-quote does not carry an expired quote through', async () => {
     const start = Date.now();
     vi.useFakeTimers({ now: start, toFake: ['Date'] });
@@ -921,6 +948,25 @@ describe('bridge_status', () => {
     expect((await call('bridge_status', { quoteId: args.quoteId }, b.fn)).p.error.code).toBe('NO_ORDER');
     await call('bridge_create_order', args, b.fn);
     expect((await call('bridge_status', { quoteId: args.quoteId }, b.fn)).p).toMatchObject({ rozoPaymentId: ORDER_ID, state: 'awaiting_payment' });
+  });
+
+  it('by quoteId without an order: retry only while the quote is valid, then a new quote', async () => {
+    const start = Date.now();
+    vi.useFakeTimers({ now: start, toFake: ['Date'] });
+    try {
+      const b = backend();
+      const { quoteId } = await confirmed(b.fn);
+      const read = async () => (await call('bridge_status', { quoteId }, b.fn)).p.error;
+      vi.setSystemTime(start + 5 * 60_000 - 1);
+      expect(await read()).toMatchObject({ code: 'NO_ORDER', message: expect.stringMatching(/safe to call it again with the SAME quoteId/) });
+      vi.setSystemTime(start + 5 * 60_000);
+      const late = await read();
+      expect(late.code).toBe('NO_ORDER');
+      expect(late.message).toMatch(/has expired.*check once more\. If a payment for this request was already sent, do not pay again and contact hi@rozo\.ai/);
+      expect(late.message).not.toMatch(/SAME quoteId|call it again/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('bad input and failed reads', async () => {
