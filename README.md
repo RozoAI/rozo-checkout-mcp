@@ -238,6 +238,7 @@ and the server instructions do not mention them. The Router API has its own swit
   expired (`payment_status` is then `not_refreshed`) nor as ready to claim (`fulfillment_status` is then
   `not_refreshed`), and `next_action` is `{ type: "read_order_status" }`. Read the order
   with `gift_order_status` before paying or ordering again; a list alone never shows that a new order is safe.
+  A stored review or finished state is shown with the note that it may be out of date.
 - An order whose product, total, chain or token is not what the caller gave as confirmed shows `do_not_pay`
   (`not_as_confirmed`), in `gift_create_order` and in `gift_order_status`. Without all four values `gift_order_status`
   shows no instruction either (`confirmation_missing`, with their names in `pass`). An order that is created as `wait`
@@ -253,15 +254,16 @@ and the server instructions do not mention them. The Router API has its own swit
 - Payment sources offered: USDC and USDT on Ethereum, BNB Chain, Polygon and Arbitrum; USDC on Base; USDC, USDT and SOL
   on Solana. One table (`OFFERED` in `src/gift.ts`) serves both `gift_quote` and the payment gate and holds the one
   accepted contract and the decimals per token. The product's `purchase_schema` says which are open.
-- An order opened elsewhere on another chain shows `do_not_pay` (`chain_not_offered_here`) in `gift_order_status` and is
-  paid on the page where it was created; a token or contract that matches no row gives `token_not_recognised`.
+- An order opened elsewhere on another chain shows `do_not_pay` (`chain_not_offered_here`) in `gift_order_status`,
+  without payment details: the text says first not to pay again if a payment was already sent, then that an unpaid order
+  is paid on the page where it was created; a token or contract that matches no row gives `token_not_recognised`.
 - The payment address must be valid on its chain (EVM with checksum, Solana 32 bytes) and must not be a burn address or a
   known token contract, else `bad_destination`; an address on the block list gives `blocked_destination`. Stated decimals
   other than the token's give `decimals_mismatch`, an amount written with more decimals than the token has gives
   `amount_precision` (also when the instruction states none). SOL is accepted only with the token address `native`.
 - A quote whose product, package or face amount, chain or token is not the requested one is `not_orderable`
   (`quote_mismatch`), and so is one that does not repeat the product id or the chosen package id.
-- A quote answer that cannot be read or confirmed says that a supplier invoice may already be reserved and to ask for
+- A quote answer that cannot be read or confirmed, or that has already expired, says that a supplier invoice may already be reserved and to ask for
   the same quote at most once more.
 - A quote whose status is neither `payable` nor `indicative` is `OUTCOME_UNKNOWN`; an indicative one never has a `quote_id`.
 - A quote or order amount (face, total, fees, estimate) is shown complete or not at all. A payable quote with an

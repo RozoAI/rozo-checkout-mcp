@@ -30,6 +30,7 @@ text change the patch version. "Hidden" tools are not registered on the public s
   order answer is an unknown outcome with what to do next.
 - `payment_status` never asks for the missing amount of an underpaid order that is, or may be, a bridge order: one of the two
   marks of a bridge order is enough, and so is a missing `appId`.
+- Gift order tools (hidden): clearer warnings for an order on a chain not offered here, an expired quote and a repeated create.
 - Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
 
 ## [0.7.0] - 2026-12-23
