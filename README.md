@@ -206,7 +206,7 @@ and the server instructions do not mention them. The Router API has its own swit
 | `gift_quote` | `{ product_id, package_id or face_amount, chainId, tokenSymbol }` | `POST /v1/quotes`, exactly one of `package_id` and `face_amount`: `payable` (has a `quote_id` to order before `expires_at`) or `indicative` (estimate only, cannot be ordered). Pays nothing, but each payable quote reserves a real supplier invoice: one quote per confirmed user choice, never to browse prices. The Router has no quote request that reserves nothing. |
 | `gift_create_order` | `{ quote_id, product_id, total, chainId, tokenSymbol, idempotency_key }` | `POST /v1/orders` with `payment_method: "wallet"`, `delivery: { channel: "chat" }` and the `Idempotency-Key` header. Only after the user has seen and confirmed the payable quote. `idempotency_key` is required: one new UUID per purchase confirmation, reused unchanged on any retry. `product_id`, `total`, `chainId` and `tokenSymbol` repeat the quote the user confirmed; they are not sent, only compared with the order. A new order returns the payment instruction in `next_action.payment`; the user pays it once from their own wallet. |
 | `gift_order_status` | `{ order_id }` | `GET /v1/orders/{order_id}`: the four separate stages `payment_status`, `payout`, `supplier_settlement`, `fulfillment_status`, and `next_action`. |
-| `gift_list_orders` | none | `GET /v1/orders`: this buyer's orders, newest first (at most 20, no further pages). Never with a payment instruction. |
+| `gift_list_orders` | none | `GET /v1/orders`: this buyer's orders, newest first (at most 20, no further pages), as last stored. Never with a payment instruction. |
 
 - Results carry the documented Router fields as structured JSON (`structuredContent`, also as JSON text)
   plus a one-line summary. Unknown fields, free-text notes and the Router's `message` are dropped. For `next_action.type == "pay"` the summary repeats only the server-returned
@@ -222,23 +222,31 @@ and the server instructions do not mention them. The Router API has its own swit
   out, of unknown stock, or without an amount or payment source to choose says so and does not lead to a purchase.
 - Custom amounts: `face_amount` is the card value in the card currency, a decimal string (never a number), for products whose detail has a `range`.
   `gift_quote` reads the detail first and refuses an amount outside min and max or off the step without asking for a
-  quote, and names the nearest valid amounts (`nearest`). The step counts from `x-step-origin`, or from min without one;
+  quote, and names the nearest valid amounts (`nearest`). The step counts from `x-step-origin`, or from min without one (one that
+  cannot be read refuses the amount with `PRODUCT_INCOMPLETE`);
   an amount equal to a package is fine. When the detail cannot be read, is for another product or has neither a usable
   range nor a package of that amount, no quote is requested. The Router's `INPUT_REQUIRED` reason (`below_min`,
   `above_max`, `off_grid`, `no_range`, `format`) is explained.
 - Payment gate: a payment instruction is returned, in the summary and in the structured result, only when the order
   awaits payment (`awaiting_funds`, `pending`, no payout and no supplier settlement), `payment_detected` is not true, `pay_by` is more than two
-  minutes ahead (`window_closing`: a payment confirmed after `pay_by` is not applied automatically)
+  minutes ahead (`window_closing`, see the guards below)
   and every field is valid: amount as an exact decimal string, address and memo complete at any length, no unknown
   field. Otherwise `next_action` is `{ type: "do_not_pay", reason }`. The Router's fees are listed and nothing is added
   up here; the amount to send is only `next_action.payment.amount`.
 - Only a new order (201) and `gift_order_status` can hold a payment instruction. A list and a repeated
-  `gift_create_order` return the stored order, which may be paid already, so they show
-  `{ type: "read_order_status", pay_by }` instead.
+  `gift_create_order` return the stored order, which may have been paid since. They never show it as unpaid or
+  expired: `payment_status` is then `not_refreshed` and `next_action` is `{ type: "read_order_status" }`. Read the order
+  with `gift_order_status` before paying or ordering again; a list alone never shows that a new order is safe.
 - An order whose product, total, chain or token is not what the caller gave as confirmed shows `do_not_pay`
-  (`not_as_confirmed`). A stablecoin amount below the order total, or more than 10% plus 10 above it, gives
-  `amount_unexpected`; SOL has no price to compare with, so the user confirms that amount.
-- A list without `orders`, or with an entry that is no order, is an error (`OUTCOME_UNKNOWN`), never "no orders".
+  (`not_as_confirmed`). SOL has no price to compare with, so the user confirms that amount.
+- Two engineering guards of this server (constants in `src/gift.ts`, not Router rules):
+  - `PAY_MARGIN_MS`, 2 minutes: no payment instruction in the last two minutes before `pay_by` (`window_closing`). A
+    payment confirmed after `pay_by` is not applied automatically and needs manual review, and a transfer takes time to
+    confirm.
+  - `PAY_MAX_EXTRA_PERCENT` and `PAY_MAX_EXTRA_FLAT`, 10% plus 10: a stablecoin amount must be between the order total
+    and the total plus 10% plus 10, else `amount_unexpected`. Stablecoins are priced 1:1 and only the network and bridge
+    fee is added, so the margin is far above a real fee and still stops a wrong unit or a misplaced decimal point.
+- A list without `orders`, or with an entry without a valid `order_id`, is an error (`OUTCOME_UNKNOWN`), never "no orders".
 - Payment sources offered: USDC and USDT on Ethereum, BNB Chain, Polygon and Arbitrum; USDC on Base; USDC, USDT and SOL
   on Solana. One table (`OFFERED` in `src/gift.ts`) serves both `gift_quote` and the payment gate and holds the one
   accepted contract and the decimals per token. The product's `purchase_schema` says which are open.
@@ -247,7 +255,7 @@ and the server instructions do not mention them. The Router API has its own swit
 - The payment address must be valid on its chain (EVM with checksum, Solana 32 bytes) and must not be a burn address or a
   known token contract, else `bad_destination`; an address on the block list gives `blocked_destination`. Stated decimals
   other than the token's give `decimals_mismatch`, an amount written with more decimals than the token has gives
-  `amount_precision` (also when the instruction states none), and an order without a valid id gives `order_id_missing`.
+  `amount_precision` (also when the instruction states none). SOL is accepted only with the token address `native`.
 - A quote whose product, package or face amount, chain or token is not the requested one is `not_orderable`
   (`quote_mismatch`), and so is one that does not repeat the product id or the chosen package id.
 - A quote or order amount (face, total, fees, estimate) is shown complete or not at all. A payable quote with an
@@ -290,7 +298,8 @@ and the server instructions do not mention them. The Router API has its own swit
   `REQUOTE_REQUIRED` (`reason`), `PURCHASE_PAUSED` (`reason`), `RATE_LIMITED` and
   `DELEGATION_QUOTA_REACHED` (`retry_after` from `Retry-After`, repeated in the message). Messages are
   fixed texts of this server. An order POST that fails without a documented answer is `OUTCOME_UNKNOWN`: do not pay, do
-  not quote again; retry with the same `quote_id` and `idempotency_key`, or check `gift_list_orders`. A quote POST that
+  not quote again; retry with the same `quote_id` and `idempotency_key`, or check `gift_list_orders` and then
+  `gift_order_status`. A quote POST that
   fails this way may have reserved an invoice, and the message says so. The server never retries a POST itself.
 - Enabling them is a manual deploy like any other (`npx wrangler deploy --var EXPOSE_GIFT_TOOLS:true`, owner
   approved; `EXPOSE_GIFT_ORDER_TOOLS` needs its own approval); the deploy process is unchanged.

@@ -359,9 +359,9 @@ const UNKNOWN_QUOTE =
   'Do not try other amounts or coins to get around this. Ask for the same quote at most once more, after a minute.';
 /** Added to a refused credential on an order POST: a credential can end while the call runs, so an order may exist. */
 const CREATE_UNAUTHENTICATED =
-  'If this credential worked before, the order may exist all the same: do not pay anything, and check gift_list_orders with a working credential before ordering again. ';
+  'If this credential worked before, the order may exist all the same: do not pay anything, and check gift_list_orders and then gift_order_status with a working credential before ordering again. ';
 /** Added to REQUOTE_REQUIRED quote_not_payable: the supplier invoice behind the quote may already belong to an order (for example of a quote with another coin). */
-const CHECK_ORDERS_FIRST = ' Check gift_list_orders first: this gift may already have an order.';
+const CHECK_ORDERS_FIRST = ' Check gift_list_orders and then gift_order_status first: this gift may already have an order.';
 const ORDER_MISMATCH =
   'The answer is not for the requested order, so nothing from it is shown and nothing may be paid. Do not order again: check gift_list_orders later, or contact Rozo support.';
 /** The Router answered with an order other than the requested one. */
@@ -666,6 +666,9 @@ const allowedSources = (v: unknown): Record<string, unknown> | undefined => {
 const allowedInputs = fields({ product_id: list(productId), package_id: list(packageId), face_amount: list(face), range: rangeOf });
 /** The Router lists at most this many orders and has no further pages. */
 const LIST_MAX = 20;
+const STORED_LIST = 'These are stored states and can be out of date: this list alone never shows that an order is unpaid or that a new order is safe.';
+const NO_ORDERS =
+  'No gift card orders are listed. This alone does not show that a new order is safe: after a gift_create_order with an unknown outcome, repeat that same call with the same quote_id and idempotency_key.';
 const ERROR_CODES = [...Object.keys(ERROR_MESSAGES), 'DELEGATION_LIMIT_REACHED', 'JSON_REQUIRED', 'BODY_TOO_LARGE', 'HTTPS_REQUIRED'];
 const errorFields = fields({ error: oneOf(...ERROR_CODES), reason: reasonCode, fields: names });
 function errorView(json: any): Record<string, any> {
@@ -693,13 +696,12 @@ const WRAPPED_SOL = 'So11111111111111111111111111111111111111112';
  */
 const validDestination = (family: OfferedChain['family'], a: string): boolean =>
   !isBurnOrToken(family, a) && a !== WRAPPED_SOL && (family === 'evm' ? canonicalAddress('evm', a) !== null : solanaBytes(a) !== null);
-/** The table row of an instruction, or null. EVM addresses without letter case; a native coin may also come without an address. */
+/** The table row of an instruction, or null. EVM addresses without letter case; a native coin only with the Router's marker "native". */
 function tokenRow(chain: OfferedChain, p: any): OfferedToken | null {
   if (!Object.hasOwn(chain.tokens, p.tokenSymbol)) return null;
   const row = chain.tokens[p.tokenSymbol]!;
   const same =
-    row.address === NATIVE ? p.tokenAddress === NATIVE || p.tokenAddress === ''
-    : chain.family === 'evm' ? p.tokenAddress.toLowerCase() === row.address.toLowerCase()
+    chain.family === 'evm' ? p.tokenAddress.toLowerCase() === row.address.toLowerCase()
     : p.tokenAddress === row.address;
   return same ? row : null;
 }
@@ -711,14 +713,20 @@ function atto(v: unknown): bigint | null {
   return BigInt(whole + frac.padEnd(18, '0'));
 }
 /**
+ * How far a stablecoin amount may be above the order total: this percentage plus this many whole tokens. An engineering
+ * guard, not a Router rule: far above any real network and bridge fee, far below a wrong unit or a misplaced decimal point.
+ */
+const PAY_MAX_EXTRA_PERCENT = 10n;
+const PAY_MAX_EXTRA_FLAT = 10n;
+/**
  * Whether the amount to send can belong to the order. The Router prices a stablecoin 1:1 and adds the network and
- * bridge fee on the paying side, so the amount is the order total or somewhat more: at most 10% plus 10 on top, far
- * above any real fee and far below a wrong unit. SOL has no stated price to compare with; the user confirms that amount.
+ * bridge fee on the paying side, so the amount is the order total or somewhat more, up to
+ * PAY_MAX_EXTRA_PERCENT and PAY_MAX_EXTRA_FLAT on top. SOL has no stated price to compare with; the user confirms that amount.
  */
 function amountFitsTotal(row: OfferedToken, amount: unknown, total: any): boolean {
   if (row.address === NATIVE) return true;
   const send = atto(amount), settles = total?.currency === 'USDC' ? atto(total.amount) : null;
-  return send !== null && settles !== null && send >= settles && send <= settles + settles / 10n + 10n * 10n ** 18n;
+  return send !== null && settles !== null && send >= settles && send <= settles + (settles * PAY_MAX_EXTRA_PERCENT) / 100n + PAY_MAX_EXTRA_FLAT * 10n ** 18n;
 }
 
 /** The validated payment instruction, or why it is not shown: some part is missing, unknown, not exact or not payable. */
@@ -733,7 +741,7 @@ function paymentOf(na: any, total: unknown): { payment: Record<string, unknown> 
   const chain = OFFERED.get(p.chainId);
   if (!chain) return invalid;
   if (exact(p.rozoPaymentId) === null || exact(p.receiverAddress) === null) return invalid;
-  // The Router always sends tokenAddress; it may be empty for a native coin.
+  // The Router always sends tokenAddress ("native" for SOL). An empty one matches no row: see tokenRow.
   if (p.tokenAddress !== '' && exact(p.tokenAddress) === null) return invalid;
   // By presence, not truthiness: the memo "0" is a memo.
   if (Object.hasOwn(p, 'memo') && exact(p.memo) === null) return invalid;
@@ -771,7 +779,7 @@ function notPayable(o: any): string | null {
   return waiting ? null : 'not_awaiting_payment';
 }
 
-/** The Router accepts a payment only when it is confirmed before pay_by; a later one needs manual review. So none is started in the last minutes. */
+/** The Router accepts a payment only when it is confirmed before pay_by; a later one needs manual review. So none is started in the last minutes (an engineering guard, not a Router rule). */
 const PAY_MARGIN_MS = 2 * 60_000;
 /**
  * next_action as shown to the agent. The only place a payment instruction can
@@ -780,11 +788,9 @@ const PAY_MARGIN_MS = 2 * 60_000;
  * Otherwise a `pay` action becomes { type: "do_not_pay", reason } with no
  * payable field, in the structured result as well as in the summary.
  *
- * fresh: the Router looked for a payment before it answered (reading one order) or just created the order. A list and
- * a repeated create return the stored order, which may already be paid, so a valid instruction becomes
- * { type: "read_order_status" } there.
+ * For a stored order (a list, a repeated create) see storedOrderView, which never lets a `pay` through.
  */
-function nextActionView(o: any, nowMs: number, fresh: boolean): Record<string, unknown> | undefined {
+function nextActionView(o: any, nowMs: number): Record<string, unknown> | undefined {
   const na = o.next_action;
   if (na?.type === 'pay') {
     const chainId = na.payment?.chainId;
@@ -798,8 +804,7 @@ function nextActionView(o: any, nowMs: number, fresh: boolean): Record<string, u
       : amountsComplete(orderFields(o)) ? null
       : 'instruction_invalid');
     const checked = reason ? { reason } : paymentOf(na, o.total);
-    if (!('payment' in checked)) return { type: 'do_not_pay', reason: checked.reason };
-    return fresh ? { type: 'pay', payment: checked.payment, pay_by: na.pay_by } : { type: 'read_order_status', pay_by: na.pay_by };
+    return 'payment' in checked ? { type: 'pay', payment: checked.payment, pay_by: na.pay_by } : { type: 'do_not_pay', reason: checked.reason };
   }
   if (na?.type === 'open_owner_claim_page') {
     const url = typeof na.url === 'string' && /^https:\/\/(?:[a-z0-9-]+\.)*rozo\.ai\/claim-pk\/[0-9a-f-]{36}$/.test(na.url) && na.url.endsWith(`/${o.order_id}`) ? na.url : undefined;
@@ -808,23 +813,44 @@ function nextActionView(o: any, nowMs: number, fresh: boolean): Record<string, u
   return fields({ type: oneOf('claim_with_guest_session', 'wait', 'requote', 'contact_support', 'none'), poll_after_seconds: count })(na);
 }
 
-function orderView(raw: unknown, nowMs: number, fresh: boolean): Record<string, any> | undefined {
+/** An order the Router answered for just now: a new one (201), or one read by its id. */
+function orderView(raw: unknown, nowMs: number): Record<string, any> | undefined {
   const out = orderFields(raw);
   if (!out) return undefined;
-  const next = nextActionView(raw, nowMs, fresh);
+  const next = nextActionView(raw, nowMs);
   return next ? { ...out, next_action: next } : out;
+}
+/** Reasons that only say how the stored order stood in time or state, not that something is wrong with its instruction. */
+const STATE_REASONS: ReadonlySet<unknown> = new Set(['expired', 'window_closing', 'not_awaiting_payment']);
+/**
+ * An order as the Router stored it (a list, a repeated create), without a new look for a payment: it may have been
+ * paid since. So it is never shown as unpaid or expired, nor with a payment instruction or the advice to quote again:
+ * payment_status is then "not_refreshed" and next_action sends the caller to gift_order_status. What a stored order
+ * says about a payment that was seen, a review or a finished order stays as it is.
+ */
+function storedOrderView(raw: unknown, nowMs: number): Record<string, any> | undefined {
+  const o = orderView(raw, nowMs);
+  if (!o) return undefined;
+  const seen = o.payment_status === 'received' || o.payment_status === 'review_required' || o.payment_detected === true || Object.hasOwn(o, 'paid');
+  if (o.payment_status !== 'received' && o.payment_status !== 'review_required') o.payment_status = 'not_refreshed';
+  if (o.payment_detected === false) delete o.payment_detected;
+  const next = o.next_action, type = next?.type;
+  const keep =
+    type === 'do_not_pay' ? !STATE_REASONS.has(next.reason)
+    : type === 'contact_support' || (seen && type !== undefined && type !== 'pay' && type !== 'requote');
+  return keep ? o : { ...o, next_action: { type: 'read_order_status' } };
 }
 /** One order fetched by its id: an answer for any other order, or without an id, is refused as a whole. */
 function requestedOrder(raw: unknown, id: string, nowMs: number): Record<string, any> | undefined {
-  const o = orderView(raw, nowMs, true);
+  const o = orderView(raw, nowMs);
   if (o && o.order_id?.toLowerCase() !== id.toLowerCase()) throw new OrderMismatch();
   return o;
 }
-/** undefined (an unreadable answer) without a list or with an entry that is no order: never "no orders", which could lead to a second purchase. */
+/** undefined (an unreadable answer) without a list or with an entry that has no order id, which the Router always sends: never "no orders", which could lead to a second purchase. */
 function ordersView(raw: any, nowMs: number): Record<string, any> | undefined {
   if (!Array.isArray(raw?.orders)) return undefined;
-  const orders = raw.orders.map((o: unknown) => orderView(o, nowMs, false));
-  return orders.includes(undefined) ? undefined : { orders };
+  const orders = raw.orders.map((o: unknown) => storedOrderView(o, nowMs));
+  return orders.some((o: any) => !o?.order_id) ? undefined : { orders };
 }
 /** What the user confirmed: the values of the payable quote, repeated in gift_create_order. */
 interface Confirmed { product_id: string; total: string; chainId: string; tokenSymbol: string }
@@ -886,15 +912,15 @@ function nextActionText(na: any): string {
   if (type === 'pay') {
     const p = na.payment;
     return (
-      `Next: pay exactly ${p.amount} ${p.tokenSymbol} on ${chainLabel(p.chainId)}${p.tokenAddress ? ` (token ${p.tokenAddress})` : ''} ` +
+      `Next: pay exactly ${p.amount} ${p.tokenSymbol} on ${chainLabel(p.chainId)} (token ${p.tokenAddress}) ` +
       `to ${p.receiverAddress}${p.memo !== undefined ? ` with memo ${p.memo}` : ''} by ${na.pay_by}, once, from the user's own wallet. ` +
       `${p.amount} ${p.tokenSymbol} is the full amount to send (fees included; total above is only what the order settles): get the user's confirmation of this amount before they pay. ` +
       'Use only this server-returned instruction. The payment must be confirmed on the network before that time, so send it well ahead. ' +
-      `If it was already sent, do NOT pay again: it can take a few minutes to show here.${p.tokenAddress === NATIVE || p.tokenAddress === '' ? ' This coin has no fixed price: if the amount is clearly more than the estimate of the quote, do not pay and ask the user.' : ''}`
+      `If it was already sent, do NOT pay again: it can take a few minutes to show here.${p.tokenAddress === NATIVE ? ' This coin has no fixed price: if the amount is clearly more than the estimate of the quote, do not pay and ask the user.' : ''}`
     );
   }
   if (type === 'read_order_status') {
-    return `Next: this order was waiting for a payment (window until ${s(na.pay_by)}). If the user has already sent it, do NOT pay again. The current state and the payment instruction come only from gift_order_status with this order_id.`;
+    return 'Next: this is the stored order; it does not show whether it was paid since. Before the user pays or orders again, call gift_order_status with this order_id for the live state and the payment instruction. If the user has already sent a payment, do NOT pay again.';
   }
   if (type === 'open_owner_claim_page') {
     return (
@@ -939,13 +965,23 @@ function nearestAmounts(v: bigint, grid: { min: bigint; max: bigint; step: bigin
   return { below: pick(below, (x, y) => x > y), above: pick(above, (x, y) => x < y) };
 }
 
+/** Whether the purchase schema names a step origin (or a face_amount) that cannot be read. Raw, because the view drops it. */
+function originUnreadable(raw: any): boolean {
+  const f = raw?.purchase_schema?.properties?.face_amount;
+  if (f === undefined) return false;
+  if (!f || typeof f !== 'object' || Array.isArray(f)) return true;
+  return Object.hasOwn(f, 'x-step-origin') && face(f['x-step-origin']) === undefined;
+}
+const ORIGIN_UNREADABLE = 'The step of the custom amounts of this product could not be read, so this amount cannot be confirmed. No quote was requested. Choose a listed package, or try again later.';
+
 /**
  * Refuse a custom amount that the product detail (from requestedProduct) does
  * not confirm. null = go on: equal to a package face amount (the Router sells
  * that package), or inside the range and on its step. The step counts from
- * x-step-origin of the purchase schema, or from min when it names none.
+ * x-step-origin of the purchase schema, or from min when it names none; one
+ * that cannot be read (badOrigin) refuses the amount.
  */
-function outsideRange(face: string, detail: any): ToolResult | null {
+function outsideRange(face: string, detail: any, badOrigin: boolean): ToolResult | null {
   const range = detail.range;
   const v = hundredths(face);
   const packages: bigint[] = detail.packages.map((p: any) => hundredths(p.face_amount));
@@ -953,6 +989,7 @@ function outsideRange(face: string, detail: any): ToolResult | null {
   if (v === null || !rangeUsable(range)) {
     return fail('BAD_VALUE', `${INPUT_REASONS.no_range} No quote was requested.`, { allowed: { face_amount: detail.packages.map((p: any) => p.face_amount) } });
   }
+  if (badOrigin) return fail('PRODUCT_INCOMPLETE', ORIGIN_UNREADABLE);
   const min = hundredths(range.min)!, max = hundredths(range.max)!, step = hundredths(range.step)!;
   const origin = hundredths(detail.purchase_schema.properties?.face_amount?.['x-step-origin']) ?? min;
   const { below, above } = nearestAmounts(v, { min, max, step, origin }, packages);
@@ -1228,9 +1265,13 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (face !== undefined) {
         if (!hundredths(face)) return fail('BAD_VALUE', INPUT_REASONS.format!);
         // Confirm the product and amount first: a quote reserves a supplier invoice, so without an answer none is requested.
-        const detail = await read(`/v1/catalog/${encodeURIComponent(id)}`, cred, (raw) => requestedProduct(raw, id), () => '');
+        let badOrigin = false;
+        const detail = await read(`/v1/catalog/${encodeURIComponent(id)}`, cred, (raw) => {
+          badOrigin = originUnreadable(raw);
+          return requestedProduct(raw, id);
+        }, () => '');
         if (detail.isError) return detail;
-        const refused = outsideRange(face, detail.structuredContent);
+        const refused = outsideRange(face, detail.structuredContent, badOrigin);
         if (refused) return refused;
       }
       const body: QuoteChoice = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId), tokenSymbol: token } };
@@ -1281,7 +1322,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         // The documented order has no quote_id. If the Router sends one, it has to be the one ordered here.
         if (res.json && typeof res.json === 'object' && Object.hasOwn(res.json, 'quote_id') && res.json.quote_id !== qid) return fail('ORDER_MISMATCH', ORDER_MISMATCH, keyInfo);
         // Only 201 is a new order; anything else returns the stored one.
-        const payload = orderView(res.json, now(), res.status === 201);
+        const payload = (res.status === 201 ? orderView : storedOrderView)(res.json, now());
         if (!payload?.order_id) return fail('OUTCOME_UNKNOWN', UNKNOWN_CREATE, { ...keyInfo, httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
         if (payload.next_action?.type !== 'do_not_pay' && !asConfirmed(payload, res.json, confirmed)) payload.next_action = { type: 'do_not_pay', reason: 'not_as_confirmed' };
         const replay = res.status !== 201 ? ' (existing order for this quote; not a new purchase)' : '';
@@ -1315,7 +1356,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     'gift_list_orders',
     {
       title: 'My gift card orders',
-      description: 'List this buyer\'s gift card orders, newest first (at most 20), with the four stages and next_action of each. Read only. A list never holds a payment instruction: read an unpaid order with gift_order_status. Never returns card codes.',
+      description: 'List this buyer\'s gift card orders, newest first (at most 20), with the four stages and next_action of each. Read only. The states are stored ones and can be out of date: before the user pays or orders again, read the order with gift_order_status. A list never holds a payment instruction. Never returns card codes.',
       inputSchema: ORDER_SHAPES.gift_list_orders,
       annotations: { title: 'My gift card orders', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -1324,7 +1365,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (typeof cred !== 'string') return cred;
       return read('/v1/orders', cred, (raw) => ordersView(raw, now()), (j) => {
         const orders: any[] = j.orders;
-        return orders.length ? `${orders.length} order(s)${orders.length >= LIST_MAX ? ', the newest only: older ones are not listed' : ''}. ${orders.map((o: any) => summarizeOrder(o)).join(' | ')}` : 'No gift card orders yet.';
+        return orders.length ? `${orders.length} order(s)${orders.length >= LIST_MAX ? ' (the newest); there may be older orders' : ''}. ${STORED_LIST} ${orders.map((o: any) => summarizeOrder(o)).join(' | ')}` : NO_ORDERS;
       });
     },
   );

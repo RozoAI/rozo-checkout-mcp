@@ -143,11 +143,11 @@ describe('gift_quote', () => {
 });
 
 describe('gift_quote: custom amounts', () => {
-  const ask = async (face_amount: string, range: Record<string, string>, packages: string[] = [], origin?: string) => {
+  const ask = async (face_amount: string, range: Record<string, string>, packages: string[] = [], origin?: unknown) => {
     const detail = {
       product_id: 'netflix-usa', brand: 'Netflix', category: 'gift_card', country: 'US', face_currency: range.currency, inventory_status: 'available', observed_at: null, purchase_status: 'buyable',
       packages: packages.map((face) => ({ package_id: `netflix-usa<&>${face}`, face_amount: face })), range,
-      purchase_schema: { type: 'object', properties: { face_amount: { type: 'string', 'x-minimum': range.min, 'x-maximum': range.max, 'x-step': range.step, ...(origin ? { 'x-step-origin': origin } : {}) } } },
+      purchase_schema: { type: 'object', properties: { face_amount: { type: 'string', 'x-minimum': range.min, 'x-maximum': range.max, 'x-step': range.step, ...(origin !== undefined ? { 'x-step-origin': origin } : {}) } } },
     };
     const { fn, calls } = api((m) => ({ status: 200, json: m === 'GET' ? detail : quoteBody({ package_id: null, amount_type: 'custom', face: { amount: face_amount, currency: range.currency } }) }));
     const { package_id: _p, ...rest } = QUOTE;
@@ -190,6 +190,19 @@ describe('gift_quote: custom amounts', () => {
     expect((await ask(face, range, packages, origin)).quoted).toBe(true);
   });
 
+  it('a step origin that is there but cannot be read refuses the amount; it is never replaced by min', async () => {
+    const range = { min: '7', max: '100', step: '5', currency: 'USD' };
+    for (const origin of [null, '', 7, 'x', '1e1', '-1', '0.001', {}]) {
+      const out = await ask('12', range, ['10'], origin);
+      expect(out.payload.error.code, JSON.stringify(origin)).toBe('PRODUCT_INCOMPLETE');
+      expect(out.summary).toMatch(/could not be read.*No quote was requested/);
+      expect(out.payload.nearest).toBeUndefined();
+      expect(out.quoted).toBe(false);
+      // A package value needs no step.
+      expect((await ask('10', range, ['10'], origin)).quoted).toBe(true);
+    }
+  });
+
   it('a range without a usable step is no range', async () => {
     for (const step of ['0', '0.00', '-1', 'x', '0.001']) {
       const out = await ask('25', { ...USD, step }, ['10']);
@@ -225,16 +238,20 @@ describe('gift_create_order', () => {
 
   it('replayed (200): the stored order without its instruction, which may be paid already', async () => {
     const out = await call('gift_create_order', CREATE, api({ status: 200, json: orderBody() }).fn);
-    expect(out.payload).toEqual(orderBody({ next_action: { type: 'read_order_status', pay_by: PAY_BY } }));
-    expect(out.summary).toMatch(/already sent it, do NOT pay again.*gift_order_status with this order_id.*not a new purchase/);
+    expect(out.payload).toEqual(orderBody({ payment_status: 'not_refreshed', next_action: { type: 'read_order_status' } }));
+    expect(out.summary).toMatch(/payment_status not_refreshed.*Before the user pays or orders again, call gift_order_status with this order_id.*already sent a payment, do NOT pay again.*not a new purchase/);
     expect(out.raw).not.toMatch(NO_INSTRUCTION);
+    // A stored order that ran out may have been paid in time.
+    const old = await call('gift_create_order', CREATE, api({ status: 200, json: orderBody({ payment_status: 'expired', next_action: { type: 'requote' } }) }).fn);
+    expect(old.payload).toEqual(out.payload);
+    expect(old.raw).not.toMatch(/expired|gift_quote/);
   });
 
   it('the price changed or the quote ended (409): requote, nothing to pay', async () => {
     for (const reason of ['pricing_changed', 'quote_expired', 'settlement_changed', 'source_unavailable', 'limit_exceeded', 'quote_not_payable']) {
       const out = await call('gift_create_order', CREATE, api({ status: 409, json: { error: 'REQUOTE_REQUIRED', reason } }).fn);
       expect(out.payload).toMatchObject({ error: { code: 'REQUOTE_REQUIRED', message: expect.stringMatching(/ask the user to confirm it again/) }, reason, idempotency_key: KEY });
-      expect(/Check gift_list_orders first/.test(out.summary)).toBe(reason === 'quote_not_payable');
+      expect(/Check gift_list_orders and then gift_order_status first/.test(out.summary)).toBe(reason === 'quote_not_payable');
     }
   });
 
@@ -288,7 +305,13 @@ describe('gift_order_status and gift_list_orders', () => {
     expect(one.summary).toMatch(text);
     expect(NO_INSTRUCTION.test(one.raw)).toBe(name === 'unpaid');
     const listed = await call('gift_list_orders', {}, api({ status: 200, json: { orders: [body] } }).fn);
-    expect(listed.payload.orders).toEqual([name === 'unpaid' ? { ...body, next_action: { type: 'read_order_status', pay_by: PAY_BY } } : body]);
+    // The list is a stored state: never "unpaid" or "expired", never a reason to pay or to buy again.
+    const seen = name === 'payment seen, not confirmed';
+    const open = ['awaiting_funds', 'expired'].includes(body.payment_status);
+    expect(listed.payload.orders).toEqual([open ? { ...body, payment_status: 'not_refreshed', ...(seen ? {} : { next_action: { type: 'read_order_status' } }) } : body]);
+    if (open && !seen) expect(listed.summary).toMatch(/Before the user pays or orders again, call gift_order_status/);
+    expect(listed.summary).toMatch(/this list alone never shows that an order is unpaid or that a new order is safe/);
+    expect(listed.raw).not.toMatch(/awaiting_funds|"expired"|gift_quote/);
     expect(listed.raw).not.toMatch(NO_INSTRUCTION);
   });
 
@@ -308,17 +331,17 @@ describe('gift_order_status and gift_list_orders', () => {
   });
 
   it('a list is an error, never empty, when it cannot be read', async () => {
-    for (const json of [{}, { orders: null }, { orders: {} }, { orders: [orderBody(), null] }, { orders: ['x'] }, [], null]) {
+    for (const json of [{}, { orders: null }, { orders: {} }, { orders: [orderBody(), null] }, { orders: ['x'] }, { orders: [{}] }, { orders: [{ foo: 1 }] }, { orders: [orderBody(), {}] }, { orders: [orderBody({ order_id: undefined })] }, [], null]) {
       const out = await call('gift_list_orders', {}, api({ status: 200, json }).fn);
       expect(out.payload.error.code, JSON.stringify(json)).toBe('OUTCOME_UNKNOWN');
       expect(out.summary).not.toMatch(/No gift card orders/);
     }
-    expect((await call('gift_list_orders', {}, api({ status: 200, json: { orders: [] } }).fn)).summary).toBe('No gift card orders yet.');
+    expect((await call('gift_list_orders', {}, api({ status: 200, json: { orders: [] } }).fn)).summary).toMatch(/^No gift card orders are listed\. This alone does not show that a new order is safe/);
   });
 
-  it('the list has no pages: 20 orders say that older ones are missing', async () => {
+  it('the list has no pages: 20 orders say that there may be older ones', async () => {
     const many = (n: number) => ({ orders: Array.from({ length: n }, () => orderBody({ payment_status: 'expired', next_action: { type: 'requote' } })) });
-    expect((await call('gift_list_orders', {}, api({ status: 200, json: many(20) }).fn)).summary).toMatch(/^20 order\(s\), the newest only: older ones are not listed\. /);
+    expect((await call('gift_list_orders', {}, api({ status: 200, json: many(20) }).fn)).summary).toMatch(/^20 order\(s\) \(the newest\); there may be older orders\. /);
     expect((await call('gift_list_orders', {}, api({ status: 200, json: many(19) }).fn)).summary).toMatch(/^19 order\(s\)\. /);
   });
 

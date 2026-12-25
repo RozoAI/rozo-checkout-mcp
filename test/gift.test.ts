@@ -61,8 +61,8 @@ const quote = (b: Brand, status: 'payable' | 'indicative' = 'payable') => ({
 });
 /** Arguments of gift_create_order: the quote and what the user confirmed of it. unpaid() is always paid with USDC on Base. */
 const buy = (b: Brand, idempotency_key: string) => ({ quote_id: b.quoteId, product_id: b.product_id, total: b.total, chainId: '8453', tokenSymbol: 'USDC', idempotency_key });
-/** An unpaid order as a list or a repeated create shows it: no payment instruction, only where to read it. */
-const stored = (o: any) => ({ ...o, next_action: { type: 'read_order_status', pay_by: o.next_action.pay_by } });
+/** An unpaid order as a list or a repeated create shows it: not as unpaid, no payment instruction, only where to read it. */
+const stored = (o: any) => ({ ...o, payment_status: 'not_refreshed', next_action: { type: 'read_order_status' } });
 /** What the tools return for a Router body: the same, without the free-text note. */
 const shown = ({ network_fee_note: _note, ...rest }: Record<string, unknown>) => rest;
 const orderBase = (b: Brand) => ({
@@ -586,7 +586,7 @@ describe('errors', () => {
     const { fn } = fixed({ status: 200, json: unpaid(BRANDS[1]!) });
     const out = await call('gift_create_order', buy(BRANDS[1]!, 'web-key-0001'), fn);
     expect(out.payload).toEqual(stored(unpaid(BRANDS[1]!)));
-    expect(out.summary).toMatch(/If the user has already sent it, do NOT pay again.*gift_order_status with this order_id.*existing order for this quote/);
+    expect(out.summary).toMatch(/gift_order_status with this order_id.*If the user has already sent a payment, do NOT pay again.*existing order for this quote/);
     expect(out.raw).not.toMatch(/pay exactly|receiverAddress|0xcdcd/);
   });
 });
@@ -995,6 +995,12 @@ describe('summaries never lead to a wrong payment', () => {
     ];
     for (const out of outs) {
       const o = out.payload.orders ? out.payload.orders[0] : out.payload;
+      if (out.payload.orders && ['expired', 'window_closing', 'not_awaiting_payment'].includes(reason)) {
+        // A stored state may be out of date, so the list only sends the caller to gift_order_status.
+        expect(o).toMatchObject({ payment_status: 'not_refreshed', next_action: { type: 'read_order_status' } });
+        expect(out.raw).not.toMatch(/pay exactly|receiverAddress|expired|awaiting_funds|gift_quote/);
+        continue;
+      }
       expect(o.next_action).toEqual({ type: 'do_not_pay', reason });
       expect(out.summary).toMatch(/do NOT pay|Do NOT pay again/);
       expect(out.summary).toMatch(text);
@@ -1089,7 +1095,7 @@ describe('summaries never lead to a wrong payment', () => {
 
   it('shows an instruction for each row unchanged, EVM token addresses in any letter case', async () => {
     for (const row of TABLE) {
-      const forms = row[2].startsWith('0x') ? [row[2], row[2].toLowerCase(), `0x${row[2].slice(2).toUpperCase()}`] : row[2] === 'native' ? ['native', ''] : [row[2]];
+      const forms = row[2].startsWith('0x') ? [row[2], row[2].toLowerCase(), `0x${row[2].slice(2).toUpperCase()}`] : [row[2]];
       for (const form of forms) {
         const order = rowOrder([row[0], row[1], form]);
         const out = await status(order);
@@ -1102,7 +1108,7 @@ describe('summaries never lead to a wrong payment', () => {
   it('a token that matches no row exactly is not shown', async () => {
     const text = /not one this connector recognises on that network/;
     for (const row of TABLE) {
-      const others = [ZERO, `0x${'cd'.repeat(20)}`, TRON_USDT, SOL_DEPOSIT, row[1], ...TABLE.filter((x) => x[2] !== row[2]).map((x) => x[2]), ...(row[2] === 'native' ? [] : ['', 'native'])];
+      const others = [ZERO, `0x${'cd'.repeat(20)}`, TRON_USDT, SOL_DEPOSIT, row[1], ...TABLE.filter((x) => x[2] !== row[2]).map((x) => x[2]), '', ...(row[2] === 'native' ? ['NATIVE', 'Native', WRAPPED_SOL] : ['native'])];
       for (const other of others) {
         const out = await status(rowOrder([row[0], row[1], other]));
         expect(out.payload.next_action, `${row.join(' ')} <- ${other}`).toEqual({ type: 'do_not_pay', reason: 'token_not_recognised' });
@@ -1164,9 +1170,7 @@ describe('summaries never lead to a wrong payment', () => {
   it('an order without a valid id shows no instruction, in the list and after creating', async () => {
     for (const order_id of [undefined, null, '', 'x', 1, `${b.orderId}0`]) {
       const listed = await call('gift_list_orders', {}, fixed({ status: 200, json: { orders: [unpaid(b), { ...unpaid(b), order_id }] } }).fn);
-      expect(listed.payload.orders[0].next_action.type).toBe('read_order_status');
-      expect(listed.payload.orders[1].next_action).toEqual({ type: 'do_not_pay', reason: 'order_id_missing' });
-      expect(listed.summary).toMatch(/without a valid order id/);
+      expect(listed.payload.error.code).toBe('OUTCOME_UNKNOWN');
       expect(listed.raw).not.toMatch(/pay exactly|receiverAddress/);
       const made = await call('gift_create_order', buy(b, 'key-00000001'), fixed({ status: 201, json: { ...unpaid(b), order_id } }).fn);
       const read = await status({ ...unpaid(b), order_id });
