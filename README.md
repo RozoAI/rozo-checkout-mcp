@@ -206,20 +206,20 @@ and the server instructions do not mention them. The Router API has its own swit
 | `gift_catalog_search` | `{ query?, country?, limit?, cursor? }` | `GET /v1/catalog`: catalog products with `inventory_status` (`available`, `sold_out` or `unknown`: the stock at `observed_at`) and `purchase_status` (`buyable` or `browse_only`: whether the product is open for sale, not whether it is in stock). Most products are listed only with `country`. Pages of `limit` (1 to 100, default 50); pass `next_cursor` as `cursor` for the next one. Anonymous when the catalog is public. |
 | `gift_product_detail` | `{ product_id }` | `GET /v1/catalog/{product_id}`: packages as last read from the supplier, the custom amount `range` when there is one, and the purchase schema (accepted `package_id` values and payment sources). `product_id` is 1 to 128 of `a-z 0-9 _ -`. Anonymous when the catalog is public. |
 | `gift_quote` | `{ product_id, package_id or face_amount, chainId, tokenSymbol }` | `POST /v1/quotes`, exactly one of `package_id` and `face_amount`: `payable` (has a `quote_id` to order before `expires_at`) or `indicative` (estimate only, cannot be ordered). Pays nothing, but each payable quote reserves a real supplier invoice: one quote per confirmed user choice, never to browse prices. The Router has no quote request that reserves nothing. |
-| `gift_create_order` | `{ quote_id, product_id, total, chainId, tokenSymbol, idempotency_key }` | `POST /v1/orders` with `payment_method: "wallet"`, `delivery: { channel: "chat" }` and the `Idempotency-Key` header. Only after the user has seen and confirmed the payable quote. `idempotency_key` is required: one new UUID per purchase confirmation, reused unchanged on any retry. `product_id`, `total`, `chainId` and `tokenSymbol` repeat the quote the user confirmed; they are not sent, only compared with the order. A new order returns the payment instruction in `next_action.payment`; the user pays it once from their own wallet. |
+| `gift_create_order` | `{ quote_id, product_id, total, chainId, tokenSymbol, idempotency_key }` | `POST /v1/orders` with `payment_method: "wallet"`, `delivery: { channel: "chat" }` and the `Idempotency-Key` header. Only after the user has seen and confirmed the payable quote. `idempotency_key` is required: one new UUID per purchase confirmation, reused unchanged on any retry. `product_id`, `total`, `chainId` and `tokenSymbol` repeat the quote the user confirmed; they are not sent, only compared with the order. A new order returns the payment instruction in `next_action.payment`, or `next_action.type` `wait` while it is being prepared (then see `gift_order_status`); the user pays it once from their own wallet. |
 | `gift_order_status` | `{ order_id, product_id?, total?, chainId?, tokenSymbol? }` | `GET /v1/orders/{order_id}`: the four separate stages `payment_status`, `payout`, `supplier_settlement`, `fulfillment_status`, and `next_action`. The payment instruction of an unpaid order needs the last four arguments, the values of the quote the user confirmed: they are not sent, only compared. |
 | `gift_list_orders` | none | `GET /v1/orders`: this buyer's orders, newest first (at most 20, no further pages), as last stored. Never with a payment instruction. |
 
 - Results carry the documented Router fields as structured JSON (`structuredContent`, also as JSON text)
   plus a one-line summary. Unknown fields, free-text notes and the Router's `message` are dropped. For `next_action.type == "pay"` the summary repeats only the server-returned
-  payment instruction; for `open_owner_claim_page` it gives the URL and says only the original buyer can
+  payment instruction; for `open_owner_claim_page` it gives the URL, when the Router sent a valid one for this order, and says only the original buyer can
   claim there with their Passkey.
-- A search answer without `items` or with any incomplete item, or a product detail without a field the Router always
-  sends, is an error (`OUTCOME_UNKNOWN`), never an empty or partial result. A detail of another product is refused (`PRODUCT_MISMATCH`). A
+- A search answer without `items` or with any incomplete item, or a product detail that cannot be read, is an
+  error (`OUTCOME_UNKNOWN`), never an empty or partial result. A detail that does not name the requested product is refused (`PRODUCT_MISMATCH`). A
   `next_cursor` that is not ahead of the page asked for is not offered.
 - Availability is only what the Router says. A summary calls an item `buyable` only when it is `buyable` and
   `available`, with the time of the check; `sold_out` is shown as not to be bought now and `unknown` as unknown.
-- `gift_product_detail` answers `PRODUCT_INCOMPLETE` when the purchase schema does not name the product, exactly the
+- `gift_product_detail` answers `PRODUCT_INCOMPLETE` when a readable detail has a purchase schema that does not name the product, exactly the
   listed packages, the range (when there is one) and the payment sources. A complete detail that is `browse_only`, sold
   out, of unknown stock, or without an amount or payment source to choose says so and does not lead to a purchase.
 - Custom amounts: `face_amount` is the card value in the card currency, a decimal string (never a number), for products whose detail has a `range`.
@@ -234,16 +234,18 @@ and the server instructions do not mention them. The Router API has its own swit
   minutes ahead (`window_closing`, see the guards below)
   and every field is valid: amount as an exact decimal string, address and memo complete at any length, no unknown
   field. Otherwise `next_action` is `{ type: "do_not_pay", reason }`. The Router's fees are listed and nothing is added
-  up here; the amount to send is only `next_action.payment.amount`.
+  up here; the amount to send is only `next_action.payment.amount`. The checks run one after another and `reason` is the first
+  that fails.
 - Only a new order (201) and `gift_order_status` can hold a payment instruction. A list and a repeated
   `gift_create_order` return the stored order, which may have been paid since. They never show it as unpaid or
   expired (`payment_status` is then `not_refreshed`) nor as ready to claim (`fulfillment_status` is then
-  `not_refreshed`), and `next_action` is `{ type: "read_order_status" }`. Read the order
+  `not_refreshed`), and `next_action` is `{ type: "read_order_status" }`, except where the stored order already says to wait after
+  a payment, to contact support, not to pay, or that nothing is left to do. Read the order
   with `gift_order_status` before paying or ordering again; a list alone never shows that a new order is safe.
   A stored review or finished state is shown with the note that it may be out of date.
 - An order whose product, total, chain or token is not what the caller gave as confirmed shows `do_not_pay`
   (`not_as_confirmed`), in `gift_create_order` and in `gift_order_status`. Without all four values `gift_order_status`
-  shows no instruction either (`confirmation_missing`, with their names in `pass`). An order that is created as `wait`
+  shows no instruction either (`confirmation_missing`, with their names in `pass`, when nothing else is against paying). An order that is created as `wait`
   gets its instruction only this way. SOL has no price to compare with, so the user confirms that amount.
 - Two engineering guards of this server (constants in `src/gift.ts`, not Router rules):
   - `PAY_MARGIN_MS`, 2 minutes: no payment instruction in the last two minutes before `pay_by` (`window_closing`). A
@@ -268,8 +270,9 @@ and the server instructions do not mention them. The Router API has its own swit
   (`quote_mismatch`), and so is one that does not repeat the product id or the chosen package id.
 - A quote answer that cannot be read or confirmed, or that has already expired, says that a supplier invoice may already be reserved and to ask for
   the same quote at most once more.
-- A quote whose status is neither `payable` nor `indicative` is `OUTCOME_UNKNOWN`; an indicative one never has a `quote_id`.
-- A quote or order amount (face, total, fees, estimate) is shown complete or not at all. A payable quote with an
+- A quote whose status is neither `payable` nor `indicative` is `OUTCOME_UNKNOWN`, whatever else it says (this is checked first); an indicative one never has a `quote_id`.
+- An amount (face, total, fees, estimate) is never cut or rounded: one that is not an exact decimal string is left out and reads `?` in the
+  summary. A payable quote with an
   amount that is not exact, or with a missing, invalid or past `expires_at`, becomes `status: "not_orderable"`
   without a `quote_id`.
 - Not covered: Stellar and TON. The payment instruction does not say whether its address belongs to one order or is
@@ -297,18 +300,18 @@ and the server instructions do not mention them. The Router API has its own swit
 
   The delegation credential is the only buyer credential an MCP connection can hold, by design: the web
   session token (EdDSA JWS) is minted by the Rozo backend for one request and expires within 60 seconds, so
-  it is refused without calling the Router (`GIFT_CREDENTIAL_MALFORMED` in `X-Rozo-Gift-Buyer-Token`;
-  in `Authorization` it is not read as a gift credential, so buyer tools answer `GIFT_CREDENTIAL_REQUIRED`).
+  it is never sent on (`GIFT_CREDENTIAL_MALFORMED` in `X-Rozo-Gift-Buyer-Token`; in `Authorization` it is not read as a
+  gift credential, so the tools behave as without one).
   `Authorization: Bearer gb_live_...` also works; `ak_` (x402) and `ac_` (Agent Checkout) bearers keep going
   to their own tools. An empty or malformed `X-Rozo-Gift-Buyer-Token` is refused (`GIFT_CREDENTIAL_MALFORMED`), never
   replaced by the other header. The credential is forwarded only to `https://apiserver.mpprouter.dev` as
   `Authorization: Bearer`, with redirects refused; it is never stored, logged or echoed. Without it the
   catalog tools try anonymously and the buyer tools return `GIFT_CREDENTIAL_REQUIRED` with these steps.
-- Errors keep the Router's `error` code and fields: `UNAUTHENTICATED`, `NOT_FOUND`, `INPUT_REQUIRED`
+- Documented Router errors keep their `error` code and these fields, as far as they can be read and apply here: `UNAUTHENTICATED`, `NOT_FOUND`, `INPUT_REQUIRED`
   (`fields`, `allowed`), `UNSUPPORTED_SOURCE` (`allowed`), `IDEMPOTENCY_CONFLICT`, `QUOTE_ALREADY_ORDERED`,
   `REQUOTE_REQUIRED` (`reason`), `PURCHASE_PAUSED` (`reason`), `RATE_LIMITED` and
-  `DELEGATION_QUOTA_REACHED` (`retry_after` from `Retry-After`, repeated in the message). Messages are
-  fixed texts of this server. An order POST that fails without a documented answer is `OUTCOME_UNKNOWN`: do not pay, do
+  `DELEGATION_QUOTA_REACHED` (`retry_after` from a `Retry-After` in seconds, repeated in the message). Messages are
+  fixed texts of this server. A failure without a documented code, or with status 500 or above (except `PURCHASE_PAUSED`), is `OUTCOME_UNKNOWN`; a 429 without a code is `RATE_LIMITED`. After an order POST with an unknown outcome: do not pay, do
   not quote again; retry with the same `quote_id` and `idempotency_key`, or check `gift_list_orders` and then
   `gift_order_status`. A quote POST that
   fails this way may have reserved an invoice, and the message says so. The server never retries a POST itself.

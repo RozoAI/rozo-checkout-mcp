@@ -204,28 +204,34 @@ describe('tightened before opening', () => {
 
   it.each([
     // min 7, step 5, counted from 0: 7 and 12 cannot be bought.
-    ['0', range('7'), 'Custom face_amount from 10 to 100 USD in steps of 5.', '10'],
-    ['8', range('7'), 'Custom face_amount from 8 to 100 USD in steps of 5.', '8'],
-    ['0.25', range('0.5', '0.5'), 'Custom face_amount from 0.75 to 100 USD in steps of 0.5.', '0.75'],
-  ])('custom amounts in the summary follow the step origin %s', async (origin, r, text, first) => {
+    ['0', range('7'), 'Custom face_amount from 10 to 100 USD in steps of 5.', '10', '100'],
+    ['8', range('7'), 'Custom face_amount from 8 to 98 USD in steps of 5.', '8', '98'],
+    ['0.25', range('0.5', '0.5'), 'Custom face_amount from 0.75 to 99.75 USD in steps of 0.5.', '0.75', '99.75'],
+  ])('custom amounts in the summary follow the step origin %s', async (origin, r, text, first, last) => {
     const body = detail({ range: r, origin });
     const out = await call(CATALOG, 'gift_product_detail', DETAIL, ok(body));
     expect(out.summary).toContain(text);
     expect(out.payload.range).toEqual(r);
-    // The first amount named is one that gift_quote takes; min is not.
+    // Both amounts named are ones that gift_quote takes; min is not.
     const quoted = async (face_amount: string) => (await call(ORDERS, 'gift_quote', { ...CUSTOM, face_amount }, (m) => ok(m === 'GET' ? body : quote({ package_id: null, amount_type: 'custom', face: { amount: face_amount, currency: 'USD' } })))).payload;
-    expect(await quoted(first)).toMatchObject({ status: 'payable' });
+    for (const amount of [first, last]) expect(await quoted(amount)).toMatchObject({ status: 'payable' });
     expect((await quoted(r.min)).error.code).toBe('BAD_VALUE');
   });
 
-  it('no custom amount is named when none is valid or the origin cannot be read', async () => {
-    const summary = async (origin: unknown, r = range('7')) => (await call(CATALOG, 'gift_product_detail', DETAIL, ok(detail({ range: r, origin })))).summary;
-    expect(await summary('0', range('7', '500'))).toMatch(/No custom face_amount is valid now\./);
-    for (const origin of ['x', 5, null]) {
-      const text = await summary(origin);
-      expect(text).toMatch(/custom amounts cannot be confirmed now/);
-      expect(text).not.toMatch(/in steps of/);
+  it('no custom amount is named when none is valid or the origin cannot be read; without a package nothing can be bought', async () => {
+    for (const [r, origins] of [[range('7', '500'), ['0']], [range('7'), ['x', 5, null]]] as const) for (const origin of origins) {
+      const summary = async (packages: string[]) => (await call(ORDERS, 'gift_product_detail', DETAIL, ok(detail({ packages, range: r, origin })))).summary;
+      expect(await summary(['25'])).toMatch(/No custom face_amount can be ordered now\. Use purchase_schema .* then gift_quote/);
+      const none = await summary([]);
+      expect(none).toMatch(/Not purchasable now: no package or amount can be chosen/);
+      expect(none).not.toMatch(/in steps of|then gift_quote/);
     }
+  });
+
+  it('a custom amount is not quoted for a product with a package id twice', async () => {
+    const out = await call(ORDERS, 'gift_quote', { ...CUSTOM, face_amount: '20' }, ok(detail({ packages: ['A=10', 'A=20'] })));
+    expect(out.payload.error.code).toBe('PRODUCT_INCOMPLETE');
+    expect(out.calls.every((c) => c.startsWith('GET '))).toBe(true);
   });
 
   it('a 200 quote answer without a status is an unknown outcome, whatever else is missing', async () => {
@@ -252,7 +258,8 @@ describe('tightened before opening', () => {
   });
 
   it('a new order that comes back without its details is incomplete, not "another order"', async () => {
-    for (const json of [{ order_id: ORDER_ID }, order('25.5', '25.55', { total: undefined })]) {
+    for (const json of [{ order_id: ORDER_ID }, order('25.5', '25.55', { product_id: undefined }), order('25.5', '25.55', { total: undefined }),
+      order('25.5', '25.55', { total: undefined, next_action: { type: 'wait' } }), order('25.5', '25.55', { product_id: undefined, next_action: { type: 'wait' } })]) {
       const out = await call(ORDERS, 'gift_create_order', create(), ok(json, 201));
       expect(out.payload.next_action).toEqual({ type: 'do_not_pay', reason: 'instruction_invalid' });
       expect(out.summary).toMatch(/do NOT pay\. The payment instruction is incomplete/);

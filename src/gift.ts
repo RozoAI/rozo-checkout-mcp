@@ -817,7 +817,8 @@ function nextActionView(o: any, nowMs: number, confirmed: Confirmed | null): Rec
     const checked = reason ? { reason } : paymentOf(na, o.total);
     if (!('payment' in checked)) return { type: 'do_not_pay', reason: checked.reason };
     if (!confirmed) return { type: 'do_not_pay', reason: 'confirmation_missing', pass: [...CONFIRMED_ARGS] };
-    if (!asConfirmed(orderFields(o), o, confirmed)) return { type: 'do_not_pay', reason: 'not_as_confirmed' };
+    const differs = confirmationReason(orderFields(o), o, confirmed);
+    if (differs) return { type: 'do_not_pay', reason: differs };
     return { type: 'pay', payment: checked.payment, pay_by: na.pay_by };
   }
   if (na?.type === 'open_owner_claim_page') {
@@ -835,7 +836,8 @@ function orderView(raw: unknown, nowMs: number, confirmed: Confirmed | null): Re
   if (!out) return undefined;
   const next = nextActionView(raw, nowMs, confirmed);
   // Not open for payment yet: the product and total can be compared already, the source once there is an instruction.
-  if (confirmed && notOpenYet({ ...out, next_action: next }) && !asConfirmed(out, raw, confirmed)) return { ...out, next_action: { type: 'do_not_pay', reason: 'not_as_confirmed' } };
+  const differs = confirmed && notOpenYet({ ...out, next_action: next }) ? confirmationReason(out, raw, confirmed) : null;
+  if (differs) return { ...out, next_action: { type: 'do_not_pay', reason: differs } };
   return next ? { ...out, next_action: next } : out;
 }
 /** Reasons that rest on the stored state, or whose text lets the user pay elsewhere: a stored order may be paid already. */
@@ -889,6 +891,9 @@ function asConfirmed(o: any, raw: any, c: Confirmed): boolean {
     (p === undefined || (p?.chainId === c.chainId && p.tokenSymbol === c.tokenSymbol))
   );
 }
+/** Why an order is not the confirmed one, or null when it is. Without a product or total there is nothing to compare: the answer is incomplete. */
+const confirmationReason = (o: any, raw: any, c: Confirmed): string | null =>
+  asConfirmed(o, raw, c) ? null : o.product_id && o.total?.amount ? 'not_as_confirmed' : 'instruction_invalid';
 
 /** One-paragraph summary of an order, from orderView output only (never from a raw Router order). */
 function summarizeOrder(o: any): string {
@@ -1041,19 +1046,18 @@ function rangeText(r: any): string {
 }
 
 /**
- * The custom amounts of a product detail in words. Amounts start at the first one on the step inside the range, which is
- * min itself unless x-step-origin puts min off the step.
+ * The range of custom amounts that can be ordered, or null when there is none or its step cannot be read. It is the range as
+ * sent, unless x-step-origin puts min off the step: then from the first to the last amount on the step.
  */
-function customAmountText(d: any, raw: any): string {
+function orderableRange(d: any, raw: any): Record<string, any> | null {
   const r = d.range;
-  if (!r?.min || !r.max || !r.step) return '';
-  if (originUnreadable(raw)) return 'Its custom amounts cannot be confirmed now: their step could not be read. ';
-  const min = hundredths(r.min)!, step = hundredths(r.step)!;
+  if (!r || originUnreadable(raw)) return null;
+  const min = hundredths(r.min)!, max = hundredths(r.max)!, step = hundredths(r.step)!;
   const origin = hundredths(d.purchase_schema.properties.face_amount?.['x-step-origin']) ?? min;
-  const off = (((min - origin) % step) + step) % step;
-  if (off === 0n) return `Custom face_amount ${rangeText(r)}. `;
-  const first = min + step - off;
-  return first > hundredths(r.max)! ? 'No custom face_amount is valid now. ' : `Custom face_amount ${rangeText({ ...r, min: fromHundredths(first) })}. `;
+  const over = (x: bigint) => (((x - origin) % step) + step) % step;
+  if (over(min) === 0n) return r;
+  const first = min + step - over(min), last = max - over(max);
+  return first <= last ? { ...r, min: fromHundredths(first), max: fromHundredths(last) } : null;
 }
 
 /** Said with every quote answer that cannot be read or confirmed: the quote may exist at the Router all the same. */
@@ -1107,7 +1111,7 @@ function notForSale(d: any, raw: any): string | null {
   if (d.purchase_status !== 'buyable') return 'Not purchasable now: the Router only lists this product.';
   if (d.inventory_status === 'sold_out') return 'Not purchasable now: it is sold out. Do not offer it; check again later.';
   if (d.inventory_status !== 'available') return 'Its stock is unknown: do not say that it is available or sold out, and do not offer it; check again later.';
-  if (!d.packages.length && !d.range) return 'Not purchasable now: no package or amount can be chosen. Do not offer it; check again later.';
+  if (!d.packages.length && !orderableRange(d, raw)) return 'Not purchasable now: no package or amount can be chosen. Do not offer it; check again later.';
   if (!raw.purchase_schema.properties.source['x-allowed-pairs'].length) return 'Not purchasable now: no payment source is open. Do not offer it; check again later.';
   return null;
 }
@@ -1278,10 +1282,11 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         return d;
       }, (j, raw) => {
         const pk: any[] = j.packages;
+        const custom = orderableRange(j, raw);
         const payableHere = j.purchase_schema.properties.source['x-allowed-pairs'].length > 0;
         return (
           `${catalogLine(j)}. Packages: ${pk.map((p: any) => `${s(p?.package_id)} (face ${s(p?.face_amount)} ${s(j.face_currency)})`).join(', ') || 'none'}. ` +
-          customAmountText(j, raw) +
+          (custom ? `Custom face_amount ${rangeText(custom)}. ` : j.range ? 'No custom face_amount can be ordered now. ' : '') +
           (notForSale(j, raw) ??
             (!orders ? BUY_ON_WEBSITE
             : payableHere ? 'Use purchase_schema for accepted payment sources, then gift_quote.'
@@ -1326,7 +1331,9 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         let badOrigin = false;
         const detail = await read(`/v1/catalog/${encodeURIComponent(id)}`, cred, (raw) => {
           badOrigin = originUnreadable(raw);
-          return requestedProduct(raw, id);
+          const d = requestedProduct(raw, id);
+          if (d && new Set(d.packages.map((p: any) => p.package_id)).size !== d.packages.length) throw new ProductIncomplete();
+          return d;
         }, () => '');
         if (detail.isError) return detail;
         const refused = outsideRange(face, detail.structuredContent, badOrigin);
@@ -1382,10 +1389,8 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         // Only 201 is a new order; anything else returns the stored one.
         const payload = res.status === 201 ? orderView(res.json, now(), confirmed) : storedOrderView(res.json, now());
         if (!payload?.order_id) return fail('OUTCOME_UNKNOWN', UNKNOWN_CREATE, { ...keyInfo, httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
-        if (payload.next_action?.type !== 'do_not_pay' && !asConfirmed(payload, res.json, confirmed)) {
-          // Without a product or total there is nothing to compare: the answer is incomplete, not another order.
-          payload.next_action = { type: 'do_not_pay', reason: payload.product_id && payload.total?.amount ? 'not_as_confirmed' : 'instruction_invalid' };
-        }
+        const differs = payload.next_action?.type !== 'do_not_pay' ? confirmationReason(payload, res.json, confirmed) : null;
+        if (differs) payload.next_action = { type: 'do_not_pay', reason: differs };
         const replay = res.status !== 201 ? `${payload.next_action?.type === 'read_order_status' ? '' : STORED_ORDER} (existing order for this quote; not a new purchase)` : '';
         return result(summarizeOrder(payload) + replay, payload);
       } catch {

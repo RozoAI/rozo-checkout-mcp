@@ -9,19 +9,20 @@ text change the patch version. "Hidden" tools are not registered on the public s
 ### Changed
 
 - Gift order tools (hidden): a payment instruction is shown only when the order matches the product, total, chain and
-  token the user confirmed (new arguments of `gift_create_order` and `gift_order_status`), its amount fits the total and
-  the payment window has more than two minutes left.
+  token the user confirmed (new arguments of `gift_create_order` and `gift_order_status`), a stablecoin amount fits the
+  total (SOL has no price to compare with: the user confirms that amount) and the payment window has more than two minutes left.
 - Gift order tools (hidden): `gift_list_orders` and a repeated `gift_create_order` never show an order as unpaid, expired or
   ready to claim; `gift_order_status` has the live state.
-- Gift order tools (hidden): a custom amount is checked against range and step before a quote, and an unreadable quote or
-  order answer is an unknown outcome with what to do next.
+- Gift order tools (hidden): a custom amount is checked against range and step before a quote, and a quote or new order
+  whose answer cannot be read is an unknown outcome with what to do next.
 - Gift order tools (hidden): clearer warnings for an order on a chain not offered here, an expired quote and a repeated create.
 - Gift order tools (hidden): a stablecoin amount to send may be above the order total by 10% plus 10, and now by no more than
   10% plus the total itself on an order below 10.
 - Gift order tools (hidden): a quote answer without a known status is always an unknown outcome, a new order that comes back
   without its details is reported as incomplete, and the text at the order limit no longer points to a list of quotes.
 - Gift catalog tools (hidden): a product with a package id twice is `PRODUCT_INCOMPLETE`, the custom amounts in the summary
-  follow the step origin, a malformed bearer token with a space is reported as malformed, and no error names an order tool.
+  follow the step origin, a malformed bearer token with a space is reported as malformed, and with
+  only the catalog on no error names an order tool.
 - Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
 
 ## [0.8.0] - 2026-12-25
