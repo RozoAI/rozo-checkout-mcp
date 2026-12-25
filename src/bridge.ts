@@ -138,24 +138,25 @@ export function fromMicros(m: bigint): string {
 
 // ---------------------------------------------------------------- limits of this server
 
-/** An unpaid order from before a limit or route changed. bridge_create_order and bridge_status both end here. */
-const DEAD_ORDER = 'cannot be paid through this server; do not pay it; request a new quote within the routes and limits of bridge_supported.';
+/** The one instruction for an order this server does not offer for payment, in bridge_create_order and bridge_status. */
+const DO_NOT_PAY = `cannot be paid through this server; do not pay it. If it was already paid, do not pay again and contact ${SUPPORT.email} with the rozoPaymentId.`;
+const DEAD_ORDER = `${DO_NOT_PAY} If it was not paid, request a new quote within the routes and limits of bridge_supported.`;
 /** Also true when a create is refused for a quote that has such an order. */
-const NOTHING_CREATED = `This call created nothing. If an order was already made for this request and paid, do not pay again; if it is unpaid, it ${DEAD_ORDER}`;
-const NOT_CONFIGURED = 'The bridge is not configured on this server: BRIDGE_MAX_ORDER_USD is missing or invalid. Trying again does not help.';
+const NOTHING_CREATED = `This call created nothing. An order already made for this request ${DEAD_ORDER}`;
+const NOT_CONFIGURED = 'The bridge is not configured on this server: BRIDGE_MAX_ORDER_USD is missing or invalid. Trying again does not help; a new quote is needed once the server is configured.';
 
 /**
- * BRIDGE_MAX_ORDER_USD in micro units: a plain decimal string above 0 and at most BRIDGE_MAX_MICROS. There is no
- * default: null means nothing can be quoted or ordered. One USDC or USDT counts as one USD.
+ * BRIDGE_MAX_ORDER_USD in micro units: a plain decimal string from BRIDGE_MIN_MICROS to BRIDGE_MAX_MICROS. There
+ * is no default: null means nothing can be quoted or ordered. One USDC or USDT counts as one USD.
  */
 export function parseOrderCap(v: unknown): bigint | null {
   const cap = typeof v === 'string' ? toMicros(v.trim()) : null;
-  return cap !== null && cap > 0n && cap <= BRIDGE_MAX_MICROS ? cap : null;
+  return cap !== null && cap >= BRIDGE_MIN_MICROS && cap <= BRIDGE_MAX_MICROS ? cap : null;
 }
 
 function requireCap(cap: bigint | null): bigint {
   if (cap === null) {
-    throw new BridgeError('BRIDGE_NOT_CONFIGURED', `${NOT_CONFIGURED} This call created nothing. An order made earlier cannot be paid through this server now; do not pay it, and if it was paid, do not pay again.`);
+    throw new BridgeError('BRIDGE_NOT_CONFIGURED', `${NOT_CONFIGURED} This call created nothing. An order already made for this request ${DO_NOT_PAY}`);
   }
   return cap;
 }
@@ -415,15 +416,17 @@ function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: str
   const base = { rozoPaymentId: o.id as string, quoteId, replayed, support: SUPPORT };
   const price = priceOf(o, p);
   const src = obj(o.source);
-  if (!price || src.receiverAddressContract) {
-    return fail('ORDER_MISMATCH', `The order does not match what the user confirmed. ${DO_NOT_REPEAT}`, base);
-  }
   const { state, guidance } = bridgeState(o, nowMs);
+  if (!price || src.receiverAddressContract) {
+    // Once money may have arrived, or the order is over, the advice is that of its state, as in bridge_status.
+    const advice = state === 'awaiting_payment' ? `This order ${DEAD_ORDER}` : `Do NOT pay it. ${guidance}`;
+    return fail('ORDER_MISMATCH', `The order does not match what the user confirmed. ${advice}`, base);
+  }
   if (state !== 'awaiting_payment') return fail('ORDER_NOT_PAYABLE', `This quote already has an order and it cannot be paid now. ${guidance}`, { ...base, state });
   if (price.send !== send) {
     return fail(
       'PRICE_CHANGED',
-      'The price changed while the order was being created, so it is not what the user confirmed. Do NOT pay it. That unpaid order is left to expire and costs nothing. Quote again and ask the user to confirm the new quote.',
+      'The price changed while the order was being created, so it is not what the user confirmed. Do NOT pay this order. If it was already paid, do not pay again; check bridge_status with this quoteId. If it was not paid, it expires and costs nothing: quote again and ask the user to confirm the new quote.',
       // No order id: it can be turned into a pay page link.
       { quoteId },
     );
@@ -682,9 +685,9 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
           ...(refund && refund !== 'none' ? { refund: { status: refund, txHash: str(o.refundTxHash) } } : {}),
           guidance:
             state === 'awaiting_payment' && !isOffered(o, orderCap)
-              ? `${guidance} If it was not sent, this order ${orderCap === null ? `cannot be paid through this server; do not pay it. ${NOT_CONFIGURED}` : DEAD_ORDER}`
+              ? `No payment seen yet. This order ${orderCap === null ? `${DO_NOT_PAY} ${NOT_CONFIGURED}` : DEAD_ORDER}`
               : state === 'awaiting_payment'
-              ? `${guidance} If bridge_create_order answered PRICE_CHANGED for it, this order is not payable: do not pay it, request a new quote. Otherwise, to see the deposit instruction again, call bridge_create_order with the same quoteId and values.`
+              ? `${guidance} To see the deposit instruction again, call bridge_create_order with the same quoteId and values, unless it answered PRICE_CHANGED or ORDER_MISMATCH for this order: then this order ${DEAD_ORDER}`
               : guidance,
           support: SUPPORT,
         });
