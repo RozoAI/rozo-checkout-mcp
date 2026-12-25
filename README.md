@@ -180,7 +180,7 @@ and the server instructions do not mention them. The Router API has its own swit
 
 | Tool | Input | What it does |
 | --- | --- | --- |
-| `gift_catalog_search` | `{ query?, country? }` | `GET /v1/catalog`: catalog products with `purchase_status` (`buyable` or `browse_only`). Most products are listed only with `country`, at most 50 per answer. Anonymous when the catalog is public. |
+| `gift_catalog_search` | `{ query?, country?, limit?, cursor? }` | `GET /v1/catalog`: catalog products with `purchase_status` (`buyable` or `browse_only`). Most products are listed only with `country`. Pages of `limit` (1 to 100, default 50); pass `next_cursor` as `cursor` for the next one. Anonymous when the catalog is public. |
 | `gift_product_detail` | `{ product_id }` | `GET /v1/catalog/{product_id}`: live packages, the custom amount `range` when there is one, and the purchase schema (accepted `package_id` values and payment sources). `product_id` is 1 to 128 of `a-z 0-9 _ -`. Anonymous when the catalog is public. |
 | `gift_quote` | `{ product_id, package_id or face_amount, chainId, tokenSymbol }` | `POST /v1/quotes`, exactly one of `package_id` and `face_amount`: `payable` (has a `quote_id` to order before `expires_at`) or `indicative` (estimate only, cannot be ordered). Pays nothing, but each payable quote reserves a real supplier invoice: one quote per confirmed user choice, never to browse prices. |
 | `gift_create_order` | `{ quote_id, idempotency_key }` | `POST /v1/orders` with `payment_method: "wallet"`, `delivery: { channel: "chat" }` and the `Idempotency-Key` header. Only after the user has seen and confirmed the payable quote. `idempotency_key` is required: one new UUID per purchase confirmation, reused unchanged on any retry. Returns the payment instruction in `next_action.payment`; the user pays it once from their own wallet. |
@@ -195,6 +195,10 @@ and the server instructions do not mention them. The Router API has its own swit
   `gift_quote` reads the detail first and refuses an amount outside min and max without asking for a quote
   (an amount equal to a package is fine). When the detail or its range is not available the Router decides, and
   its `INPUT_REQUIRED` reason (`below_min`, `above_max`, `off_grid`, `no_range`, `format`) is explained.
+- Payment safety in the summaries: address, amount, token and memo are shown exactly as the Router sent them, at any
+  length (Lightning invoices included), or the summary says not to pay. Every fee field is listed with the Router's
+  own amount and nothing is added up here; the amount to send is only `next_action.payment.amount`. When an order has
+  `payment_detected`, the summary says not to pay again and shows no payment instruction.
 - No tool can claim or reveal a card code. As a defence in depth, responses lose any `pin`, `card_code`,
   `claim_code`, `redemption_code`, `ack_token`, `secret` key and any `delivery` object at any depth, and a
   `code` key next to one of those or under a `claim` key. Other `code` fields (error, product or currency

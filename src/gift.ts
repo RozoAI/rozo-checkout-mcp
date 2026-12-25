@@ -5,7 +5,7 @@
  *
  * Contract (rozo-mpprouter gift purchase API v1, https://apiserver.mpprouter.dev):
  *
- *   GET  /v1/catalog?query=&country=       anonymous when the catalog is public, else buyer credential
+ *   GET  /v1/catalog?query=&country=&limit=&cursor=   anonymous when the catalog is public, else buyer credential
  *   GET  /v1/catalog/{product_id}          same
  *   POST /v1/quotes   { product_id, package_id | face_amount, source: { chainId, tokenSymbol } }
  *        face_amount (decimal string) only for products whose detail has a `range`
@@ -52,6 +52,8 @@ const PRODUCT_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
 /** The Router's face_amount format: a plain decimal, at most 9 integer digits and 2 decimals. */
 const FACE_RE = /^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/;
 const PRODUCT_ID_HELP = 'product_id must be 1 to 128 lowercase letters, digits, dashes and underscores, as returned by gift_catalog_search, for example "netflix-usa".';
+/** The Router's catalog cursor: a page offset as a string. */
+const CURSOR_RE = /^(?:0|[1-9]\d{0,4})$/;
 const CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 
 /** Keys that carry card material or secrets; removed from every result at any depth. */
@@ -327,23 +329,58 @@ function chainLabel(id: unknown): string {
   return CHAIN_NAMES[k] ? `${CHAIN_NAMES[k]} (chainId ${k})` : `chainId ${k}`;
 }
 
+/** Every fee field the Router sent (service_fee, network_fee, ...), with its own amounts; nothing is added up here. */
+function feeText(x: any): string {
+  return Object.entries((x && typeof x === 'object' ? x : {}) as Record<string, any>)
+    .filter(([k, v]) => /(?:^|_)fee$/.test(k) && v !== null && v !== undefined)
+    .map(([k, v]) => `; ${clean(k, 40)} ${typeof v === 'object' ? money(v) : s(v, 40)}${k === 'service_fee' ? ' (included in total)' : k === 'network_fee' ? ' (added on the paying side, not in total)' : ''}`)
+    .join('');
+}
+
+/**
+ * A payment value exactly as the Router sent it, at any length (a Lightning
+ * invoice has hundreds of characters). null when it is missing or when output
+ * cleaning altered it (or already did, see scrub): a cut or altered payment value is never shown.
+ */
+function exact(v: unknown): string | null {
+  const text = typeof v === 'number' ? String(v) : v;
+  return typeof text === 'string' && text !== '' && !/\s|_<redacted>/.test(text) && clean(text, text.length) === text ? text : null;
+}
+
 /** One-paragraph summary of an order: the four stages and the next action, from server fields only. */
 export function summarizeOrder(o: any): string {
   const head =
-    `Order ${s(o?.order_id, 64)} (${s(o?.brand, 40)} ${choiceText(o)}, face ${money(o?.face)}, total ${money(o?.total)}): ` +
+    `Order ${s(o?.order_id, 64)} (${s(o?.brand, 40)} ${choiceText(o)}, face ${money(o?.face)}, total ${money(o?.total)}${feeText(o)}): ` +
     `payment_status ${s(o?.payment_status, 40)}; payout ${s(o?.payout?.status, 40)}; supplier_settlement ${s(o?.supplier_settlement?.status, 40)}; ` +
     `fulfillment_status ${s(o?.fulfillment_status, 40)}.`;
+  if (o?.payment_detected) return `${head} ${PAYMENT_SEEN}`;
   return `${head} ${nextActionText(o?.next_action)}`;
 }
+
+/**
+ * payment_detected: a payment was seen and is still confirming. Not the shared
+ * FUNDS_SEEN_GUIDANCE: that one is for money on an earlier address and sends
+ * the user to support, while this is the normal wait of an order.
+ */
+const PAYMENT_SEEN =
+  'Next: funds were already seen for this order and are being confirmed. Do NOT pay again and do not create a replacement order; check again later with gift_order_status.';
+const PAYMENT_UNREADABLE =
+  'Next: do NOT pay. The payment instruction is incomplete or cannot be shown exactly here. ' +
+  `Check gift_order_status again; if it stays like this, contact Rozo support (${SUPPORT.email}) with the order_id.`;
 
 function nextActionText(na: any): string {
   const type = na?.type;
   if (type === 'pay') {
     const p = na.payment ?? {};
-    const memo = typeof p.memo === 'string' && p.memo ? ` with memo ${s(p.memo, 120)}` : '';
+    const amount = exact(p.amount), symbol = exact(p.tokenSymbol), chain = exact(p.chainId), to = exact(p.receiverAddress);
+    // Memo and token are optional, but one that is present must be shown exactly too.
+    const memo = p.memo ? exact(p.memo) : '', token = p.tokenAddress ? exact(p.tokenAddress) : '';
+    if (amount === null || symbol === null || chain === null || to === null || memo === null || token === null) return PAYMENT_UNREADABLE;
     return (
-      `Next: pay exactly ${s(p.amount, 40)} ${s(p.tokenSymbol, 16)} on ${chainLabel(p.chainId)} (token ${s(p.tokenAddress, 128)}) ` +
-      `to ${s(p.receiverAddress, 128)}${memo} by ${s(na.pay_by, 40)}, once, from the user's own wallet. Use only this server-returned instruction.`
+      `Next: pay exactly ${amount} ${symbol} on ${chainLabel(chain)}${token ? ` (token ${token})` : ''} ` +
+      `to ${to}${memo ? ` with memo ${memo}` : ''} by ${s(na.pay_by, 40)}, once, from the user's own wallet. ` +
+      `${amount} ${symbol} is the full amount to send (fees included; total above is only what the order settles): get the user's confirmation of this amount before they pay. ` +
+      'Use only this server-returned instruction.'
     );
   }
   if (type === 'open_owner_claim_page') {
@@ -393,12 +430,12 @@ function rangeText(r: any): string {
 }
 
 function summarizeQuote(q: any): string {
-  const base = `Quote for ${s(q?.product_id, 128)} ${choiceText(q)}: face ${money(q?.face)}, total ${money(q?.total)} (includes service fee ${money(q?.service_fee)}), source ${s(q?.source?.tokenSymbol, 16)} on ${chainLabel(q?.source?.chainId)}.`;
+  const base = `Quote for ${s(q?.product_id, 128)} ${choiceText(q)}: face ${money(q?.face)}, total ${money(q?.total)}${feeText(q)}${q?.source_estimate ? `; estimated amount to send ${money(q.source_estimate)}` : ''}; source ${s(q?.source?.tokenSymbol, 16)} on ${chainLabel(q?.source?.chainId)}.`;
   if (q?.status === 'payable') {
     return (
       `${base} Payable quote_id ${s(q?.quote_id, 64)}, expires at ${s(q?.expires_at, 40)}. ` +
-      'Show these amounts to the user and get explicit confirmation before calling gift_create_order. ' +
-      'The exact source amount (with network and bridge fee) appears in next_action.payment.amount after the order is created.'
+      'Show these amounts and every fee to the user and get explicit confirmation before calling gift_create_order. ' +
+      'total is not the amount to send: the exact source amount (with network and bridge fee) appears in next_action.payment.amount after the order is created; show it to the user before they pay.'
     );
   }
   return `${base} Indicative only (status ${s(q?.status, 20)}${q?.reason ? `, reason ${s(q.reason, 64)}` : ''}): it cannot be ordered.`;
@@ -452,16 +489,18 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       title: 'Search gift cards',
       description:
         'Search gift cards from the catalog, for example Netflix or OpenAI/ChatGPT in the US. Availability comes only from this result; do not assume a brand is sold. Read only. ' +
-        'Pass country: most products are listed only for a given country, up to 50 per answer, so narrow with query. ' +
+        'Pass country: most products are listed only for a given country. Results come in pages (50 by default): when next_cursor is not null, repeat the same search with it as cursor, or narrow with query. ' +
         'Works anonymously when the catalog is public; otherwise uses the buyer credential set on the MCP connection. ' +
         'purchase_status "buyable" means it can be quoted and ordered; "browse_only" means not purchasable now.',
       inputSchema: {
         query: z.string().max(64).optional().describe('Brand or product words, for example "netflix" or "openai".'),
         country: z.string().max(2).optional().describe('ISO 3166-1 alpha-2 country, for example "US".'),
+        limit: z.number().int().min(1).max(100).optional().describe('Page size, 1 to 100 (default 50).'),
+        cursor: z.string().max(5).optional().describe('next_cursor of the previous page, with the same query, country and limit.'),
       },
       annotations: { title: 'Search gift cards', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ query, country }) => {
+    async ({ query, country, limit, cursor }) => {
       const gate = optionalCred();
       if ('content' in gate) return gate;
       const qs = new URLSearchParams();
@@ -471,12 +510,20 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         if (!/^[A-Z]{2}$/.test(c)) return fail('BAD_VALUE', 'country must be a two-letter code such as "US".');
         qs.set('country', c);
       }
+      if (limit !== undefined) qs.set('limit', String(limit));
+      const page = (cursor ?? '').trim();
+      if (page) {
+        if (!CURSOR_RE.test(page)) return fail('BAD_VALUE', 'cursor must be the next_cursor of the previous page, unchanged.');
+        qs.set('cursor', page);
+      }
       const q = qs.toString();
       return read(`/v1/catalog${q ? `?${q}` : ''}`, gate.cred, (j) => {
         const items = Array.isArray(j.items) ? j.items : [];
+        const of = typeof j.total === 'number' ? ` of ${j.total}` : '';
+        const more = typeof j.next_cursor === 'string' && j.next_cursor ? ` More products: repeat this search with cursor "${s(j.next_cursor, 8)}".` : '';
         return items.length
-          ? `${items.length} gift card product(s): ${items.map(catalogLine).join('; ')}. Use gift_product_detail for packages.`
-          : 'No gift card products match.';
+          ? `${items.length}${of} gift card product(s): ${items.map(catalogLine).join('; ')}. Use gift_product_detail for packages.${more}`
+          : `No gift card products ${page ? 'on this page' : 'match'}.`;
       });
     },
   );

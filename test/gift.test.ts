@@ -809,3 +809,94 @@ describe('current purchase API: ids, custom amounts, quota errors, descriptions'
     expect(((await res.json()) as any).result.instructions).toMatch(/never quote speculatively/);
   });
 });
+
+describe('summaries never lead to a wrong payment', () => {
+  const b = BRANDS[0]!;
+  const payOrder = (payment: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+    ...unpaid(b), ...extra, next_action: { type: 'pay', payment: { ...unpaid(b).next_action.payment, ...payment }, pay_by: '2026-12-08T10:50:00.000Z' },
+  });
+  const status = async (order: unknown) => call('gift_order_status', { order_id: b.orderId }, fixed({ status: 200, json: order }).fn);
+  const INVOICE = 'lnbc310u1' + 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'.repeat(20); // synthetic, 649 chars
+
+  it('shows a long Lightning invoice complete, in every tool that summarizes an order', async () => {
+    const order = payOrder({ chainId: 'lightning', tokenSymbol: 'BTC', tokenAddress: '', amount: '0.00031', receiverAddress: INVOICE });
+    const outs = [
+      await status(order),
+      await call('gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }, fixed({ status: 201, json: order }).fn),
+      await call('gift_list_orders', {}, fixed({ status: 200, json: { orders: [order] } }).fn),
+    ];
+    for (const out of outs) expect(out.summary).toContain(`pay exactly 0.00031 BTC on Lightning (chainId lightning) to ${INVOICE} by `);
+    expect(outs[0]!.payload.next_action.payment.receiverAddress).toBe(INVOICE);
+  });
+
+  it('shows a long memo complete', async () => {
+    const memo = 'm'.repeat(200);
+    expect((await status(payOrder({ memo }))).summary).toContain(` with memo ${memo} by `);
+  });
+
+  it('shows no payment instruction when a value is missing or would be altered', async () => {
+    const masked = `UQ${AK}xyz`; // an address that happens to contain a credential shape
+    for (const p of [{ receiverAddress: masked }, { receiverAddress: '' }, { receiverAddress: undefined }, { amount: null }, { memo: `a${AK}` }, { memo: 'a\u200bb' }, { tokenAddress: `x${AK}` }]) {
+      const out = await status(payOrder(p));
+      expect(out.summary).toMatch(/do NOT pay\. The payment instruction is incomplete/);
+      expect(out.summary).not.toMatch(/pay exactly|redacted/);
+    }
+  });
+
+  it('a TRON USDT quote shows the network fee as the Router states it, and adds nothing up', async () => {
+    const q = { ...quote(b), total: { amount: '30.5', currency: 'USDC' }, service_fee: { amount: '0', currency: 'USDC', bps: 0 }, network_fee: { amount: '0.305', currency: 'USDC' }, source: { chainId: '728126428', tokenSymbol: 'USDT' } };
+    const out = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '728126428', tokenSymbol: 'USDT' }, fixed({ status: 200, json: q }).fn);
+    expect(out.summary).toContain('total 30.5 USDC; service_fee 0 USDC (included in total); network_fee 0.305 USDC (added on the paying side, not in total)');
+    expect(out.summary).toMatch(/total is not the amount to send/);
+    expect(out.summary).not.toContain('30.805');
+    expect(out.payload).toEqual(q);
+  });
+
+  it('a TRON USDT order shows the fee and confirms the exact Router amount; unknown fee fields show too', async () => {
+    const order = payOrder(
+      { chainId: '728126428', tokenSymbol: 'USDT', tokenAddress: 'T-TOKEN', amount: '30.81', receiverAddress: 'T-SYNTHETIC-ADDRESS' },
+      { total: { amount: '30.5', currency: 'USDC' }, network_fee: { amount: '0.305', currency: 'USDC' }, bridge_fee: { amount: '0.01', currency: 'USDC' } },
+    );
+    const { summary } = await status(order);
+    expect(summary).toContain('network_fee 0.305 USDC');
+    expect(summary).toContain('bridge_fee 0.01 USDC');
+    expect(summary).toContain('pay exactly 30.81 USDT');
+    expect(summary).toContain('30.81 USDT is the full amount to send');
+  });
+
+  it('a native coin quote shows the Router estimate', async () => {
+    const out = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '1', tokenSymbol: 'ETH' }, fixed({ status: 200, json: { ...quote(b), source_estimate: { amount: '0.0123', currency: 'ETH' } } }).fn);
+    expect(out.summary).toContain('estimated amount to send 0.0123 ETH');
+  });
+
+  it('payment_detected: funds seen, do not pay again, no payment instruction', async () => {
+    const waiting = { ...unpaid(b), payment_detected: true, next_action: { type: 'wait', poll_after_seconds: 15 } };
+    for (const order of [waiting, payOrder({}, { payment_detected: true })]) {
+      const { summary } = await status(order);
+      expect(summary).toMatch(/funds were already seen .* Do NOT pay again/);
+      expect(summary).not.toMatch(/pay exactly|0xcdcd/);
+    }
+  });
+});
+
+describe('catalog paging', () => {
+  it('sends limit and cursor and points to the next page', async () => {
+    const page = { ...catalog(), total: 120, next_cursor: '52' };
+    const { fn, calls } = fixed({ status: 200, json: page });
+    const out = await call('gift_catalog_search', { country: 'US', limit: 2, cursor: '50' }, fn);
+    expect(calls[0]!.url).toBe(`${GIFT_ORIGIN}/v1/catalog?country=US&limit=2&cursor=50`);
+    expect(out.payload).toEqual(page);
+    expect(out.summary).toMatch(/^2 of 120 gift card product\(s\)/);
+    expect(out.summary).toContain('repeat this search with cursor "52"');
+    const last = await call('gift_catalog_search', { country: 'US' }, fixed({ status: 200, json: { ...page, next_cursor: null } }).fn);
+    expect(last.summary).not.toMatch(/cursor/);
+  });
+
+  it('refuses a bad limit or cursor without a call', async () => {
+    const { fn, calls } = router();
+    for (const args of [{ limit: 0 }, { limit: 101 }, { limit: 1.5 }, { cursor: 'abc' }, { cursor: '007' }, { cursor: '100000' }]) {
+      expect((await handleMcp(mcpRequest('tools/call', { name: 'gift_catalog_search', arguments: args }, HDR), fn, ON).then((r) => r.json()) as any).result.isError).toBe(true);
+    }
+    expect(calls).toHaveLength(0);
+  });
+});
