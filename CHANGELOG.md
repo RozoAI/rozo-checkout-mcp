@@ -10,6 +10,13 @@ text change the patch version. "Hidden" tools are not registered on the public s
 
 - Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
 
+## [0.11.1] - 2026-12-25
+
+### Added
+
+- Worker variable `BRIDGE_ROUTES` (not set in `wrangler.toml`): which USDC routes to and from Stellar are open. Without it
+  they stay the same two, Base to Stellar and Stellar to Base, and no tool, schema, description, server instruction or answer changes.
+
 ## [0.11.0] - 2026-12-25
 
 ### Added

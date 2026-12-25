@@ -22,15 +22,15 @@
  * Intents has no field that binds the source amount of an exactOut order (source.amount is ignored), so the price can
  * still move between the last quote and the create. Such an order is never shown for payment and expires unpaid.
  *
- * Two limits of this server apply to quote and create, before anything is created: the route must be in BRIDGE_ROUTES,
- * and neither the amount to send (fee included) nor the amount received may be above BRIDGE_MAX_ORDER_USD.
+ * Two limits of this server apply to quote and create, before anything is created: the route must be open
+ * (bridge-routes.ts), and neither the amount to send (fee included) nor the amount received may be above BRIDGE_MAX_ORDER_USD.
  */
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { canonicalAddress, sameAddress, solanaBytes, type AddressFamily } from './address';
 import { INTENTS_BASE, UpstreamError, rawRequest, type FetchLike, type RawResponse } from './api';
 import { isBlacklisted } from './blacklist';
-import { BRIDGE_ROUTES } from './bridge-routes';
+import type { BridgeRoute } from './bridge-routes';
 import { withClientIp, type ClientForward } from './client-ip';
 import { BRIDGE_APP_ID, BRIDGE_ORDER_PREFIX, bridgeState, isOtherOrder, parseExpiry } from './order-state';
 import { SUPPORT } from './support';
@@ -46,6 +46,8 @@ interface Chain {
   family: AddressFamily;
   usdc: string;
   usdt?: string;
+  /** Decimals of its USDC and USDT where a payer would not expect them (6, and 7 on Stellar). */
+  decimals?: number;
 }
 
 /** Canonical token contracts, the same table as Scan & Pay (config.ts NETS). */
@@ -54,7 +56,7 @@ export const BRIDGE_CHAINS = {
   solana: { id: '900', label: 'Solana', family: 'solana', usdc: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', usdt: 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB' },
   ethereum: { id: '1', label: 'Ethereum', family: 'evm', usdc: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', usdt: '0xdac17f958d2ee523a2206206994597c13d831ec7' },
   arbitrum: { id: '42161', label: 'Arbitrum', family: 'evm', usdc: '0xaf88d065e77c8cc2239327c5edb3a432268e5831', usdt: '0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9' },
-  bnb: { id: '56', label: 'BNB Chain', family: 'evm', usdc: '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d', usdt: '0x55d398326f99059ff775485246999027b3197955' },
+  bnb: { id: '56', label: 'BNB Chain', family: 'evm', usdc: '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d', usdt: '0x55d398326f99059ff775485246999027b3197955', decimals: 18 },
   polygon: { id: '137', label: 'Polygon', family: 'evm', usdc: '0x3c499c542cef5e3811e1192ce70d8cc03d5c3359', usdt: '0xc2132d05d31c914a87c6611c10748aeb04b58e8f' },
   hyperevm: { id: '999', label: 'HyperEVM', family: 'evm', usdc: '0xb88339cb7199b77e23db6e890353e22632ba630f' },
   stellar: { id: '1500', label: 'Stellar', family: 'stellar', usdc: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' },
@@ -78,6 +80,12 @@ export function isBurnOrToken(family: AddressFamily, address: string): boolean {
   const key = family === 'evm' ? address.toLowerCase() : address;
   return BURN.has(key) || TOKEN_CONTRACTS.has(key);
 }
+
+/** The mint of wrapped SOL: a token contract like those of the table, but SOL has no address there. */
+const WRAPPED_SOL = 'So11111111111111111111111111111111111111112';
+/** isBurnOrToken and the wrapped SOL mint. Use this one before money can be sent to an address. */
+export const isLostDestination = (family: AddressFamily, address: string): boolean => isBurnOrToken(family, address) || address === WRAPPED_SOL;
+const LOST_DESTINATION = 'destinationAddress is a burn address or a token contract, not a wallet. Money sent there is lost.';
 
 /** What the recipient can get, in micro USDC (Scan & Pay SCAN_MIN_MICROS, SCAN_MAX_MICROS): 0.01 to 10,000. */
 export const BRIDGE_MIN_MICROS = 10_000n;
@@ -176,8 +184,10 @@ function requireWithinCap(micros: bigint, cap: bigint, what: string): void {
   }
 }
 
-const routeText = (): string =>
-  BRIDGE_ROUTES.map((r) => `${chainOf(r.from).label} ${r.fromToken === chainOf(r.from).usdt ? 'USDT' : 'USDC'} to ${chainOf(r.to).label} USDC`).join('; ') || 'none';
+type Routes = readonly BridgeRoute[];
+
+const routeText = (routes: Routes): string =>
+  routes.map((r) => `${chainOf(r.from).label} ${r.fromToken === chainOf(r.from).usdt ? 'USDT' : 'USDC'} to ${chainOf(r.to).label} USDC`).join('; ') || 'none';
 
 const limitText = (cap: bigint | null): string =>
   cap === null
@@ -185,15 +195,15 @@ const limitText = (cap: bigint | null): string =>
     : `Limit: ${fromMicros(cap)} USDC per order, counted on the amount the user pays, fee included; when a fee applies, the most that can arrive is slightly less.`;
 
 /** The public terms of the bridge, for the server instructions. */
-export const bridgeTerms = (maxOrderUsd: unknown): string =>
-  `Routes: ${routeText()}; nothing else. ${limitText(parseOrderCap(maxOrderUsd))} ${CHECK_ADDRESSES} ${MANUAL_HANDLING}`;
+export const bridgeTerms = (maxOrderUsd: unknown, routes: Routes): string =>
+  `Routes: ${routeText(routes)}; nothing else. ${limitText(parseOrderCap(maxOrderUsd))} ${CHECK_ADDRESSES} ${MANUAL_HANDLING}`;
 
-const isListed = (p: Plan): boolean =>
-  BRIDGE_ROUTES.some((r) => r.from === p.from && r.fromToken === sourceContract(p) && r.to === p.to && r.toToken === chainOf(p.to).usdc);
+const isListed = (p: Plan, routes: Routes): boolean =>
+  routes.some((r) => r.from === p.from && r.fromToken === sourceContract(p) && r.to === p.to && r.toToken === chainOf(p.to).usdc);
 
-function requireRoute(p: Plan): void {
-  if (!isListed(p)) {
-    throw new BridgeError('UNSUPPORTED_ROUTE', `${p.token} on ${chainOf(p.from).label} to USDC on ${chainOf(p.to).label} is not available. Available routes: ${routeText()}. ${NOTHING_CREATED}`);
+function requireRoute(p: Plan, routes: Routes): void {
+  if (!isListed(p, routes)) {
+    throw new BridgeError('UNSUPPORTED_ROUTE', `${p.token} on ${chainOf(p.from).label} to USDC on ${chainOf(p.to).label} is not available. Available routes: ${routeText(routes)}. ${NOTHING_CREATED}`);
   }
 }
 
@@ -216,10 +226,10 @@ function planOfOrder(o: Record<string, any>): Plan | null {
  * Could bridge_create_order show this unpaid order again? Anything unreadable is a no. With the quoteId the order is
  * compared with the values that were quoted, the recipient address included; without it that cannot be told.
  */
-async function isOffered(o: Record<string, any>, cap: bigint | null, quoteId: string | undefined): Promise<boolean> {
+async function isOffered(o: Record<string, any>, cap: bigint | null, routes: Routes, quoteId: string | undefined): Promise<boolean> {
   const p = planOfOrder(o);
   const price = p && priceOf(o, p);
-  if (!p || !price || obj(o.source).receiverAddressContract || cap === null || p.amount > cap || price.send > cap || !isListed(p)) return false;
+  if (!p || !price || obj(o.source).receiverAddressContract || cap === null || p.amount > cap || price.send > cap || !isListed(p, routes)) return false;
   if (quoteId === undefined) return true;
   const parts = QUOTE_ID_RE.exec(quoteId);
   return parts !== null && (await quoteDigest(p, price.send, parts[1]!, parts[2]!)) === parts[3];
@@ -245,7 +255,7 @@ interface PlanInput {
 }
 
 /** All input checks. Runs before any network call. */
-function planFrom(i: PlanInput, cap: bigint): Plan {
+function planFrom(i: PlanInput, cap: bigint, routes: Routes): Plan {
   if (i.destinationToken !== undefined && i.destinationToken.trim().toUpperCase() !== 'USDC') {
     throw new BridgeError('UNSUPPORTED_PAYOUT_TOKEN', 'The recipient can only get USDC. No other payout token is offered. Ask the user whether USDC is fine.');
   }
@@ -261,7 +271,7 @@ function planFrom(i: PlanInput, cap: bigint): Plan {
     );
   }
   if (isBurnOrToken(to.family, address)) {
-    throw new BridgeError('BAD_DESTINATION_ADDRESS', 'destinationAddress is a burn address or a token contract, not a wallet. Money sent there is lost.');
+    throw new BridgeError('BAD_DESTINATION_ADDRESS', LOST_DESTINATION);
   }
   const amount = toMicros(i.amount.trim());
   if (amount === null || amount < BRIDGE_MIN_MICROS || amount > BRIDGE_MAX_MICROS) {
@@ -274,7 +284,9 @@ function planFrom(i: PlanInput, cap: bigint): Plan {
     throw new BridgeError('UNSUPPORTED_SOURCE', `USDT on ${chainOf(i.sourceChain).label} cannot be used to pay. See bridge_supported.`);
   }
   const p: Plan = { to: i.destinationChain, address, amount, from: i.sourceChain, token: i.sourceToken };
-  requireRoute(p);
+  requireRoute(p, routes);
+  // After the route, so that a closed route to Solana is answered as one, whatever the address.
+  if (isLostDestination(to.family, address)) throw new BridgeError('BAD_DESTINATION_ADDRESS', LOST_DESTINATION);
   requireWithinCap(p.amount, cap, 'The amount the recipient gets');
   return p;
 }
@@ -488,7 +500,7 @@ function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: str
     return fail('DEPOSIT_INCOMPLETE', `The order carries no complete and usable deposit instruction. Do not pay it. ${DO_NOT_REPEAT}`, base);
   }
   if (isBlacklisted(address)) return fail('BLACKLIST_HIT', 'The deposit address matches a known compromised address. Do NOT send anything.', base);
-  if (isBurnOrToken(from.family, address)) return fail('BAD_DEPOSIT_ADDRESS', `The deposit address is a burn address or a token contract. Do NOT send anything. ${DO_NOT_REPEAT}`, base);
+  if (isLostDestination(from.family, address)) return fail('BAD_DEPOSIT_ADDRESS', `The deposit address is a burn address or a token contract. Do NOT send anything. ${DO_NOT_REPEAT}`, base);
   const memo = memoOf?.memo ?? null;
   const memoType = memoOf?.type ?? null;
   const amount = fromMicros(send);
@@ -505,6 +517,7 @@ function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: str
       ...(replayed ? ['If you already sent this payment, do NOT send again; check bridge_status.'] : []),
       `Pay ONCE, from the user's own wallet, before ${expiresAt}: either on payPage, or by sending EXACTLY ${amount} ${p.token} on ${from.label} to deposit.address${memo ? ` with deposit.memo${memoType ? ` as a memo of type ${memoType}` : ''}` : ''}. Never both.`,
       ...(memo ? ['The memo is required: a payment without it is not matched to this order.'] : []),
+      ...(from.decimals ? [`${p.token} on ${from.label} has ${from.decimals} decimals: a transfer built by hand must use ${from.decimals}.`] : []),
       'Another chain, another token or a second payment needs manual handling. This server never holds keys or funds.',
       'Then poll bridge_status with rozoPaymentId.',
     ],
@@ -522,10 +535,11 @@ const planSchema = {
   destinationToken: z.string().max(16).optional().describe('Token the recipient gets: only "USDC" (the default). If the user asked for another token, pass it: it is refused.'),
 };
 
-export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike; now?: () => number; forward?: ClientForward; maxOrderUsd?: unknown }): void {
+export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike; now?: () => number; forward?: ClientForward; maxOrderUsd?: unknown; routes: Routes }): void {
   const f = withClientIp(ctx.fetchFn, ctx.forward ?? null);
   const now = ctx.now ?? (() => Date.now());
   const orderCap = parseOrderCap(ctx.maxOrderUsd);
+  const open = ctx.routes;
 
   server.registerTool(
     'bridge_supported',
@@ -533,7 +547,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
       title: 'Supported bridge routes',
       description:
         'Which chains and tokens can I bridge from, and on which chains can the recipient get USDC? Live list of routes; any other pair is refused. ' +
-        `Routes of this server: ${routeText()}. ` +
+        `Routes of this server: ${routeText(open)}. ` +
         `Also returns the amount limits. ${limitText(orderCap)} Read-only, creates nothing.`,
       inputSchema: {},
       annotations: { title: 'Supported bridge routes', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -549,7 +563,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         const live = (k: BridgeChain, token: string, field: 'providers' | 'destinationProviders') =>
           rows.some((r) => chainIdOf(r) === chainOf(k).id && r.tokenSymbol === token && Array.isArray(r[field]) && r[field].length > 0);
         const row = (k: BridgeChain) => ({ chain: k, name: chainOf(k).label, chainId: chainOf(k).id });
-        const routes = BRIDGE_ROUTES.map((r) => ({ from: r.from, token: r.fromToken === chainOf(r.from).usdt ? ('USDT' as const) : ('USDC' as const), to: r.to }))
+        const routes = open.map((r) => ({ from: r.from, token: r.fromToken === chainOf(r.from).usdt ? ('USDT' as const) : ('USDC' as const), to: r.to }))
           .filter((r) => live(r.from, r.token, 'providers') && live(r.to, 'USDC', 'destinationProviders'));
         return ok({
           routes: routes.map((r) => ({ sourceChain: r.from, sourceToken: r.token, destinationChain: r.to, destinationToken: 'USDC' })),
@@ -570,7 +584,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
       title: 'Quote a bridge payment',
       description:
         'What do I have to send so that this address gets exactly this much USDC on that chain? Returns the amount to send, the fee inside it, and a quoteId valid for 5 minutes. ' +
-        `Routes: ${routeText()}. Any other route is refused. ${limitText(orderCap)} ` +
+        `Routes: ${routeText(open)}. Any other route is refused. ${limitText(orderCap)} ` +
         'Read-only: no order, no deposit address. Show the whole quote to the user before bridge_create_order. ' +
         `${DESTINATION_LIMIT} ${CHECK_ADDRESSES}`,
       inputSchema: planSchema,
@@ -579,7 +593,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
     async (input) => {
       try {
         const cap = requireCap(orderCap);
-        const p = planFrom(input, cap);
+        const p = planFrom(input, cap, open);
         if (p.to === 'stellar') await requireTrustline(f, p.address, p.amount);
         const price = await readQuote(f, p);
         requireWithinCap(price.send, cap, `The amount to send (${fromMicros(price.send)} ${p.token})`);
@@ -623,7 +637,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
     async ({ sendAmount, quoteId: rawQuoteId, ...input }) => {
       try {
         const cap = requireCap(orderCap);
-        const p = planFrom(input, cap);
+        const p = planFrom(input, cap, open);
         const quoteId = rawQuoteId.trim();
         const parts = QUOTE_ID_RE.exec(quoteId);
         if (!parts) return fail('BAD_QUOTE_ID', 'quoteId must be the value returned by bridge_quote. Nothing was created.');
@@ -727,7 +741,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         const src = obj(o.source);
         const dst = obj(o.destination);
         const { state, guidance } = bridgeState(o, now());
-        const offered = state === 'awaiting_payment' && (await isOffered(o, orderCap, quoteId));
+        const offered = state === 'awaiting_payment' && (await isOffered(o, orderCap, open, quoteId));
         const refund = str(o.refundStatus, 32);
         // Nothing to pay from: a second payment is the risk in this state.
         const hideAmounts = state === 'started_unconfirmed';
