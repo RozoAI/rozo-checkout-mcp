@@ -15,8 +15,8 @@ export interface BridgeRoute {
  * line to close that route.
  */
 export const BRIDGE_ROUTES: readonly BridgeRoute[] = [
-  // Verified on 2026-12-25.
+  // Verified with real money 2026-12-25.
   { from: 'base', fromToken: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', to: 'stellar', toToken: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' },
-  // Verification in progress; delete the next line if it fails.
+  // Verified with real money 2026-12-25.
   { from: 'stellar', fromToken: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN', to: 'base', toToken: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913' },
 ];

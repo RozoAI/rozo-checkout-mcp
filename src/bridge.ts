@@ -138,8 +138,11 @@ export function fromMicros(m: bigint): string {
 
 // ---------------------------------------------------------------- limits of this server
 
-/** Also true when a create is refused for a quote that has an order from before a limit changed. */
-const NOTHING_CREATED = 'This call created nothing. If this request already has an order, do not pay it now; check bridge_status.';
+/** An unpaid order from before a limit or route changed. bridge_create_order and bridge_status both end here. */
+const DEAD_ORDER = 'cannot be paid through this server; do not pay it; request a new quote within the routes and limits of bridge_supported.';
+/** Also true when a create is refused for a quote that has such an order. */
+const NOTHING_CREATED = `This call created nothing. If an order was already made for this request and paid, do not pay again; if it is unpaid, it ${DEAD_ORDER}`;
+const NOT_CONFIGURED = 'The bridge is not configured on this server: BRIDGE_MAX_ORDER_USD is missing or invalid. Trying again does not help.';
 
 /**
  * BRIDGE_MAX_ORDER_USD in micro units: a plain decimal string above 0 and at most BRIDGE_MAX_MICROS. There is no
@@ -152,7 +155,7 @@ export function parseOrderCap(v: unknown): bigint | null {
 
 function requireCap(cap: bigint | null): bigint {
   if (cap === null) {
-    throw new BridgeError('BRIDGE_NOT_CONFIGURED', `The bridge is not available: this server has no valid order limit (BRIDGE_MAX_ORDER_USD). Trying again does not help. ${NOTHING_CREATED}`);
+    throw new BridgeError('BRIDGE_NOT_CONFIGURED', `${NOT_CONFIGURED} This call created nothing. An order made earlier cannot be paid through this server now; do not pay it, and if it was paid, do not pay again.`);
   }
   return cap;
 }
@@ -170,6 +173,20 @@ function requireRoute(p: Plan): void {
   if (!BRIDGE_ROUTES.some((r) => r.from === p.from && r.fromToken === sourceContract(p) && r.to === p.to && r.toToken === chainOf(p.to).usdc)) {
     throw new BridgeError('UNSUPPORTED_ROUTE', `${p.token} on ${chainOf(p.from).label} to USDC on ${chainOf(p.to).label} is not available. Available routes: ${routeText()}. ${NOTHING_CREATED}`);
   }
+}
+
+/** Would bridge_create_order show this unpaid order again? Anything unreadable is a no. */
+function isOffered(o: Record<string, any>, cap: bigint | null): boolean {
+  const src = obj(o.source);
+  const dst = obj(o.destination);
+  const amounts = [toMicros(src.amount), toMicros(dst.amount)];
+  if (cap === null || amounts.some((a) => a === null || a > cap)) return false;
+  return BRIDGE_ROUTES.some((r) => {
+    const [from, to] = [chainOf(r.from), chainOf(r.to)];
+    const symbol = r.fromToken === from.usdt ? 'USDT' : 'USDC';
+    return chainIdOf(src) === from.id && src.tokenSymbol === symbol && statedToken(from, src.tokenAddress, r.fromToken, symbol) &&
+      chainIdOf(dst) === to.id && dst.tokenSymbol === 'USDC' && statedToken(to, dst.tokenAddress, r.toToken, 'USDC');
+  });
 }
 
 // ---------------------------------------------------------------- the confirmed payment
@@ -214,7 +231,7 @@ function planFrom(i: PlanInput, cap: bigint): Plan {
   if (amount === null || amount < BRIDGE_MIN_MICROS || amount > BRIDGE_MAX_MICROS) {
     throw new BridgeError(
       'BAD_AMOUNT',
-      `amount must be a plain number from ${fromMicros(BRIDGE_MIN_MICROS)} to ${fromMicros(BRIDGE_MAX_MICROS)} USDC with at most 6 decimals, such as "5" or "12.50".`,
+      `amount must be a plain number from ${fromMicros(BRIDGE_MIN_MICROS)} to ${fromMicros(cap)} USDC with at most 6 decimals, such as "5" or "12.50". The amount to send, fee included, must not be above ${fromMicros(cap)} either.`,
     );
   }
   if (i.sourceToken === 'USDT' && !chainOf(i.sourceChain).usdt) {
@@ -664,7 +681,9 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
           payout: { chainId: str(dst.chainId, 16), token: str(dst.tokenSymbol, 16), amount: hideAmounts ? null : str(dst.amount, 40), txHash: str(dst.txHash) },
           ...(refund && refund !== 'none' ? { refund: { status: refund, txHash: str(o.refundTxHash) } } : {}),
           guidance:
-            state === 'awaiting_payment'
+            state === 'awaiting_payment' && !isOffered(o, orderCap)
+              ? `${guidance} If it was not sent, this order ${orderCap === null ? `cannot be paid through this server; do not pay it. ${NOT_CONFIGURED}` : DEAD_ORDER}`
+              : state === 'awaiting_payment'
               ? `${guidance} If bridge_create_order answered PRICE_CHANGED for it, this order is not payable: do not pay it, request a new quote. Otherwise, to see the deposit instruction again, call bridge_create_order with the same quoteId and values.`
               : guidance,
           support: SUPPORT,

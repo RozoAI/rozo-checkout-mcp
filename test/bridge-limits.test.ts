@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { handleMcp, type Env } from '../src/index';
 import { INTENTS_BASE } from '../src/api';
 import { BRIDGE_APP_ID, BRIDGE_CHAINS, HORIZON_BASE, bridgeOrderId, fromMicros, parseOrderCap, toMicros, type BridgeChain } from '../src/bridge';
-import { BRIDGE_ROUTES } from '../src/bridge-routes';
+import { BRIDGE_ROUTES, type BridgeRoute } from '../src/bridge-routes';
 
 /* The order limit (BRIDGE_MAX_ORDER_USD) and the real route table (bridge-routes.ts). Everything else about the bridge
  * tools is in bridge.test.ts. */
@@ -33,8 +33,8 @@ const planOf = (r: { to: string }) => (r.to === 'stellar' ? TO_STELLAR : TO_BASE
 const PLANS = BRIDGE_ROUTES.map(planOf);
 const on = (cap?: unknown) => ({ EXPOSE_BRIDGE_TOOLS: '1', ...(cap === undefined ? {} : { BRIDGE_MAX_ORDER_USD: cap }) }) as Env;
 
-/** Intents and Horizon doubles with a 0.05 fee. A created order is found again. */
-function backend() {
+/** Intents and Horizon doubles with a 0.05 fee. A created order is found again. `twist` changes it; `answer` is that of the create. */
+function backend(twist: (o: any) => void = () => {}, answer: 201 | 200 | 'lost' = 201) {
   const calls: string[] = [];
   let made: any = null;
   const priced = (b: any) => ({
@@ -58,7 +58,9 @@ function backend() {
       const p = priced(body);
       const deposit = body.source.chainId === 1500 ? { receiverAddress: G_DEPOSIT, receiverMemo: '12345678' } : { receiverAddress: EVM_DEPOSIT, receiverMemo: null };
       made = { ...p, id: ORDER_ID, status: 'payment_unpaid', expiresAt: new Date(Date.now() + 3_600_000).toISOString(), source: { ...p.source, ...deposit } };
-      return reply(201, made);
+      twist(made);
+      if (answer === 'lost') throw new TypeError('network down');
+      return reply(answer, made);
     }
     if (method === 'GET' && made) return reply(200, made);
     return reply(404, { error: { code: 'paymentNotFound' } });
@@ -114,7 +116,7 @@ describe('BRIDGE_MAX_ORDER_USD', () => {
       for (const [tool, input] of [['bridge_supported', {}], ['bridge_quote', TO_STELLAR], ['bridge_create_order', args]] as const) {
         const out = await call(tool, input, b.fn, on(cap));
         expect([cap, tool, out.p.error?.code]).toEqual([cap, tool, 'BRIDGE_NOT_CONFIGURED']);
-        expect(out.p.error.message).toMatch(/BRIDGE_MAX_ORDER_USD.*created nothing/);
+        expect(out.p.error.message).toMatch(/not configured.*BRIDGE_MAX_ORDER_USD.*created nothing/);
         expectNoPayment(out);
       }
       expect(b.calls).toHaveLength(before);
@@ -168,12 +170,54 @@ describe('BRIDGE_MAX_ORDER_USD', () => {
     expect((await call('bridge_create_order', args, b.fn, on('10000'))).isError).toBe(false);
     for (const cap of ['5', undefined]) {
       const out = await call('bridge_create_order', args, b.fn, on(cap));
-      expect(out.p.error.message).toMatch(/already has an order, do not pay it now; check bridge_status/);
+      expect(out.p.error.message).toMatch(/cannot be paid through this server.*do not pay it/);
+      expect(out.p.error.message).toMatch(/paid, do not pay again/);
+      expect(out.text).not.toContain('bridge_status');
       expectNoPayment(out);
       const status = await call('bridge_status', { quoteId: args.quoteId }, b.fn, on(cap));
       expect(status.p).toMatchObject({ rozoPaymentId: ORDER_ID, state: 'awaiting_payment' });
+      expect(status.p.guidance).toMatch(/If it was already sent, wait.*If it was not sent, this order cannot be paid through this server; do not pay it/);
+      expect(status.p.guidance).toMatch(cap ? /request a new quote/ : /not configured/);
+      expect(status.text).not.toContain('bridge_create_order');
+      expect(status.text).not.toContain(EVM_DEPOSIT);
+      expect(status.text).not.toContain(G_DEPOSIT);
     }
+    const allowed = await call('bridge_status', { quoteId: args.quoteId }, b.fn, on('5.05'));
+    expect(allowed.p.guidance).toMatch(/call bridge_create_order with the same quoteId/);
     expect(b.creates()).toHaveLength(1);
+  });
+
+  it('BAD_AMOUNT names the configured limit', async () => {
+    for (const tool of ['bridge_quote', 'bridge_create_order']) {
+      for (const amount of ['0.009', 'x', '10001']) {
+        const out = await call(tool, { ...TO_STELLAR, amount, sendAmount: '1', quoteId: 'x' }, backend().fn, on('250.5'));
+        expect(out.p.error.code).toBe('BAD_AMOUNT');
+        expect(out.p.error.message).toMatch(/from 0\.01 to 250\.5 USDC.*fee included, must not be above 250\.5/);
+        expect(out.text).not.toContain('10000');
+      }
+    }
+  });
+
+  it('an order over the limit, or on another chain or token, found after a 200 or a lost answer: no instructions, no second create', async () => {
+    const twists: [(o: any) => void, string][] = [
+      [(o) => Object.assign(o.source, { amount: '5.06', fee: '0.06' }), 'PRICE_CHANGED'],
+      [(o) => (o.source.chainId = '1'), 'ORDER_MISMATCH'],
+      [(o) => (o.source.tokenSymbol = 'USDT'), 'ORDER_MISMATCH'],
+      [(o) => (o.destination = { ...o.destination, chainId: '137' }), 'ORDER_MISMATCH'],
+    ];
+    for (const plan of PLANS) {
+      for (const answer of [201, 200, 'lost'] as const) {
+        for (const [twist, code] of twists) {
+          const b = backend(twist, answer);
+          const args = await confirmed(b.fn, plan);
+          const out = await call('bridge_create_order', args, b.fn, on('5.05'));
+          expect([answer, out.p.error?.code]).toEqual([answer, code]);
+          expect(out.p.deposit).toBeUndefined();
+          for (const hidden of [EVM_DEPOSIT, G_DEPOSIT, 'invoice.rozo.ai']) expect(out.text).not.toContain(hidden);
+          expect(b.creates()).toHaveLength(1);
+        }
+      }
+    }
   });
 });
 
@@ -192,6 +236,31 @@ describe('route table', () => {
       const args = await confirmed(b.fn, planOf(r));
       const out = await call('bridge_create_order', args, b.fn, on('1000'));
       expect(out.p).toMatchObject({ rozoPaymentId: ORDER_ID, deposit: { tokenAddress: r.fromToken, amount: '5.05' } });
+    }
+  });
+
+  it('a route removed after the quote, or after the order: refused, and bridge_status gives the same dead end', async () => {
+    const table = BRIDGE_ROUTES as BridgeRoute[];
+    const saved = [...table];
+    for (const ordered of [false, true]) {
+      const b = backend();
+      const args = await confirmed(b.fn, TO_STELLAR);
+      if (ordered) expect((await call('bridge_create_order', args, b.fn, on('1000'))).isError).toBe(false);
+      const before = b.calls.length;
+      table.splice(0, 1);
+      try {
+        const out = await call('bridge_create_order', args, b.fn, on('1000'));
+        expect(out.p.error.code).toBe('UNSUPPORTED_ROUTE');
+        expect(out.text).not.toContain('bridge_status');
+        expectNoPayment(out);
+        expect(b.calls).toHaveLength(before);
+        if (!ordered) continue;
+        const status = await call('bridge_status', { rozoPaymentId: ORDER_ID }, b.fn, on('1000'));
+        expect(status.p.guidance).toMatch(/cannot be paid through this server; do not pay it; request a new quote/);
+        expect(status.text).not.toContain('bridge_create_order');
+      } finally {
+        table.splice(0, table.length, ...saved);
+      }
     }
   });
 
@@ -228,6 +297,20 @@ describe('route table', () => {
     expect(p.sources.map((s: any) => [s.chain, s.tokens])).toEqual(BRIDGE_ROUTES.map((r) => [r.from, ['USDC']]));
     expect(p.destinations.map((d: any) => d.chain).sort()).toEqual(BRIDGE_ROUTES.map((r) => r.to).sort());
     expect(p.limits).toMatchObject({ minAmount: '0.01', maxAmount: '1000', maxSendAmount: '1000', maxSendIncludesFee: true });
+
+    const res = await handleMcp(
+      new Request('https://mcp.rozo.ai/mcp', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      }),
+      backend().fn,
+      on('1000'),
+    );
+    const quote = ((await res.json()) as any).result.tools.find((t: any) => t.name === 'bridge_quote').description as string;
+    const labels = BRIDGE_ROUTES.map((r) => `${BRIDGE_CHAINS[r.from].label} USDC to ${BRIDGE_CHAINS[r.to].label} USDC`).join('; ');
+    expect(quote).toContain(`Routes: ${labels}. Any other route is refused.`);
+    for (const k of ['solana', 'ethereum', 'arbitrum', 'bnb', 'polygon', 'hyperevm'] as const) expect(quote).not.toContain(BRIDGE_CHAINS[k].label);
   });
 
   it('bridge_status reads an existing order of an unlisted route, whatever the limit', async () => {
