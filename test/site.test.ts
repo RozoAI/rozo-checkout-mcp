@@ -20,7 +20,7 @@ describe('MCP discovery', () => {
   });
   it('lists only default tools even with optional features enabled', async () => {
     const html = await (await worker.fetch(new Request('https://mcp.rozo.ai/tools'), {
-      EXPOSE_X402_TOOLS: '1', EXPOSE_AGENT_CHECKOUT_TOOLS: '1', EXPOSE_GIFT_TOOLS: '1',
+      EXPOSE_X402_TOOLS: '1', EXPOSE_AGENT_CHECKOUT_TOOLS: '1', EXPOSE_GIFT_TOOLS: '1', EXPOSE_GIFT_ORDER_TOOLS: '1',
     })).text();
     expect(html.match(/<details>/g)).toHaveLength(14);
     expect(html).toContain('payment_status');

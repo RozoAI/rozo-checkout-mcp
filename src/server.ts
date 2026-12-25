@@ -11,7 +11,7 @@ import type { ClientForward } from './client-ip';
 import { SERVER_NAME, VERSION } from './version';
 import { ORDER_CAP_USD, capCreditsText, capInvoiceText } from './coins';
 
-export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () => number; agentKey?: string | null; forward?: ClientForward; x402?: boolean; agentCheckout?: boolean; acCredential?: AcCredential; gift?: boolean; giftCredential?: GiftCredential; bridge?: boolean }): McpServer {
+export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () => number; agentKey?: string | null; forward?: ClientForward; x402?: boolean; agentCheckout?: boolean; acCredential?: AcCredential; gift?: boolean; giftOrders?: boolean; giftCredential?: GiftCredential; bridge?: boolean }): McpServer {
   const x402 = opts.x402 === true;
   const agentCheckout = opts.agentCheckout === true;
   const gift = opts.gift === true;
@@ -31,7 +31,10 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
           ? 'Agent Checkout (bound agents): agent_checkout_request_payment asks the owner to pay a Coinbase payment link; nothing is paid until the owner approves in Discord; then agent_checkout_request_status. The credential is set on the connection, never as an argument. '
           : '') +
         (gift
-          ? 'Gift cards (beta): gift_catalog_search -> gift_product_detail -> gift_quote -> show the payable quote and get the user\'s explicit confirmation -> gift_create_order (one new idempotency_key per confirmation, reused on retries) -> the user pays next_action.payment once -> gift_order_status. Card codes are claimed only by the original buyer on the claim page with their Passkey; no tool reveals them. The buyer credential is set on the connection, never as an argument. '
+          ? (opts.giftOrders === true
+            ? 'Gift cards (beta): gift_catalog_search -> gift_product_detail (browse amounts here) -> the user chooses -> gift_quote once per confirmed choice (each payable quote reserves a real supplier invoice; never quote speculatively) -> show the payable quote and get the user\'s explicit confirmation -> gift_create_order (one new idempotency_key per confirmation, reused on retries) -> the user pays next_action.payment once -> gift_order_status. Card codes are claimed only by the original buyer on the claim page with their Passkey; no tool reveals them. '
+            : 'Gift cards (beta, read only): gift_catalog_search -> gift_product_detail (packages and amounts). Buying is not available through this connector; to buy, the user continues on the Rozo website. ') +
+            'The buyer credential is set on the connection, never as an argument. '
           : '') +
         (bridge
           ? 'Bridge (beta): bridge_supported -> bridge_quote -> show the quote and get the user\'s explicit confirmation of destination address, chain and amount -> bridge_create_order once -> the user pays once from their own wallet -> bridge_status. USDC or USDT in, USDC out only. After an unknown outcome check bridge_status with the same quoteId before anything else. '
@@ -43,7 +46,7 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
   registerTools(server, { api: makeApi(opts.fetchFn), src: opts.src, now: opts.now, fetchFn: opts.fetchFn });
   if (x402) registerX402Tools(server, { fetchFn: opts.fetchFn, connectionKey: opts.agentKey ?? null });
   if (agentCheckout) registerAgentCheckoutTools(server, { fetchFn: opts.fetchFn, credential: opts.acCredential ?? { state: 'missing' } });
-  if (gift) registerGiftTools(server, { fetchFn: opts.fetchFn, credential: opts.giftCredential ?? { state: 'missing' } });
+  if (gift) registerGiftTools(server, { fetchFn: opts.fetchFn, credential: opts.giftCredential ?? { state: 'missing' }, now: opts.now, orders: opts.giftOrders === true });
   registerUpiTools(server, { fetchFn: opts.fetchFn, src: opts.src, now: opts.now });
   if (bridge) registerBridgeTools(server, { fetchFn: opts.fetchFn, now: opts.now, forward: opts.forward ?? null });
   registerFundingTools(server,{ fetchFn: opts.fetchFn, now: opts.now, forward: opts.forward ?? null });

@@ -70,7 +70,7 @@ const BURN = new Set([
 const TOKEN_CONTRACTS = new Set(CHAIN_KEYS.flatMap((k) => [chainOf(k).usdc, chainOf(k).usdt ?? '']).filter(Boolean));
 
 /** Money sent here is lost. The same rule for the recipient and for a deposit address. */
-function isBurnOrToken(family: AddressFamily, address: string): boolean {
+export function isBurnOrToken(family: AddressFamily, address: string): boolean {
   const key = family === 'evm' ? address.toLowerCase() : address;
   return BURN.has(key) || TOKEN_CONTRACTS.has(key);
 }

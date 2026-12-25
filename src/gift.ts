@@ -1,18 +1,22 @@
 /**
- * Gift card purchase tools (optional MCP tools, off by default):
- * gift_catalog_search, gift_product_detail, gift_quote, gift_create_order,
- * gift_order_status, gift_list_orders.
+ * Gift card tools (optional MCP tools, off by default), behind two flags:
+ * - EXPOSE_GIFT_TOOLS: gift_catalog_search, gift_product_detail. Read only,
+ *   and no text names the other tools;
+ * - EXPOSE_GIFT_ORDER_TOOLS, only together with the first: gift_quote (each
+ *   payable quote reserves a supplier invoice), gift_create_order,
+ *   gift_order_status, gift_list_orders.
  *
  * Contract (rozo-mpprouter gift purchase API v1, https://apiserver.mpprouter.dev):
  *
- *   GET  /v1/catalog?query=&country=       anonymous when the catalog is public, else buyer credential
+ *   GET  /v1/catalog?query=&country=&limit=&cursor=   anonymous when the catalog is public, else buyer credential
  *   GET  /v1/catalog/{product_id}          same
- *   POST /v1/quotes   { product_id, package_id, source: { chainId, tokenSymbol } }
+ *   POST /v1/quotes   { product_id, package_id | face_amount, source: { chainId, tokenSymbol } }
+ *        face_amount (decimal string) only for products whose detail has a `range`
  *   POST /v1/orders   { quote_id, payment_method: "wallet", delivery: { channel: "chat" } }
  *        Idempotency-Key: ^[A-Za-z0-9_-]{8,128}$ (required)
  *   GET  /v1/orders, GET /v1/orders/{order_id}
  *   Authorization: Bearer gb_live_<43 chars>   (revocable buyer delegation credential)
- *   Errors: JSON { error: CODE, reason?, fields?, allowed? }. While the API is
+ *   Errors: JSON { error: CODE, reason?, message?, fields?, allowed? }. While the API is
  *   dark the Worker answers its ordinary text 404 (no JSON error code).
  *
  * Credential rule: the delegation credential comes ONLY from the MCP
@@ -21,8 +25,10 @@
  * stored, logged or echoed, and is sent only to the pinned Router origin.
  *
  * No tool here can claim or reveal a card code: codes appear only on the
- * owner's Passkey claim page. Results are also scrubbed of card material
- * (pin, card or claim codes, delivery objects; see scrub) as a defence in depth.
+ * owner's Passkey claim page. Results are built from an allowlist of the
+ * documented response fields (see "Response views"): unknown fields and
+ * free-text messages are dropped. Card material keys and credential shapes are
+ * also scrubbed (see scrub) as a second layer.
  *
  * The web-session EdDSA JWS is deliberately not accepted: it is minted by the
  * Rozo backend for one request (method, path, body hash, idempotency key,
@@ -32,8 +38,10 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { FetchLike } from './api';
 import { SUPPORT } from './support';
+import { canonicalAddress, solanaBytes } from './address';
 import { CREDENTIAL_RE as AC_CREDENTIAL_RE } from './agent-checkout';
-import { KEY_RE as AK_KEY_RE } from './x402';
+import { isBlacklisted } from './blacklist';
+import { BRIDGE_CHAINS, isBurnOrToken } from './bridge';
 import { CLIENT_LABEL } from './version';
 
 export const GIFT_ORIGIN = 'https://apiserver.mpprouter.dev';
@@ -46,8 +54,64 @@ const IDEMPOTENCY_RE = /^[A-Za-z0-9_-]{8,128}$/;
 /** Refused anywhere in an idempotency key (case-insensitive) so a misplaced credential is never sent or echoed. */
 const KEY_LOOKS_LIKE_CREDENTIAL = /(?:gb|ak|ac)_/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const PRODUCT_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
-const CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+/** The Router's own product id rule. */
+const PRODUCT_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
+/** The Router's face_amount format: a plain decimal, at most 9 integer digits and 2 decimals. */
+const FACE_RE = /^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/;
+const CURSOR_HELP = 'cursor must be the next_cursor of the previous page, unchanged. Leave it out for the first page.';
+/** The Router's query characters. */
+const QUERY_RE = /^[\p{L}\p{N} ._'&-]*$/u;
+interface OfferedToken { address: string; decimals: number }
+interface OfferedChain { name: string; family: 'evm' | 'solana'; tokens: Readonly<Record<string, OfferedToken>> }
+/** The marker of a coin without a contract. */
+const NATIVE = 'native';
+const stables = (c: { usdc: string; usdt?: string }, decimals: number): Record<string, OfferedToken> => ({
+  USDC: { address: c.usdc, decimals }, ...(c.usdt ? { USDT: { address: c.usdt, decimals } } : {}),
+});
+/**
+ * Everything a gift can be paid with here: per chain, each token with its one
+ * accepted address and its decimals. The one table for both directions: gift_quote accepts only
+ * these pairs, and an instruction that matches no row is not shown. The
+ * product's purchase_schema says which are open. Never listed whole in a
+ * schema or message.
+ *
+ * Contracts: BRIDGE_CHAINS (bridge.ts), the canonical table of this repo. SOL:
+ * the Router's gift orders name it "native" (purchase-api.ts solanaDecimals).
+ * Decimals: the token decimals of coins.ts (USDC and USDT have 18 on BNB Chain).
+ * Left out, because no accepted address is known here: ETH, BNB and POL (the
+ * Router sends the zero address for them), TRON, Arc and Celo.
+ */
+const OFFERED: ReadonlyMap<string, OfferedChain> = new Map<string, OfferedChain>([
+  ['1', { name: 'Ethereum', family: 'evm', tokens: stables(BRIDGE_CHAINS.ethereum, 6) }],
+  ['56', { name: 'BNB Chain', family: 'evm', tokens: stables(BRIDGE_CHAINS.bnb, 18) }],
+  ['137', { name: 'Polygon', family: 'evm', tokens: stables(BRIDGE_CHAINS.polygon, 6) }],
+  ['8453', { name: 'Base', family: 'evm', tokens: stables(BRIDGE_CHAINS.base, 6) }],
+  ['42161', { name: 'Arbitrum', family: 'evm', tokens: stables(BRIDGE_CHAINS.arbitrum, 6) }],
+  ['900', { name: 'Solana', family: 'solana', tokens: { ...stables(BRIDGE_CHAINS.solana, 6), SOL: { address: NATIVE, decimals: 9 } } }],
+]);
+const offersToken = (chainId: unknown, token: unknown): boolean =>
+  typeof chainId === 'string' && typeof token === 'string' && Object.hasOwn(OFFERED.get(chainId)?.tokens ?? {}, token);
+/**
+ * Other sources of the Router, refused by name:
+ * - Lightning: an invoice carries its own amount and expiry, which are not decoded here;
+ * - Stellar and TON: the instruction does not say whether its address belongs to one order or is shared and needs a memo;
+ * - Zcash: offered by the Router only on a beta request;
+ * - TRON, Arc and Celo: no token contract is recorded in this repo to check an instruction against.
+ */
+const NOT_OFFERED: ReadonlyMap<string, string> = new Map([
+  ['lightning', 'over Lightning'], ['1500', 'on Stellar'], ['1600', 'on TON'], ['9133', 'on Zcash'], ['728126428', 'on TRON'], ['5042', 'on Arc'], ['42220', 'on Celo'],
+]);
+/** Why a payment source cannot be quoted here, or null when it is in the table. */
+function sourceRefusal(chainId: string, token: string): string | null {
+  if (offersToken(chainId, token)) return null;
+  const chain = OFFERED.get(chainId);
+  const how = chain ? `with ${token} on ${chain.name}` : NOT_OFFERED.get(chainId.trim().toLowerCase());
+  return how ? `Paying gift cards ${how} is not available through this connector yet; choose another supported coin or buy on the Rozo website. Nothing was sent.` : CHAIN_HELP;
+}
+const CHAIN_HELP = 'chainId must be one of the source chain ids listed in the purchase_schema of gift_product_detail.';
+const PRODUCT_ID_HELP = 'product_id must be 1 to 128 lowercase letters, digits, dashes and underscores, as returned by gift_catalog_search, for example "netflix-usa".';
+/** The Router's catalog cursor: a page offset as a string (purchase-api.ts openCatalogList). */
+const CURSOR_RE = /^(?:0|[1-9]\d{0,4})$/;
 
 /** Keys that carry card material or secrets; removed from every result at any depth. */
 const SECRET_KEYS = new Set(['pin', 'card_code', 'claim_code', 'redemption_code', 'ack_token', 'secret']);
@@ -78,11 +142,10 @@ type ToolResult = {
 };
 
 /** Strip control characters and anything that looks like a credential. */
-function clean(v: unknown, max = 300): string {
+function clean(v: unknown): string {
   return String(v ?? '')
     .replace(/[\p{Cc}\p{Cf}]/gu, ' ')
-    .replace(CREDENTIAL_SHAPES, (m) => `${m.slice(0, 2)}_<redacted>`)
-    .slice(0, max);
+    .replace(CREDENTIAL_SHAPES, (m) => `${m.slice(0, 2)}_<redacted>`);
 }
 
 /**
@@ -113,18 +176,65 @@ export function scrub(v: unknown, depth = 0, underClaim = false): unknown {
   return v;
 }
 
+/** Fixed answer for a credential in a tool argument. The value is never repeated and nothing is sent. */
+export const CREDENTIAL_IN_ARGUMENT =
+  'An argument of this call looks like a credential, so nothing was sent. A credential must never be pasted into the chat or a tool argument. ' +
+  'Tell the user to treat it as exposed: revoke it now, create a new one, and set it only as a header on this MCP connector.';
+
+/**
+ * A credential (see CREDENTIAL_ARGUMENT) in a tool argument: any string or key, at any
+ * depth and in any letter case, also when split by spaces or invisible characters.
+ */
+export function holdsCredential(v: unknown): boolean {
+  if (typeof v === 'string') return CREDENTIAL_ARGUMENT.test(v);
+  if (Array.isArray(v)) return v.some(holdsCredential);
+  return !!v && typeof v === 'object' && Object.entries(v).some(([k, x]) => holdsCredential(k) || holdsCredential(x));
+}
+
+/** Schema error text: an argument the schema refuses never reaches the shared guard, but gets the same answer. */
+const argError = (help?: string) => ({ error: (issue: { input?: unknown }) => (holdsCredential(issue.input) ? CREDENTIAL_IN_ARGUMENT : help) });
+/** A string argument of at most `max` characters. */
+const arg = (max: number, help?: string) => z.string(argError(help)).max(max, argError(help));
+
+/** An object schema that refuses unknown arguments. The refused name is not repeated: it is text from the caller. */
+const strictInput = (shape: z.ZodRawShape) => {
+  const known = Object.keys(shape).join(', ');
+  return z.strictObject(shape, argError(`Unknown argument, so nothing was sent. This tool takes ${known ? `only: ${known}` : 'no arguments'}.`));
+};
+
 /** An anchored validation pattern -> its unanchored body, so masking uses exactly the issued shape. */
 const body = (re: RegExp) => re.source.replace(/^\^/, '').replace(/\$$/, '');
 
 /**
- * Credentials by their exact issued shape, found anywhere in a string (no
- * word boundary, so one glued after "_", a letter or a digit is still found):
- * the gift delegation credential (TOKEN_RE), the Agent Checkout credential
- * (agent-checkout CREDENTIAL_RE) and the x402 agent key (x402 KEY_RE, which
- * has a minimum length only). Shorter look-alikes such as "ac_summer2026" and
- * the bare "gb_live_..." in help text are left untouched.
+ * Credential shapes, strict enough that an id such as steak_house_usa passes
+ * unchanged in both directions (search result -> quote argument):
+ * - gb_live_ (TOKEN_RE) and ac_live_ / ac_test_ (agent-checkout CREDENTIAL_RE)
+ *   with their issued 43 characters;
+ * - the x402 agent key ak_ with at least AK_MIN characters. x402 KEY_RE
+ *   accepts 8, which ordinary ids would also match.
+ * All of them anywhere, also glued to other characters. An id with 20 or more
+ * such characters after "ak_" therefore counts as a credential too.
  */
-const CREDENTIAL_SHAPES = new RegExp(`${body(TOKEN_RE)}|${body(AC_CREDENTIAL_RE)}|${body(AK_KEY_RE)}`, 'g');
+const AK_MIN = 20;
+
+/** Results: the whole credential, written without gaps. */
+const CREDENTIAL_SHAPES = new RegExp(
+  `${body(TOKEN_RE)}|${body(AC_CREDENTIAL_RE)}|ak_[A-Za-z0-9_-]{${AK_MIN},}`,
+  'gi',
+);
+
+/**
+ * Arguments: the same shapes, also when `gap` characters split the credential.
+ * For ak_ the gap excludes spaces, or ordinary words after "ak_" would count
+ * as its body.
+ */
+const split = (prefix: string, length: number, gap: string) => `${[...prefix].join(gap)}(?:${gap}[A-Za-z0-9_-]){${length}}`;
+const INVISIBLE = '[\\p{Cc}\\p{Cf}]*';
+const GAP = '[\\p{Cc}\\p{Cf}\\s]*';
+const CREDENTIAL_ARGUMENT = new RegExp(
+  `${['gb_live_', 'ac_live_', 'ac_test_'].map((p) => split(p, 43, GAP)).join('|')}|${split('ak_', AK_MIN, INVISIBLE)}`,
+  'iu',
+);
 
 /** Mask credential-shaped substrings without truncating (summaries can be long). */
 export function maskCredentials(text: string): string {
@@ -152,36 +262,79 @@ function fail(code: string, message: string, extra: Record<string, unknown> = {}
   return result(`${code}: ${message}`, { error: { code, message }, ...extra }, true);
 }
 
-export const CREDENTIAL_REQUIRED =
-  'This tool needs your Rozo gift buyer credential (gb_live_...). Sign in on the Rozo gift card web page, create an agent credential ' +
-  '(delegation) from that signed-in session, then set it on this MCP connector as header "X-Rozo-Gift-Buyer-Token: gb_live_..." ' +
-  '(or "Authorization: Bearer gb_live_..."). It is shown once, can be revoked there at any time, and must never be pasted into the chat or a tool argument. ' +
+const credentialHelp = (scope: string): string =>
+  'This tool needs your Rozo gift buyer credential (gb_live_...). Sign in with Rozo Wallet (Passkey) on the Rozo gift page, open the "Connect an agent" panel ' +
+  'and create a credential from that signed-in session, then set it on this MCP connector as header "X-Rozo-Gift-Buyer-Token: gb_live_..." ' +
+  '(or "Authorization: Bearer gb_live_..."). It is shown once, can be revoked at any time, and must never be pasted into the chat or a tool argument. ' +
+  scope +
   'The web session token itself cannot be used here: it is signed for one single request and expires within 60 seconds.';
+export const CREDENTIAL_REQUIRED = credentialHelp('It can quote, order and read orders, but never claim: card codes are claimable only on the owner\'s Passkey page. ');
+/** The same help while only the catalog tools are registered. */
+const CATALOG_CREDENTIAL_REQUIRED = credentialHelp('Through this connector it is used only to read the gift card catalog. ');
 export const MALFORMED =
   'The gift buyer credential configured on this MCP connection is malformed (it starts with gb_live_ followed by 43 characters). ' +
   'Only a delegation credential (gb_live_...) works here: the Rozo web session token is signed for one single request and expires within ' +
-  '60 seconds, so it cannot be configured on an MCP connection. Ask the user to create a delegation credential and check the connector configuration. ' +
+  '60 seconds, so it cannot be configured on an MCP connection. Ask the user to create a credential in the "Connect an agent" panel on the Rozo gift page and check the connector configuration. ' +
   'Never paste it into the chat.';
 export const NOT_AVAILABLE =
   'Gift purchases are unavailable through this MCP connection. Check availability in Rozo chat at https://rozo.ai/chat?beta=wallet.';
 
 const ERROR_MESSAGES: Record<string, string> = {
-  UNAUTHENTICATED: 'The gift buyer credential is missing, invalid, expired or revoked. ' + CREDENTIAL_REQUIRED,
+  UNAUTHENTICATED: 'The gift buyer credential is missing, invalid, expired or revoked. ', // + the credential help
   NOT_FOUND: 'Not found, or not visible to this buyer.',
   INPUT_REQUIRED: 'Missing or invalid input; see fields (and allowed values when given).',
   UNSUPPORTED_SOURCE: 'This payment source (chainId and tokenSymbol) is not supported for this product; see allowed.',
   IDEMPOTENCY_CONFLICT:
     'This idempotency_key was already used with a different order body. If the user confirmed a different quote, that is a new confirmation and needs its own new key.',
-  QUOTE_ALREADY_ORDERED: 'This quote already has an order. Check gift_list_orders instead of ordering again.',
-  REQUOTE_REQUIRED: 'This quote can no longer be ordered (see reason). Get a new quote with gift_quote and ask the user to confirm it again.',
+  QUOTE_ALREADY_ORDERED: 'This quote already has an order. Check the existing orders instead of ordering again.',
+  REQUOTE_REQUIRED: 'This quote can no longer be ordered (see reason). Get a new quote and ask the user to confirm it again.',
   ORDER_LIMIT_REACHED: 'The order limit for this buyer has been reached.',
-  RATE_LIMITED: 'Too many requests. Wait retry_after seconds before trying again.',
+  DELEGATION_QUOTA_REACHED: 'Gift card purchases through connected assistants have reached today\'s limit, which resets at 00:00 UTC. The user can also buy on the Rozo website.',
+  RATE_LIMITED: 'Too many requests.',
   PURCHASE_PAUSED: 'New gift card purchases are paused (see reason). Existing orders keep their status and claim.',
 };
+
+/** PURCHASE_PAUSED reason: this channel has no daily quota configured, so it is closed for everyone. */
+const DELEGATION_CLOSED = 'delegation_quota_unconfigured';
+const DELEGATION_CLOSED_MESSAGE =
+  'Gift card purchases through connected assistants are not open right now. The user can buy on the Rozo website.';
+
+/** INPUT_REQUIRED reasons of a quote -> what to change. */
+const INPUT_REASONS: Record<string, string> = {
+  format: 'face_amount must be a plain positive decimal with at most 2 decimals (whole numbers for currencies without decimals).',
+  below_min: 'face_amount is below the minimum for this product; see allowed.',
+  above_max: 'face_amount is above the maximum for this product; see allowed.',
+  off_grid: 'face_amount is not on this product\'s step (min + n * step); see allowed.',
+  no_range: 'This product does not take a custom amount; choose one of the allowed face amounts or a package_id from gift_product_detail.',
+  send_exactly_one: 'Send exactly one of package_id and face_amount.',
+};
+
+/** The message for a mapped Router error: always a fixed text from here. The Router's own `message` is never shown. */
+function errorMessage(code: string, info: Record<string, any>, help: string): string {
+  const reason: string = info.reason ?? '';
+  if (code === 'UNAUTHENTICATED') return ERROR_MESSAGES.UNAUTHENTICATED + help;
+  if (code === 'PURCHASE_PAUSED' && reason === DELEGATION_CLOSED) return DELEGATION_CLOSED_MESSAGE;
+  if (code === 'INPUT_REQUIRED') {
+    if (Object.hasOwn(INPUT_REASONS, reason)) return INPUT_REASONS[reason]!;
+    // Custom amounts switched off: the Router does not know face_amount and asks for the package.
+    if (!reason && !info.allowed && info.fields?.length === 1 && info.fields[0] === 'package_id') {
+      return 'A package_id is required: custom amounts are not accepted right now. Choose a package from gift_product_detail.';
+    }
+  }
+  return ERROR_MESSAGES[code] ?? `The gift purchase API refused the request (${code}).`;
+}
 
 const UNKNOWN_CREATE =
   'The outcome is UNKNOWN: the order may already exist. Retry gift_create_order with the SAME quote_id and the SAME idempotency_key ' +
   '(never a new key), or check gift_list_orders.';
+const ORDER_MISMATCH =
+  'The answer is not for the requested order, so nothing from it is shown and nothing may be paid. Do not order again: check gift_list_orders later, or contact Rozo support.';
+/** The Router answered with an order other than the requested one. */
+class OrderMismatch extends Error {}
+const PRODUCT_MISMATCH =
+  'The answer is not for the requested product, so nothing from it is shown. Check the product_id with gift_catalog_search and try again later.';
+/** The Router answered with a product other than the requested one. */
+class ProductMismatch extends Error {}
 const UNKNOWN_READ = 'The gift purchase API could not be reached or gave an answer that could not be read. Check again later.';
 
 interface GiftResponse {
@@ -225,7 +378,8 @@ async function giftCall(
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: controller.signal,
-      redirect: 'error',
+      // workerd rejects redirect: 'error', which would fail every call; 'manual' returns the 3xx, refused below.
+      redirect: 'manual',
     });
     text = await res.text();
   } catch {
@@ -233,7 +387,6 @@ async function giftCall(
   } finally {
     clearTimeout(timer);
   }
-  // Defence in depth for fetch implementations that ignore redirect: 'error'.
   if (res.status >= 300 && res.status < 400) throw new GiftUnreachable('redirect refused');
   let json: any = null;
   try {
@@ -241,77 +394,389 @@ async function giftCall(
   } catch {
     json = null;
   }
-  const ra = Number.parseInt(res.headers.get('retry-after') ?? '', 10);
-  return { status: res.status, json, retryAfter: Number.isFinite(ra) && ra >= 0 ? ra : null };
+  const ra = (res.headers.get('retry-after') ?? '').trim();
+  return { status: res.status, json, retryAfter: /^\d{1,9}$/.test(ra) ? Number(ra) : null };
 }
 
 type Kind = 'read' | 'create';
 
 /** Map a non-2xx Router response to a structured tool error that keeps the server code and fields. */
-function fromResponse(kind: Kind, res: GiftResponse, extra: Record<string, unknown> = {}): ToolResult {
-  const raw = res.json && typeof res.json === 'object' && !Array.isArray(res.json) ? res.json : null;
-  const serverCode = typeof raw?.error === 'string' && CODE_RE.test(raw.error) ? (raw.error as string) : null;
+function fromResponse(kind: Kind, res: GiftResponse, extra: Record<string, unknown> = {}, help = CREDENTIAL_REQUIRED): ToolResult {
+  const info = errorView(res.json);
+  const serverCode: string | null = info.error ?? null;
   if (res.status === 404 && !serverCode) return fail('GIFT_NOT_AVAILABLE', NOT_AVAILABLE, { ...extra, httpStatus: 404 });
   const code = serverCode ?? (res.status === 429 ? 'RATE_LIMITED' : null);
   const more: Record<string, unknown> = { ...extra, httpStatus: res.status };
-  if (raw) {
-    for (const k of ['reason', 'fields', 'allowed'] as const) if (raw[k] !== undefined) more[k] = scrub(raw[k]);
-  }
-  if (res.status === 429) {
-    const fromBody = typeof raw?.retry_after === 'number' ? raw.retry_after : null;
-    more.retry_after = res.retryAfter ?? fromBody;
-  }
+  for (const k of ['reason', 'fields', 'allowed'] as const) if (info[k] !== undefined) more[k] = info[k];
+  if (res.status === 429) more.retry_after = res.retryAfter;
   if (!code || (res.status >= 500 && code !== 'PURCHASE_PAUSED')) {
     // Undocumented failure: for an order POST the order may have been recorded.
     return fail('OUTCOME_UNKNOWN', kind === 'create' ? UNKNOWN_CREATE : UNKNOWN_READ, { ...more, ...(code ? { cause: code } : {}) });
   }
-  if (code === 'UNAUTHENTICATED') return fail(code, ERROR_MESSAGES.UNAUTHENTICATED!, more);
-  return fail(code, ERROR_MESSAGES[code] ?? `The gift purchase API refused the request (${code}).`, more);
+  const wait = res.status !== 429 ? '' : res.retryAfter !== null ? ` Wait ${res.retryAfter} seconds before trying again.` : ' Wait before trying again.';
+  return fail(code, errorMessage(code, info, help) + wait, more);
 }
 
 function fromThrown(kind: Kind, extra: Record<string, unknown> = {}): ToolResult {
   return fail('OUTCOME_UNKNOWN', kind === 'create' ? UNKNOWN_CREATE : UNKNOWN_READ, extra);
 }
 
-function s(v: unknown, max = 200): string {
-  return typeof v === 'string' || typeof v === 'number' ? clean(v, max) : '?';
+/** A value of a response view, complete ("?" when it was dropped). Never cut here: the views bound every length. */
+function s(v: unknown): string {
+  return typeof v === 'string' || typeof v === 'number' ? clean(v) : '?';
 }
 
 function money(m: any): string {
-  return m && typeof m === 'object' ? `${s(m.amount, 40)} ${s(m.currency, 16)}` : '?';
+  return m && typeof m === 'object' ? `${s(m.amount)} ${s(m.currency)}` : '?';
 }
-
-const CHAIN_NAMES: Record<string, string> = {
-  '1': 'Ethereum', '56': 'BNB Chain', '137': 'Polygon', '900': 'Solana', '1500': 'Stellar', '5042': 'Arc', '8453': 'Base', '42161': 'Arbitrum', lightning: 'Lightning',
-};
 
 function chainLabel(id: unknown): string {
-  const k = s(id, 20);
-  return CHAIN_NAMES[k] ? `${CHAIN_NAMES[k]} (chainId ${k})` : `chainId ${k}`;
+  const k = s(id);
+  const chain = OFFERED.get(k);
+  return chain ? `${chain.name} (chainId ${k})` : `chainId ${k}`;
 }
 
-/** One-paragraph summary of an order: the four stages and the next action, from server fields only. */
-export function summarizeOrder(o: any): string {
+/** The Router's fees, with its own amounts; nothing is added up here. */
+function feeText(x: any): string {
+  return (
+    (x?.service_fee ? `; service_fee ${money(x.service_fee)} (included in total)` : '') +
+    (x?.network_fee ? `; network_fee ${money(x.network_fee)} (added on the paying side, not in total)` : '')
+  );
+}
+
+// ---- Response views: only documented fields with the documented shape are kept ----
+
+/** Returns the value to keep, or undefined to drop the field. */
+type Shape = (v: unknown) => unknown;
+const match = (re: RegExp): Shape => (v) => (typeof v === 'string' && re.test(v) ? v : undefined);
+const oneOf = (...values: unknown[]): Shape => (v) => (values.includes(v) ? v : undefined);
+const orNull = (shape: Shape): Shape => (v) => (v === null ? null : shape(v));
+const count: Shape = (v) => (Number.isSafeInteger(v) && (v as number) >= 0 ? v : undefined);
+const label = (max: number): Shape => (v) => (typeof v === 'string' && v.length <= max && !/\p{Cc}/u.test(v) ? v : undefined);
+const list = (shape: Shape): Shape => (v) => (Array.isArray(v) ? v.map(shape).filter((x) => x !== undefined) : undefined);
+const fields = (shapes: Record<string, Shape>) => (v: unknown): Record<string, any> | undefined => {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const out: Record<string, any> = {};
+  for (const [k, shape] of Object.entries(shapes)) {
+    const x = Object.hasOwn(v, k) ? shape((v as Record<string, unknown>)[k]) : undefined;
+    if (x !== undefined) out[k] = x;
+  }
+  return out;
+};
+
+/** The Router's plain decimal: at most 30 integer digits and 18 decimals, no exponent, always a string. */
+const DECIMAL_RE = /^(?:0|[1-9]\d{0,29})(?:\.\d{1,18})?$/;
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+const CHAIN_RE = /^\d{1,12}$/;
+const SYMBOL_RE = /^[A-Za-z0-9]{1,16}$/;
+/** A UTC time that exists: Date.parse alone turns 2026-02-30 into March 2, so the calendar fields must survive a round trip. */
+const time: Shape = (v) => {
+  if (typeof v !== 'string' || !ISO_RE.test(v)) return undefined;
+  const ms = Date.parse(v);
+  return !Number.isNaN(ms) && new Date(ms).toISOString().slice(0, 19) === v.slice(0, 19) ? v : undefined;
+};
+const decimal = match(DECIMAL_RE), face = match(FACE_RE), symbol = match(SYMBOL_RE);
+const uuid = match(UUID_RE), productId = match(PRODUCT_RE), packageId = label(256);
+/** Reason codes are fixed words, for example quote_expired; digits are refused so nothing code-like passes. */
+const reasonCode = match(/^[a-z]+(?:_[a-z]+)*$/);
+const amountFields = fields({ amount: orNull(decimal), currency: symbol, bps: count });
+/** An amount that is present but unusable stays visible as {}, so amountsComplete refuses it instead of missing it. */
+const amountOf: Shape = (v) => amountFields(v) ?? {};
+/** Every amount the user has to confirm is there and exact. Optional ones count only when the Router sent them. */
+const amountsComplete = (x: any): boolean =>
+  ['face', 'total', 'service_fee'].every((k) => x[k]) &&
+  ['face', 'supplier', 'total', 'service_fee', 'network_fee', 'source_estimate'].every((k) => x[k] === undefined || (typeof x[k].amount === 'string' && typeof x[k].currency === 'string'));
+/** A chain this server offers as a payment source. */
+const sourceChain: Shape = (v) => (typeof v === 'string' && OFFERED.has(v) ? v : undefined);
+const sourceOf = fields({ chainId: sourceChain, tokenSymbol: symbol });
+/** A pair of the table or nothing. */
+const pairOf: Shape = (v) => {
+  const p = sourceOf(v);
+  return offersToken(p?.chainId, p?.tokenSymbol) ? p : undefined;
+};
+const rangeOf = fields({ min: face, max: face, step: face, currency: symbol });
+
+const CATALOG_ITEM = {
+  product_id: productId, brand: label(200), category: oneOf('gift_card'), country: match(/^[A-Z]{2}$/), face_currency: match(/^[A-Z]{3}$/),
+  inventory_status: oneOf('available', 'sold_out', 'unknown'), observed_at: orNull(time), purchase_status: oneOf('buyable', 'browse_only'),
+};
+const catalogView = fields({ items: list(fields(CATALOG_ITEM)), total: count, next_cursor: orNull(match(CURSOR_RE)) });
+/** A catalog item has every field the Router always sends (all but observed_at), each readable. */
+const itemComplete = (i: any): boolean => Object.keys(CATALOG_ITEM).every((k) => k === 'observed_at' || (typeof i[k] === 'string' && i[k].trim() !== ''));
+/**
+ * One page of a search. undefined (an unreadable answer) without `items` or with any incomplete item: neither "no
+ * products" nor a partial list. The cursor is a page offset, so one that is not ahead of the page asked for would repeat pages;
+ * it is dropped.
+ */
+function searchView(raw: any, sentCursor: string | undefined): Record<string, any> | undefined {
+  const out = catalogView(raw);
+  if (!out?.items || out.items.length !== raw.items.length || !out.items.every(itemComplete)) return undefined;
+  if (typeof out.next_cursor === 'string' && Number(out.next_cursor) <= Number(sentCursor ?? '0')) delete out.next_cursor;
+  return out;
+}
+const typeWord = oneOf('object', 'string');
+const names = list(match(/^[A-Za-z][A-Za-z_-]{0,63}$/));
+const detailView = fields({
+  ...CATALOG_ITEM,
+  packages: list(fields({ package_id: packageId, face_amount: face })),
+  range: rangeOf,
+  // The JSON Schema of a quote request, without its free-text descriptions.
+  purchase_schema: fields({
+    type: typeWord, required: names, additionalProperties: oneOf(false), oneOf: list(fields({ required: names })),
+    properties: fields({
+      product_id: fields({ const: productId }),
+      package_id: fields({ type: typeWord, enum: list(packageId) }),
+      face_amount: fields({ type: typeWord, 'x-minimum': face, 'x-maximum': face, 'x-step': face, 'x-step-origin': face }),
+      source: fields({
+        type: typeWord, required: names, additionalProperties: oneOf(false),
+        properties: fields({ chainId: fields({ type: typeWord, enum: list(sourceChain) }), tokenSymbol: fields({ type: typeWord }) }),
+        'x-allowed-pairs': list(pairOf),
+      }),
+    }),
+  }),
+});
+/** The detail of the product asked for. undefined (an unreadable answer) when a field the Router always sends is missing or unusable. */
+function requestedProduct(raw: any, id: string): Record<string, any> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  if (raw.product_id !== id) throw new ProductMismatch();
+  const d = detailView(raw);
+  const complete =
+    d && itemComplete(d) && Object.keys(d.purchase_schema ?? {}).length > 0 &&
+    d.packages?.length === raw.packages?.length && d.packages?.every((p: any) => p.package_id?.trim() && p.face_amount);
+  return complete ? d : undefined;
+}
+const quoteFields = fields({
+  quote_id: orNull(uuid), status: oneOf('payable', 'indicative'), reason: reasonCode, product_id: productId, package_id: orNull(packageId), amount_type: oneOf('custom'),
+  face: amountOf, supplier: amountOf, service_fee: amountOf, network_fee: amountOf, total: amountOf, source: sourceOf, source_estimate: amountOf, expires_at: orNull(time),
+});
+interface QuoteChoice { product_id: string; package_id?: string; face_amount?: string; source: { chainId: string; tokenSymbol: string } }
+/**
+ * Whether a quote is not clearly the answer to this request. Raw values, so an unreadable one counts. product_id,
+ * and package_id for a package, must be there; without a source or face the quote is refused as incomplete later.
+ */
+function differs(raw: any, asked: QuoteChoice): boolean {
+  const other = (v: unknown, want: string) => v !== undefined && v !== want;
+  if (raw.product_id !== asked.product_id || other(raw.source?.chainId, asked.source.chainId)) return true;
+  if (raw.source?.tokenSymbol !== undefined && String(raw.source.tokenSymbol).toUpperCase() !== asked.source.tokenSymbol.toUpperCase()) return true;
+  if (asked.package_id !== undefined) return raw.package_id !== asked.package_id || raw.amount_type === 'custom';
+  // A custom amount equal to a package may come back as that package, so the value decides.
+  const amount = raw.face?.amount;
+  return amount !== undefined && hundredths(amount) !== hundredths(asked.face_amount);
+}
+/**
+ * A payable quote loses its quote_id when it cannot be confirmed: its id,
+ * source or any amount is not exact, or expires_at is missing, invalid or not
+ * ahead of nowMs. An answer for another choice than `asked` shows nothing of it.
+ */
+function quoteView(raw: unknown, nowMs: number, asked: QuoteChoice): Record<string, any> | undefined {
+  const q = quoteFields(raw);
+  if (q && differs(raw, asked)) return { status: 'not_orderable', reason: 'quote_mismatch', quote_id: null };
+  if (!q || q.status !== 'payable') return q;
+  const complete = q.quote_id && q.source?.chainId && q.source.tokenSymbol && q.supplier && amountsComplete(q);
+  const expires = typeof q.expires_at === 'string' ? Date.parse(q.expires_at) : NaN;
+  const reason = !complete ? 'amount_not_exact' : Number.isNaN(expires) ? 'expires_at_invalid' : expires <= nowMs ? 'expired' : null;
+  return reason ? { ...q, status: 'not_orderable', reason, quote_id: null } : q;
+}
+/** Every order field except next_action, which has its own rules (see orderView). */
+const orderFields = fields({
+  order_id: uuid, product_id: productId, brand: label(200), country: match(/^[A-Z]{2}$/), package_id: orNull(packageId), amount_type: oneOf('custom'),
+  face: amountOf, total: amountOf, service_fee: amountOf, network_fee: amountOf, paid: amountOf,
+  payment_status: oneOf('awaiting_funds', 'received', 'review_required', 'expired'), payment_detected: oneOf(true, false),
+  payout: fields({ status: oneOf('none', 'started', 'completed'), tx_hash: match(/^0x[0-9a-fA-F]{64}$/) }),
+  supplier_settlement: fields({ status: oneOf('none', 'paying', 'paid', 'unknown') }),
+  fulfillment_status: oneOf('pending', 'processing', 'ready_to_claim', 'completed', 'review_required'),
+  case_reason: match(/^[A-Z]+(?:_[A-Z]+)*(?::(?:HTTP_\d{1,3}|[A-Z]+(?:_[A-Z]+)*))?$/), created_at: time, updated_at: time,
+});
+const allowedSources = (v: unknown): Record<string, unknown> | undefined => {
+  // UNSUPPORTED_SOURCE: a map of chainId -> token symbols.
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const kept = Object.entries(v).filter(([, x]) => Array.isArray(x)).map(([k, x]) => [k, (x as unknown[]).filter((t) => offersToken(k, t))] as const).filter(([, x]) => x.length);
+  return kept.length ? Object.fromEntries(kept) : undefined;
+};
+const allowedInputs = fields({ product_id: list(productId), package_id: list(packageId), face_amount: list(face), range: rangeOf });
+const ERROR_CODES = [...Object.keys(ERROR_MESSAGES), 'DELEGATION_LIMIT_REACHED', 'JSON_REQUIRED', 'BODY_TOO_LARGE', 'HTTPS_REQUIRED'];
+const errorFields = fields({ error: oneOf(...ERROR_CODES), reason: reasonCode, fields: names });
+function errorView(json: any): Record<string, any> {
+  const out = errorFields(json) ?? {};
+  const allowed = out.error === 'UNSUPPORTED_SOURCE' ? allowedSources(json.allowed) : allowedInputs(json?.allowed);
+  if (allowed && Object.keys(allowed).length) out.allowed = allowed;
+  return out;
+}
+
+/**
+ * A payment value exactly as the Router sent it, never cut. null when it is not a string, is empty
+ * or would be altered by output cleaning: such a value is never shown.
+ */
+function exact(v: unknown): string | null {
+  return typeof v === 'string' && v !== '' && !/\s/.test(v) && clean(v) === v ? v : null;
+}
+
+/** The payment fields this server understands. Any other one may matter for the payment, so its presence blocks it. */
+const PAYMENT_KEYS = new Set(['rozoPaymentId', 'chainId', 'tokenSymbol', 'tokenAddress', 'amount', 'receiverAddress', 'memo', 'decimals']);
+/** The mint of wrapped SOL: a token contract like those of BRIDGE_CHAINS, but SOL has no address in the table. */
+const WRAPPED_SOL = 'So11111111111111111111111111111111111111112';
+/**
+ * A valid address (on Solana any 32 bytes: a deposit address need not be a wallet on the curve) that is
+ * not a burn address or a token contract, of this chain or another one: money sent there is lost.
+ */
+const validDestination = (family: OfferedChain['family'], a: string): boolean =>
+  !isBurnOrToken(family, a) && a !== WRAPPED_SOL && (family === 'evm' ? canonicalAddress('evm', a) !== null : solanaBytes(a) !== null);
+/** The table row of an instruction, or null. EVM addresses without letter case; a native coin may also come without an address. */
+function tokenRow(chain: OfferedChain, p: any): OfferedToken | null {
+  if (!Object.hasOwn(chain.tokens, p.tokenSymbol)) return null;
+  const row = chain.tokens[p.tokenSymbol]!;
+  const same =
+    row.address === NATIVE ? p.tokenAddress === NATIVE || p.tokenAddress === ''
+    : chain.family === 'evm' ? p.tokenAddress.toLowerCase() === row.address.toLowerCase()
+    : p.tokenAddress === row.address;
+  return same ? row : null;
+}
+
+/** The validated payment instruction, or why it is not shown: some part is missing, unknown, not exact or not payable. */
+function paymentOf(na: any): { payment: Record<string, unknown> } | { reason: string } {
+  const invalid = { reason: 'instruction_invalid' };
+  const p = na?.payment;
+  if (!p || typeof p !== 'object' || Array.isArray(p) || time(na.pay_by) === undefined) return invalid;
+  if (Object.keys(p).some((k) => !PAYMENT_KEYS.has(k))) return invalid;
+  // A JSON number may already have lost digits in parsing, so only a decimal string is an exact amount.
+  if (decimal(p.amount) === undefined || !/[1-9]/.test(p.amount)) return invalid;
+  if (symbol(p.tokenSymbol) === undefined) return invalid;
+  const chain = OFFERED.get(p.chainId);
+  if (!chain) return invalid;
+  if (exact(p.rozoPaymentId) === null || exact(p.receiverAddress) === null) return invalid;
+  // The Router always sends tokenAddress; it may be empty for a native coin.
+  if (p.tokenAddress !== '' && exact(p.tokenAddress) === null) return invalid;
+  // By presence, not truthiness: the memo "0" is a memo.
+  if (Object.hasOwn(p, 'memo') && exact(p.memo) === null) return invalid;
+  if (Object.hasOwn(p, 'decimals') && count(p.decimals) === undefined) return invalid;
+  if (isBlacklisted(p.receiverAddress)) return { reason: 'blocked_destination' };
+  if (!validDestination(chain.family, p.receiverAddress)) return { reason: 'bad_destination' };
+  const row = tokenRow(chain, p);
+  if (!row) return { reason: 'token_not_recognised' };
+  // The Router sends decimals only for some tokens; the row's value is the one that counts.
+  if (Object.hasOwn(p, 'decimals') && p.decimals !== row.decimals) return { reason: 'decimals_mismatch' };
+  // More decimals than the token has, trailing zeros included: not an amount of this token.
+  if ((p.amount.split('.')[1] ?? '').length > row.decimals) return { reason: 'amount_precision' };
+  return { payment: { ...p } };
+}
+
+/**
+ * Chains whose deposit address can be shared, so that only a memo (Stellar) or
+ * comment (TON) tells the payment apart. The Router also gives some orders
+ * their own address and then sends no memo, but its instruction does not say
+ * which case it is, so one without a memo is not shown. Neither chain is
+ * offered today, so this applies once one of them is in OFFERED.
+ */
+const MEMO_CHAINS: ReadonlySet<string> = new Set(['1500', '1600']);
+const memoMissing = (p: any): boolean => MEMO_CHAINS.has(String(p?.chainId)) && (p.memo === undefined || p.memo === null || p.memo === '');
+
+/** Why an order must not be paid now, or null when it is in the Router's awaiting-payment state. */
+function notPayable(o: any): string | null {
+  if (o.payment_detected !== undefined && o.payment_detected !== false) return 'payment_detected';
+  if (o.payment_status === 'received' || Object.hasOwn(o, 'paid')) return 'payment_received';
+  if (o.payment_status === 'review_required' || o.fulfillment_status === 'review_required') return 'under_review';
+  if (o.payment_status === 'expired') return 'expired';
+  const waiting =
+    o.payment_status === 'awaiting_funds' && o.fulfillment_status === 'pending' && o.payout?.status === 'none' && o.supplier_settlement?.status === 'none';
+  return waiting ? null : 'not_awaiting_payment';
+}
+
+/**
+ * next_action as shown to the agent. The only place a payment instruction can
+ * pass: the order has an id and awaits payment, none was detected, pay_by is
+ * still ahead of nowMs, its chain and token are in OFFERED, and every field is valid.
+ * Otherwise a `pay` action becomes { type: "do_not_pay", reason } with no
+ * payable field, in the structured result as well as in the summary.
+ */
+function nextActionView(o: any, nowMs: number): Record<string, unknown> | undefined {
+  const na = o.next_action;
+  if (na?.type === 'pay') {
+    const chainId = na.payment?.chainId;
+    const reason =
+      (uuid(o.order_id) === undefined ? 'order_id_missing' : null) ??
+      notPayable(o) ??
+      (time(na.pay_by) !== undefined && Date.parse(na.pay_by) <= nowMs ? 'expired'
+      : typeof chainId === 'string' && !OFFERED.has(chainId) ? 'chain_not_offered_here'
+      : memoMissing(na.payment) ? 'memo_missing'
+      : amountsComplete(orderFields(o)) ? null
+      : 'instruction_invalid');
+    const checked = reason ? { reason } : paymentOf(na);
+    return 'payment' in checked ? { type: 'pay', payment: checked.payment, pay_by: na.pay_by } : { type: 'do_not_pay', reason: checked.reason };
+  }
+  if (na?.type === 'open_owner_claim_page') {
+    const url = typeof na.url === 'string' && /^https:\/\/(?:[a-z0-9-]+\.)*rozo\.ai\/claim-pk\/[0-9a-f-]{36}$/.test(na.url) && na.url.endsWith(`/${o.order_id}`) ? na.url : undefined;
+    return { type: na.type, ...(url ? { url } : {}) };
+  }
+  return fields({ type: oneOf('claim_with_guest_session', 'wait', 'requote', 'contact_support', 'none'), poll_after_seconds: count })(na);
+}
+
+function orderView(raw: unknown, nowMs: number): Record<string, any> | undefined {
+  const out = orderFields(raw);
+  if (!out) return undefined;
+  const next = nextActionView(raw, nowMs);
+  return next ? { ...out, next_action: next } : out;
+}
+/** One order fetched by its id: an answer for any other order, or without an id, is refused as a whole. */
+function requestedOrder(raw: unknown, id: string, nowMs: number): Record<string, any> | undefined {
+  const o = orderView(raw, nowMs);
+  if (o && o.order_id?.toLowerCase() !== id.toLowerCase()) throw new OrderMismatch();
+  return o;
+}
+const ordersView = (raw: unknown, nowMs: number) => fields({ orders: list((o) => orderView(o, nowMs)) })(raw);
+
+/** One-paragraph summary of an order, from orderView output only (never from a raw Router order). */
+function summarizeOrder(o: any): string {
   const head =
-    `Order ${s(o?.order_id, 64)} (${s(o?.brand, 40)} ${s(o?.package_id, 80)}, face ${money(o?.face)}, total ${money(o?.total)}): ` +
-    `payment_status ${s(o?.payment_status, 40)}; payout ${s(o?.payout?.status, 40)}; supplier_settlement ${s(o?.supplier_settlement?.status, 40)}; ` +
-    `fulfillment_status ${s(o?.fulfillment_status, 40)}.`;
+    `Order ${s(o?.order_id)} (${s(o?.brand)} ${choiceText(o)}, face ${money(o?.face)}, total ${money(o?.total)}${feeText(o)}): ` +
+    `payment_status ${s(o?.payment_status)}; payout ${s(o?.payout?.status)}; supplier_settlement ${s(o?.supplier_settlement?.status)}; ` +
+    `fulfillment_status ${s(o?.fulfillment_status)}.`;
+  if (o?.payment_detected === true) return `${head} ${PAYMENT_SEEN}`;
   return `${head} ${nextActionText(o?.next_action)}`;
 }
 
+/**
+ * payment_detected: a payment was seen and is still confirming. Not the shared
+ * FUNDS_SEEN_GUIDANCE: that one is for money on an earlier address and sends
+ * the user to support, while this is the normal wait of an order.
+ */
+const PAYMENT_SEEN =
+  'Next: funds were already seen for this order and are being confirmed. Do NOT pay again and do not create a replacement order; check again later with gift_order_status.';
+const ASK_SUPPORT = `if it stays like this, contact Rozo support (${SUPPORT.email}) with the order_id.`;
+/** Reasons of a do_not_pay action (see nextActionView). */
+const DO_NOT_PAY: Record<string, string> = {
+  payment_detected: PAYMENT_SEEN,
+  payment_received: 'Next: do NOT pay. A payment for this order was already received; check again later with gift_order_status.',
+  under_review: `Next: do NOT pay. This order needs manual review; contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  expired: `Next: do NOT pay. The payment window of this order has passed. If nothing was sent, get a new quote with gift_quote; if a payment was sent, contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  chain_not_offered_here:
+    'Next: do NOT pay from here. This order is paid on a network this connector does not offer. The user can pay it on the page where they created the order; check gift_order_status afterwards.',
+  order_id_missing: 'Next: do NOT pay. This order came without a valid order id, so a payment could not be followed. Check gift_list_orders again later, or contact Rozo support.',
+  token_not_recognised: `Next: do NOT pay. The token of this instruction is not one this connector recognises on that network. The user can check the order on the page where they created it, or contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  bad_destination: `Next: do NOT pay. The payment address is not a valid address on its network, or it is a token contract or burn address, where the money would be lost. Do NOT send anything; contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  blocked_destination: `Next: do NOT pay. The payment address matches a known compromised address. Do NOT send anything; contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  decimals_mismatch: `Next: do NOT pay. The instruction states other decimals than this token has, so its amount cannot be trusted. Contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  amount_precision: `Next: do NOT pay. The amount has more decimals than the token, so a wallet could not send it exactly. Contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  memo_missing:
+    `Next: do NOT pay. Payments on this network can need a memo or comment, and the instruction came without one, so a payment might not be credited. The user can check this order on the Rozo gift page, or contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  not_awaiting_payment: `Next: do NOT pay. This order is not waiting for a payment. Check gift_order_status again; ${ASK_SUPPORT}`,
+  instruction_invalid: `Next: do NOT pay. The payment instruction is incomplete or cannot be shown exactly here. Check gift_order_status again; ${ASK_SUPPORT}`,
+};
+
 function nextActionText(na: any): string {
   const type = na?.type;
+  if (type === 'do_not_pay') return DO_NOT_PAY[na.reason] ?? DO_NOT_PAY.instruction_invalid!;
   if (type === 'pay') {
-    const p = na.payment ?? {};
-    const memo = typeof p.memo === 'string' && p.memo ? ` with memo ${s(p.memo, 120)}` : '';
+    const p = na.payment;
     return (
-      `Next: pay exactly ${s(p.amount, 40)} ${s(p.tokenSymbol, 16)} on ${chainLabel(p.chainId)} (token ${s(p.tokenAddress, 128)}) ` +
-      `to ${s(p.receiverAddress, 128)}${memo} by ${s(na.pay_by, 40)}, once, from the user's own wallet. Use only this server-returned instruction.`
+      `Next: pay exactly ${p.amount} ${p.tokenSymbol} on ${chainLabel(p.chainId)}${p.tokenAddress ? ` (token ${p.tokenAddress})` : ''} ` +
+      `to ${p.receiverAddress}${p.memo !== undefined ? ` with memo ${p.memo}` : ''} by ${na.pay_by}, once, from the user's own wallet. ` +
+      `${p.amount} ${p.tokenSymbol} is the full amount to send (fees included; total above is only what the order settles): get the user's confirmation of this amount before they pay. ` +
+      'Use only this server-returned instruction.'
     );
   }
   if (type === 'open_owner_claim_page') {
     return (
-      `Next: the card is ready to claim at ${s(na.url, 300)} . Only the original buyer can claim it there, with their Passkey. ` +
+      `Next: the card is ready to claim ${na.url ? `at ${na.url}` : 'on the Rozo gift page'} . Only the original buyer can claim it there, with their Passkey. ` +
       'This tool cannot claim or reveal the card code.'
     );
   }
@@ -325,32 +790,76 @@ function nextActionText(na: any): string {
   return 'Next: check again later with gift_order_status; do not assume it was paid.';
 }
 
+/** The chosen package, or "custom amount" (the Router then sends package_id null, amount_type "custom"). */
+function choiceText(x: any): string {
+  return x?.amount_type === 'custom' ? 'custom amount' : s(x?.package_id);
+}
+
+/** A face amount as whole hundredths (no floats), or null when it is not in the Router's format. */
+function hundredths(v: unknown): bigint | null {
+  if (typeof v !== 'string' || !FACE_RE.test(v)) return null;
+  const [whole, frac = ''] = v.split('.');
+  return BigInt(whole + frac.padEnd(2, '0'));
+}
+
+/**
+ * Refuse a custom amount that the product detail (from requestedProduct) does
+ * not confirm. null = go on: equal to a package face amount (the Router sells
+ * that package) or between min and max. The step is left to the Router.
+ */
+function outsideRange(face: string, detail: any): ToolResult | null {
+  const range = detail.range;
+  const v = hundredths(face), min = hundredths(range?.min), max = hundredths(range?.max);
+  if (detail.packages.some((p: any) => hundredths(p.face_amount) === v)) return null;
+  if (v === null || min === null || max === null) {
+    return fail('BAD_VALUE', `${INPUT_REASONS.no_range} No quote was requested.`, { allowed: { face_amount: detail.packages.map((p: any) => p.face_amount) } });
+  }
+  if (v >= min && v <= max) return null;
+  return fail('BAD_VALUE', `face_amount must be ${rangeText(range)}. No quote was requested.`, { range });
+}
+
+function rangeText(r: any): string {
+  return `from ${s(r?.min)} to ${s(r?.max)} ${s(r?.currency)} in steps of ${s(r?.step)}`;
+}
+
 function summarizeQuote(q: any): string {
-  const base = `Quote for ${s(q?.product_id, 64)} ${s(q?.package_id, 80)}: face ${money(q?.face)}, total ${money(q?.total)} (includes service fee ${money(q?.service_fee)}), source ${s(q?.source?.tokenSymbol, 16)} on ${chainLabel(q?.source?.chainId)}.`;
+  const base = `Quote for ${s(q?.product_id)} ${choiceText(q)}: face ${money(q?.face)}, total ${money(q?.total)}${feeText(q)}${q?.source_estimate ? `; estimated amount to send ${money(q.source_estimate)}` : ''}; source ${s(q?.source?.tokenSymbol)} on ${chainLabel(q?.source?.chainId)}.`;
+  if (q?.status === 'not_orderable' && q.reason === 'quote_mismatch') {
+    return 'The answer is not clearly a quote for what was asked, so do NOT ask the user to confirm it and do not order it. Try gift_quote again later, or the user can buy on the Rozo website.';
+  }
+  if (q?.status === 'not_orderable' && q.reason === 'expired') {
+    return `Quote for ${s(q.product_id)}: it has already expired, so do NOT ask the user to confirm it and do not order it. Request one new quote with gift_quote only if the user still wants to buy.`;
+  }
+  if (q?.status === 'not_orderable') {
+    return `Quote for ${s(q.product_id)}: it cannot be shown exactly here, so do NOT ask the user to confirm it and do not order it. Try gift_quote again later, or the user can buy on the Rozo website.`;
+  }
   if (q?.status === 'payable') {
     return (
-      `${base} Payable quote_id ${s(q?.quote_id, 64)}, expires at ${s(q?.expires_at, 40)}. ` +
-      'Show these amounts to the user and get explicit confirmation before calling gift_create_order. ' +
-      'The exact source amount (with network and bridge fee) appears in next_action.payment.amount after the order is created.'
+      `${base} Payable quote_id ${s(q?.quote_id)}, expires at ${s(q?.expires_at)}. ` +
+      'Show these amounts and every fee to the user and get explicit confirmation before calling gift_create_order. ' +
+      'total is not the amount to send: the exact source amount (with network and bridge fee) appears in next_action.payment.amount after the order is created; show it to the user before they pay.'
     );
   }
-  return `${base} Indicative only (status ${s(q?.status, 20)}${q?.reason ? `, reason ${s(q.reason, 64)}` : ''}): it cannot be ordered.`;
+  return `${base} Indicative only (status ${s(q?.status)}${q?.reason ? `, reason ${s(q.reason)}` : ''}): it cannot be ordered.`;
 }
 
 function catalogLine(i: any): string {
-  return `${s(i?.brand, 40)} (${s(i?.product_id, 64)}, ${s(i?.country, 8)}, ${s(i?.face_currency, 8)}, ${s(i?.purchase_status, 20)}, inventory ${s(i?.inventory_status, 20)})`;
+  return `${s(i?.brand)} (${s(i?.product_id)}, ${s(i?.country)}, ${s(i?.face_currency)}, ${s(i?.purchase_status)}, inventory ${s(i?.inventory_status)})`;
 }
 
 export interface GiftContext {
   fetchFn: FetchLike;
   credential: GiftCredential;
-}
-
-function obj(json: any): Record<string, unknown> | null {
-  return json && typeof json === 'object' && !Array.isArray(json) ? (scrub(json) as Record<string, unknown>) : null;
+  now?: () => number;
+  /** Also register the quote and order tools (EXPOSE_GIFT_ORDER_TOOLS). */
+  orders?: boolean;
 }
 
 export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
+  const now = ctx.now ?? (() => Date.now());
+  const orders = ctx.orders === true;
+  /** Said by the catalog tools when nothing can be bought here. */
+  const BUY_ON_WEBSITE = 'Buying is not available through this connector; to buy, the user can continue on the Rozo website.';
   const optionalCred = (): { cred: string | null } | ToolResult => {
     if (ctx.credential.state === 'malformed') return fail('GIFT_CREDENTIAL_MALFORMED', MALFORMED);
     return { cred: ctx.credential.state === 'ok' ? ctx.credential.value : null };
@@ -360,67 +869,95 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     return ctx.credential.state === 'malformed' ? fail('GIFT_CREDENTIAL_MALFORMED', MALFORMED) : fail('GIFT_CREDENTIAL_REQUIRED', CREDENTIAL_REQUIRED);
   };
 
-  /** A read (or quote) call: 2xx JSON object -> summary + unchanged server fields. */
-  async function read(path: string, cred: string | null, summarize: (j: any) => string, method: 'GET' | 'POST' = 'GET', body?: unknown): Promise<ToolResult> {
+  /**
+   * The only way a gift tool is registered. The input schema is strict, because
+   * the SDK otherwise drops unknown arguments before the handler sees them; the
+   * credential guard then runs before every handler, for every argument.
+   */
+  const tool = ((name: string, config: any, handler: (args: any, extra: any) => Promise<ToolResult>) =>
+    (server.registerTool as any).call(server, name, { ...config, inputSchema: strictInput(config.inputSchema) }, async (args: any, extra: any) =>
+      holdsCredential(args) ? fail('CREDENTIAL_IN_ARGUMENT', CREDENTIAL_IN_ARGUMENT) : handler(args, extra),
+    )) as unknown as typeof server.registerTool;
+
+  /** A read (or quote) call: 2xx JSON object -> summary + the documented server fields. */
+  async function read(path: string, cred: string | null, view: (raw: unknown) => Record<string, any> | undefined, summarize: (j: any, raw: any) => string, method: 'GET' | 'POST' = 'GET', body?: unknown): Promise<ToolResult> {
     try {
       const res = await giftCall(ctx.fetchFn, method, path, cred, body);
       if (res.status < 200 || res.status >= 300) {
-        const out = fromResponse('read', res);
+        const help = orders ? CREDENTIAL_REQUIRED : CATALOG_CREDENTIAL_REQUIRED;
+        const out = fromResponse('read', res, {}, help);
         if (!cred && res.status === 401) {
-          return fail('GIFT_CREDENTIAL_REQUIRED', 'The gift catalog is not public right now. ' + CREDENTIAL_REQUIRED, { httpStatus: 401 });
+          return fail('GIFT_CREDENTIAL_REQUIRED', 'The gift catalog is not public right now. ' + help, { httpStatus: 401 });
         }
         return out;
       }
-      const payload = obj(res.json);
+      const payload = view(res.json);
       if (!payload) return fail('OUTCOME_UNKNOWN', UNKNOWN_READ, { httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
-      return result(summarize(payload), payload);
-    } catch {
-      return fromThrown('read');
+      return result(summarize(payload, res.json), payload);
+    } catch (e) {
+      if (e instanceof ProductMismatch) return fail('PRODUCT_MISMATCH', PRODUCT_MISMATCH);
+      return e instanceof OrderMismatch ? fail('ORDER_MISMATCH', ORDER_MISMATCH) : fromThrown('read');
     }
   }
 
-  server.registerTool(
+  tool(
     'gift_catalog_search',
     {
       title: 'Search gift cards',
       description:
-        'Search the current gift catalog for Netflix, Steam or GrabFood by country. Read only. ' +
+        'Search gift cards from the catalog, for example Netflix or OpenAI/ChatGPT in the US. Availability comes only from this result; do not assume a brand is sold. Read only. ' +
+        'Pass country: most products are listed only for a given country. Results come in pages (50 by default): when next_cursor is not null, repeat the same search with it as cursor, or narrow with query. ' +
         'Works anonymously when the catalog is public; otherwise uses the buyer credential set on the MCP connection. ' +
-        'purchase_status "buyable" means it can be quoted and ordered; "browse_only" means not purchasable now.',
+        (orders
+          ? 'purchase_status "buyable" means it can be quoted and ordered; "browse_only" means not purchasable now.'
+          : `purchase_status "buyable" means it is on sale; "browse_only" means not purchasable now. ${BUY_ON_WEBSITE}`),
       inputSchema: {
-        query: z.string().max(64).optional().describe('Brand or product words, for example "netflix" or "steam".'),
-        country: z.string().max(2).optional().describe('ISO 3166-1 alpha-2 country, for example "US".'),
+        query: arg(64).optional().describe('Brand or product words, for example "netflix" or "openai".'),
+        country: arg(2).optional().describe('ISO 3166-1 alpha-2 country, for example "US".'),
+        limit: z.number(argError()).int().min(1).max(100).optional().describe('Page size, 1 to 100 (default 50).'),
+        cursor: arg(5, CURSOR_HELP).optional().describe('next_cursor of the previous page, with the same query, country and limit.'),
       },
       annotations: { title: 'Search gift cards', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ query, country }) => {
+    async ({ query, country, limit, cursor }) => {
       const gate = optionalCred();
       if ('content' in gate) return gate;
       const qs = new URLSearchParams();
+      if (query && !QUERY_RE.test(query)) return fail('BAD_VALUE', 'query may contain only letters, digits, spaces and . _ - \' &.');
       if (query && query.trim()) qs.set('query', query.trim());
       if (country && country.trim()) {
         const c = country.trim().toUpperCase();
         if (!/^[A-Z]{2}$/.test(c)) return fail('BAD_VALUE', 'country must be a two-letter code such as "US".');
         qs.set('country', c);
       }
+      if (limit !== undefined) qs.set('limit', String(limit));
+      if (cursor !== undefined) {
+        if (!CURSOR_RE.test(cursor)) return fail('BAD_VALUE', CURSOR_HELP);
+        qs.set('cursor', cursor);
+      }
       const q = qs.toString();
-      return read(`/v1/catalog${q ? `?${q}` : ''}`, gate.cred, (j) => {
-        const items = Array.isArray(j.items) ? j.items : [];
+      return read(`/v1/catalog${q ? `?${q}` : ''}`, gate.cred, (raw) => searchView(raw, cursor), (j, raw) => {
+        const items: any[] = j.items;
+        const of = typeof j.total === 'number' ? ` of ${j.total}` : '';
+        const more = j.next_cursor
+          ? ` More products: repeat this search with cursor "${j.next_cursor}".`
+          : raw.next_cursor !== null && raw.next_cursor !== undefined ? ' More products exist: narrow the search.' : '';
         return items.length
-          ? `${items.length} gift card product(s): ${items.map(catalogLine).join('; ')}. Use gift_product_detail for packages.`
-          : 'No gift card products match.';
+          ? `${items.length}${of} gift card product(s): ${items.map(catalogLine).join('; ')}. Use gift_product_detail for packages.${more}`
+          : `No gift card products ${cursor ? 'on this page' : 'match'}.`;
       });
     },
   );
 
-  server.registerTool(
+  tool(
     'gift_product_detail',
     {
       title: 'Gift card packages',
       description:
-        'Live packages (face amounts) and the purchase schema (accepted package_id values and payment sources) of one gift card product. Read only.',
+        'Live packages (face amounts), the custom amount range when the product has one, and the purchase schema (accepted package_id values and payment sources) of one gift card product. ' +
+        `Use this${orders ? ', not gift_quote,' : ''} to browse and compare face amounts. Works without a credential when the catalog is public. Read only.${orders ? '' : ` ${BUY_ON_WEBSITE}`}`,
       inputSchema: {
-        product_id: z.string().max(64).describe('product_id from gift_catalog_search, for example "netflix-usa" or "steam-usa".'),
+        product_id: arg(128).describe('product_id from gift_catalog_search, for example "netflix-usa".'),
       },
       annotations: { title: 'Gift card packages', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -428,42 +965,69 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       const gate = optionalCred();
       if ('content' in gate) return gate;
       const id = product_id.trim();
-      if (!PRODUCT_RE.test(id)) return fail('BAD_VALUE', 'product_id must be lowercase letters, digits and dashes, for example "netflix-usa".');
-      return read(`/v1/catalog/${encodeURIComponent(id)}`, gate.cred, (j) => {
-        const pk = Array.isArray(j.packages) ? j.packages : [];
+      if (!PRODUCT_RE.test(id)) return fail('BAD_VALUE', PRODUCT_ID_HELP);
+      return read(`/v1/catalog/${encodeURIComponent(id)}`, gate.cred, (raw) => requestedProduct(raw, id), (j) => {
+        const pk: any[] = j.packages;
         return (
-          `${catalogLine(j)}. Packages: ${pk.map((p: any) => `${s(p?.package_id, 80)} (face ${s(p?.face_amount, 20)} ${s(j.face_currency, 8)})`).join(', ') || 'none'}. ` +
-          'Use purchase_schema for accepted payment sources, then gift_quote.'
+          `${catalogLine(j)}. Packages: ${pk.map((p: any) => `${s(p?.package_id)} (face ${s(p?.face_amount)} ${s(j.face_currency)})`).join(', ') || 'none'}. ` +
+          (j.range?.min && j.range.max && j.range.step ? `Custom face_amount ${rangeText(j.range)}. ` : '') +
+          (orders ? 'Use purchase_schema for accepted payment sources, then gift_quote.' : BUY_ON_WEBSITE)
         );
       });
     },
   );
 
-  server.registerTool(
+  if (!orders) return;
+
+  tool(
     'gift_quote',
     {
       title: 'Quote a gift card',
       description:
-        'Price one package for one payment source (chainId and tokenSymbol, see the product purchase_schema). Needs the buyer credential on the MCP connection. ' +
+        'Price one package, or one custom face_amount, for one payment source (chainId and tokenSymbol, see the product purchase_schema). Needs the buyer credential on the MCP connection. ' +
+        'Each payable quote reserves a real supplier invoice and counts toward daily limits: request exactly one quote, only after the user has chosen the product, amount and payment source. ' +
+        'Never quote speculatively or to compare prices; browse with gift_product_detail. ' +
         'status "payable" returns a quote_id that can be ordered before expires_at, after the user confirms the amounts. ' +
         'status "indicative" is a price estimate only and cannot be ordered. Nothing is paid by this call.',
       inputSchema: {
-        product_id: z.string().max(64).describe('For example "netflix-usa".'),
-        package_id: z.string().max(128).describe('package_id from gift_product_detail, for example "netflix-usa<&>30".'),
-        chainId: z.union([z.string().max(20), z.number().int()]).describe('Source chain id as listed in purchase_schema, for example "8453" (Base) or "1500" (Stellar).'),
-        tokenSymbol: z.string().max(16).describe('Source token, for example "USDC".'),
+        product_id: arg(128).describe('For example "netflix-usa".'),
+        package_id: arg(256).optional().describe('package_id from gift_product_detail, for example "netflix-usa<&>30". Send either this or face_amount, not both.'),
+        face_amount: arg(20, 'face_amount must be a decimal string such as "25" or "25.50", not a number.')
+          .optional()
+          .describe('Custom card value in the card currency, as a decimal string with at most 2 decimals, for example "25" or "25.50". Only when gift_product_detail shows a range (min, max, step). Send instead of package_id.'),
+        chainId: z.union([z.string().refine((v) => NOT_OFFERED.has(v.trim().toLowerCase()) || CHAIN_RE.test(v), argError(CHAIN_HELP)), z.number().int()], argError(CHAIN_HELP)).describe('Source chain id as listed in purchase_schema, for example "8453" (Base) or "42161" (Arbitrum).'),
+        tokenSymbol: arg(16).regex(SYMBOL_RE, argError('tokenSymbol must be 1 to 16 letters and digits, for example "USDC".')).describe('Source token, for example "USDC".'),
       },
       annotations: { title: 'Quote a gift card', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    async ({ product_id, package_id, chainId, tokenSymbol }) => {
+    async ({ product_id, package_id, face_amount, chainId, tokenSymbol }) => {
       const cred = requiredCred();
       if (typeof cred !== 'string') return cred;
-      const body = { product_id: product_id.trim(), package_id: package_id.trim(), source: { chainId: String(chainId).trim(), tokenSymbol: tokenSymbol.trim() } };
-      return read('/v1/quotes', cred, summarizeQuote, 'POST', body);
+      const id = product_id.trim();
+      if (!PRODUCT_RE.test(id)) return fail('BAD_VALUE', PRODUCT_ID_HELP);
+      // Exactly one by presence; an empty string counts as sent and is then an invalid value.
+      if ((package_id === undefined) === (face_amount === undefined)) return fail('BAD_VALUE', INPUT_REASONS.send_exactly_one!);
+      const pkg = package_id?.trim();
+      const token = tokenSymbol.toUpperCase();
+      const refusal = sourceRefusal(String(chainId), token);
+      if (refusal) return fail('BAD_VALUE', refusal);
+      if (pkg !== undefined && /[\p{Cc}\p{Cf}]/u.test(pkg)) return fail('BAD_VALUE', 'package_id must be exactly as returned by gift_product_detail.');
+      if (pkg === '') return fail('BAD_VALUE', 'package_id must not be empty; use a package_id from gift_product_detail.');
+      const face = face_amount;
+      if (face !== undefined) {
+        if (!hundredths(face)) return fail('BAD_VALUE', INPUT_REASONS.format!);
+        // Confirm the product and amount first: a quote reserves a supplier invoice, so without an answer none is requested.
+        const detail = await read(`/v1/catalog/${encodeURIComponent(id)}`, cred, (raw) => requestedProduct(raw, id), () => '');
+        if (detail.isError) return detail;
+        const refused = outsideRange(face, detail.structuredContent);
+        if (refused) return refused;
+      }
+      const body: QuoteChoice = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId), tokenSymbol: token } };
+      return read('/v1/quotes', cred, (raw) => quoteView(raw, now(), body), summarizeQuote, 'POST', body);
     },
   );
 
-  server.registerTool(
+  tool(
     'gift_create_order',
     {
       title: 'Order a gift card (after user confirmation)',
@@ -471,11 +1035,11 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'Create the order for a PAYABLE quote. Call this ONLY after the user has seen the payable quote amounts and explicitly confirmed the purchase. ' +
         'An indicative quote cannot be ordered. Needs the buyer credential on the MCP connection. ' +
         'idempotency_key is required: generate one new UUID per purchase confirmation and reuse exactly the same key (and quote_id) on any retry of that confirmation; ' +
-        'never retry with a different key. The result holds the payment instruction (next_action.payment); the user pays it once from their own wallet. ' +
+        'never retry with a different key. The result holds the payment instruction (next_action.payment); a next_action of type do_not_pay means the order must not be paid. The user pays it once from their own wallet. ' +
         'The card code is never returned here; when ready, only the original buyer claims it on the owner claim page with their Passkey.',
       inputSchema: {
-        quote_id: z.string().max(64).describe('quote_id of a payable quote from gift_quote.'),
-        idempotency_key: z.string().max(128).describe('One UUID per purchase confirmation (8 to 128 chars of A-Z a-z 0-9 _ -, never containing gb_, ak_ or ac_). Reuse it unchanged on retries.'),
+        quote_id: arg(64).describe('quote_id of a payable quote from gift_quote.'),
+        idempotency_key: arg(128).describe('One UUID per purchase confirmation (8 to 128 chars of A-Z a-z 0-9 _ -, never containing gb_, ak_ or ac_). Reuse it unchanged on retries.'),
       },
       annotations: { title: 'Order a gift card', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -500,8 +1064,10 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
           'idempotency-key': idempotency_key,
         });
         if (res.status < 200 || res.status >= 300) return fromResponse('create', res, keyInfo);
-        const payload = obj(res.json);
-        if (!payload || typeof payload.order_id !== 'string') return fail('OUTCOME_UNKNOWN', UNKNOWN_CREATE, { ...keyInfo, httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
+        // The documented order has no quote_id. If the Router sends one, it has to be the one ordered here.
+        if (res.json && typeof res.json === 'object' && Object.hasOwn(res.json, 'quote_id') && res.json.quote_id !== qid) return fail('ORDER_MISMATCH', ORDER_MISMATCH, keyInfo);
+        const payload = orderView(res.json, now());
+        if (!payload?.order_id) return fail('OUTCOME_UNKNOWN', UNKNOWN_CREATE, { ...keyInfo, httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
         const replay = res.status === 200 ? ' (existing order for this quote; not a new purchase)' : '';
         return result(summarizeOrder(payload) + replay, payload);
       } catch {
@@ -510,14 +1076,14 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     },
   );
 
-  server.registerTool(
+  tool(
     'gift_order_status',
     {
       title: 'Gift card order status',
       description:
         'Read one gift card order: payment_status, payout, supplier_settlement and fulfillment_status (four separate stages) and next_action. Read only. ' +
         'Needs the buyer credential on the MCP connection. Never returns the card code.',
-      inputSchema: { order_id: z.string().max(64).describe('order_id from gift_create_order or gift_list_orders.') },
+      inputSchema: { order_id: arg(64).describe('order_id from gift_create_order or gift_list_orders.') },
       annotations: { title: 'Gift card order status', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async ({ order_id }) => {
@@ -525,11 +1091,11 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (typeof cred !== 'string') return cred;
       const id = order_id.trim();
       if (!UUID_RE.test(id)) return fail('BAD_VALUE', 'order_id must be a UUID.');
-      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, summarizeOrder);
+      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, (raw) => requestedOrder(raw, id, now()), summarizeOrder);
     },
   );
 
-  server.registerTool(
+  tool(
     'gift_list_orders',
     {
       title: 'My gift card orders',
@@ -540,9 +1106,9 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     async () => {
       const cred = requiredCred();
       if (typeof cred !== 'string') return cred;
-      return read('/v1/orders', cred, (j) => {
+      return read('/v1/orders', cred, (raw) => ordersView(raw, now()), (j) => {
         const orders = Array.isArray(j.orders) ? j.orders : [];
-        return orders.length ? `${orders.length} order(s). ${orders.map(summarizeOrder).join(' | ')}` : 'No gift card orders yet.';
+        return orders.length ? `${orders.length} order(s). ${orders.map((o: any) => summarizeOrder(o)).join(' | ')}` : 'No gift card orders yet.';
       });
     },
   );
