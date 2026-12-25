@@ -28,18 +28,14 @@ import {
 } from './coins';
 import { InputError, assertRozoPaymentId, parseCoinbaseLink, type ParsedLink } from './ids';
 import {
-  BOUNCED_GUIDANCE,
   FUNDS_SEEN_GUIDANCE,
-  REFUNDED_GUIDANCE,
   bridgeMoneyDetected,
   bridgeState,
+  checkoutAdvice,
   fundsSeen,
-  isBounced,
   isBridgeOrder,
-  isOtherOrder,
-  underpaidNoTopUp,
   moneyDetected,
-  unsettledGuidance,
+  noPayment,
   unsettledPayin,
 } from './order-state';
 import { SUPPORT, normalizeContactEmail } from './support';
@@ -369,21 +365,23 @@ async function createAlphaOrder(api: Api, now: () => number, link: ParsedLink, r
 /** payment_status for a TRON / TON (or any) order tracked by its Coinbase link. */
 async function statusByLink(api: Api, link: ParsedLink): Promise<ToolResult> {
   const st = await api.invoiceStatusByLink(link.linkId);
+  // No answer here may be followed by a payment: the order itself, with its amount and expiry, is not read.
+  const no = (text: string, settling = false) => noPayment(text, { ref: 'linkId', settling });
   if (st.status === 404) {
     return ok({
       linkId: link.linkId,
       phase: 'not_found',
-      guidance: 'No order or payment is recorded for this link yet. If you just paid, poll again in about 30 seconds; do not pay again.',
+      guidance: no('No order or payment is recorded for this link yet. If you just paid, poll again in about 30 seconds; do not pay again.', true),
       support: SUPPORT,
     });
   }
   if (!st.ok || !st.json || typeof st.json !== 'object' || st.json.ok !== true) {
-    return fail(`HTTP_${st.status}`, 'Payment status is unavailable right now. Do not pay again; retry in a minute.', { linkId: link.linkId });
+    return fail(`HTTP_${st.status}`, no('Payment status is unavailable right now. Do not pay again; retry in a minute.', true), { linkId: link.linkId });
   }
   const d = st.json;
   const phase = alphaStatusPhase(d, link.linkId);
   if (typeof d.pl_id !== 'string' || canonicalLinkId(d.pl_id) !== canonicalLinkId(link.linkId)) {
-    return fail('STATUS_MISMATCH', 'The status answer is for a different link. Do not pay again; retry in a minute.', { linkId: link.linkId });
+    return fail('STATUS_MISMATCH', no('The status answer is for a different link. Do not pay again; retry in a minute.', true), { linkId: link.linkId });
   }
   const rp = typeof d.rozo_payment_id === 'string' && /^[0-9a-f-]{36}$/i.test(d.rozo_payment_id) ? d.rozo_payment_id.toLowerCase() : null;
   return ok({
@@ -392,18 +390,19 @@ async function statusByLink(api: Api, link: ParsedLink): Promise<ToolResult> {
     phase: phase || 'pending',
     settled: phase === 'settled',
     payinConfirmed: d.payin?.confirmed === true,
-    coinbaseSettled: d.coinbase ? d.coinbase.settled === true : null,
+    // The same reading as phase: a Payment Session is settled only once captured.
+    coinbaseSettled: d.coinbase ? phase === 'settled' : null,
     coinbaseStatus: str(d.coinbase?.status),
     routerState: str(d.routerState?.status),
     support: SUPPORT,
     guidance:
       phase === 'settled'
-        ? 'Done: the Coinbase invoice is settled.'
+        ? no('Done: the Coinbase invoice is settled.', true)
         : phase === 'review'
-          ? 'The payment needs manual review. Do NOT pay again; contact ROZO support.'
+          ? no('The payment needs manual review. Do NOT pay again; contact ROZO support.')
           : phase === 'paid'
-            ? 'Payment received; settling the invoice. Do NOT pay again; poll again in about 30 seconds.'
-            : 'No confirmed payment yet. If you already sent it, wait and poll again in about 30 seconds; do not pay again.',
+            ? no('Payment received; settling the invoice. Do NOT pay again; poll again in about 30 seconds.', true)
+            : no('No confirmed payment yet. If you already sent it, wait and poll again in about 30 seconds; do not pay again.', true),
   });
 }
 
@@ -757,20 +756,21 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const source = payment?.source ?? {};
         const status = str(payment?.status);
         const unsettled = bridge ? null : unsettledPayin(payment);
-        // Without an appId (a blank one says nothing either) a bridge order cannot be ruled out, so the missing amount is not asked for.
-        const noTopUp = unsettled?.canTopUp === true && !(isOtherOrder(payment) && payment.appId.trim());
-        const bounced = isBounced(status);
-        const seen = fundsSeen(payment);
-        // A refunded order was paid, also when no pay-in is recorded on it.
-        const refunded = status === 'payment_refunded';
-        const funded = bridge ? bridgeMoneyDetected(payment) : bounced || refunded || seen || unsettled !== null || moneyDetected(source, status);
-        const settled = router?.coinbase?.settled === true;
+        // The one decision on what may be sent: the text and the fields below both follow it.
+        const advice = bridge
+          ? {
+              guidance: bridge.state === 'awaiting_payment' ? bridge.guidance : noPayment(bridge.guidance, { settling: bridge.state === 'completed' || bridge.state === 'processing' }),
+              pay: null,
+              moneyDetected: bridgeMoneyDetected(payment),
+            }
+          : checkoutAdvice(payment, router, now());
+        const hideExpected = bridge ? bridge.state === 'started_unconfirmed' : advice.pay === null && !advice.moneyDetected;
         return ok({
           rozoPaymentId: id,
           status,
           ...(bridge ? { state: bridge.state } : {}),
-          moneyDetected: funded,
-          coinbaseSettled: router ? Boolean(settled) : null,
+          moneyDetected: advice.moneyDetected,
+          coinbaseSettled: router ? router.coinbase?.settled === true : null,
           coinbaseStatus: str(router?.coinbase?.status),
           routerState: str(typeof router?.routerState === 'string' ? router.routerState : router?.routerState?.status),
           expiresAt: str(payment?.expiresAt),
@@ -779,40 +779,25 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           payin: {
             chainId: str(source.chainId),
             tokenSymbol: str(source.tokenSymbol),
-            expected: bridge?.state === 'started_unconfirmed' ? null : str(source.amount),
+            expected: hideExpected ? null : str(source.amount),
             amountUnit: str(source.amountUnit),
             received: str(source.amountReceived),
             txHash: str(source.txHash, 200),
             confirmedAt: str(source.confirmedAt),
             senderAddressMasked: mask(source.senderAddress),
           },
-          // A settled invoice needs nothing more, a bounced or refunded order is closed upstream, and funds already seen may cover
-          // the rest: never advertise a top-up then.
-          ...(unsettled ? { unsettledPayin: settled || bounced || refunded || seen || noTopUp ? { ...unsettled, canTopUp: false } : unsettled } : {}),
+          ...(unsettled ? { unsettledPayin: advice.pay === 'top_up' ? unsettled : { ...unsettled, remaining: null, canTopUp: false } } : {}),
           payout: { txHash: str(payment?.destination?.txHash, 200), confirmedAt: str(payment?.destination?.confirmedAt) },
           support: SUPPORT,
-          guidance: bridge
-            ? bridge.guidance
-            : settled
-            ? (unsettled
-              ? 'Done: the Coinbase invoice is settled. Nothing more to send, although this order itself received a different amount.'
-              : 'Done: the Coinbase invoice is settled.') + (seen ? ' Do NOT pay again.' : '')
-            : seen
-              ? FUNDS_SEEN_GUIDANCE
-            : bounced
-              ? BOUNCED_GUIDANCE
-            : refunded
-              ? REFUNDED_GUIDANCE
-            : unsettled
-              ? (noTopUp ? underpaidNoTopUp(unsettled) : unsettledGuidance(unsettled))
-            : funded
-              ? 'Funds detected. Do NOT pay again; poll again in about 10 seconds.'
-              : status === 'payment_expired'
-                ? 'Expired unfunded. Nothing was lost; create a fresh order if needed.'
-                : 'Awaiting deposit. Poll again in about 10 seconds.',
+          guidance: advice.guidance,
         });
       } catch (err) {
-        return fromError(err);
+        if (err instanceof InputError) return fromError(err);
+        // A fixed text: an upstream message may suggest a new order.
+        const missing = err instanceof UpstreamError && err.httpStatus === 404;
+        const text = missing ? 'No order was found for this id. Check the id.' : 'Payment status is unavailable right now. Do not pay again; retry in a minute.';
+        const message = noPayment(text, { ref: url !== undefined ? 'payment link' : 'rozoPaymentId', settling: true });
+        return err instanceof UpstreamError ? fail(err.code, message, { httpStatus: err.httpStatus }) : fail('INTERNAL', message);
       }
     },
   );

@@ -236,6 +236,9 @@ describe('blacklist', () => {
   });
 });
 
+/** payment_status adds this clause to every answer after which nothing may be sent; bridge_status has its own words. */
+const CLAUSE = ' If you already sent funds for this order, do NOT pay again; contact hi@rozo.ai with the rozoPaymentId';
+
 describe('EXPOSE_BRIDGE_TOOLS', () => {
   const names = async (env: Env) => ((await rpc('tools/list', {}, backend().fn, env)).tools as any[]).filter((t) => t.name.startsWith('bridge_')).map((t) => t.name).sort();
   const init = async (env: Env) =>
@@ -858,7 +861,7 @@ describe('bridge_status', () => {
     hidden(text.replace(/"expiresAt": "[^"]*"/, ''));
     for (const env of [ON, {}]) {
       const s = await call('payment_status', { rozoPaymentId: ORDER_ID }, backend({ byId: () => ({ status: 200, json: order(BODY, started()) }) }).fn, undefined, env);
-      expect(s.p).toMatchObject({ state: 'started_unconfirmed', moneyDetected: false, guidance: STARTED, payin: { expected: null } });
+      expect(s.p).toMatchObject({ state: 'started_unconfirmed', moneyDetected: false, guidance: `${STARTED}${CLAUSE}.`, payin: { expected: null } });
       hidden(s.text.replace(/"expiresAt": "[^"]*"/, ''));
     }
     let made: any = null;
@@ -1027,8 +1030,9 @@ describe('payment_status on a bridge order', () => {
       const { status, bridge } = await both(over, {});
       expect([over, status.p.state, status.p.moneyDetected]).toEqual([over, bridge.p.state, money]);
       // bridge_status adds what it cannot check and its own create tool while payment is awaited.
-      expect(bridge.p.guidance).toContain(status.p.guidance);
-      if (bridge.p.state !== 'awaiting_payment') expect(bridge.p.guidance).toBe(status.p.guidance);
+      const settling = ['completed', 'processing'].includes(bridge.p.state) ? ' if this does not resolve.' : '.';
+      if (bridge.p.state === 'awaiting_payment') expect(bridge.p.guidance).toContain(status.p.guidance);
+      else expect(status.p.guidance).toBe(bridge.p.guidance + CLAUSE + settling);
     }
   });
 
@@ -1047,11 +1051,11 @@ describe('payment_status on a bridge order', () => {
       url.includes('/invoice-status') ? new Response(JSON.stringify({ coinbase: { settled: false, status: 'ACTIVE' } }), { status: 200 }) : b.fn(url, init)) as unknown as typeof fetch;
     return (await call('payment_status', { rozoPaymentId: ORDER_ID }, router)).text;
   };
-  const NO_TOP_UP = 'The amount received was short: 3 of 5.05 USDT. Do NOT send more, do NOT pay again and do not create a new order. Contact hi@rozo.ai with the rozoPaymentId.';
+  const NO_TOP_UP = `The amount received was short: 3 of 5.05 USDT. Do NOT send more, do NOT pay again and do not create a new order. Contact hi@rozo.ai with the rozoPaymentId.${CLAUSE}.`;
   const TOP_UP = /exactly the missing amount|"canTopUp": true|completes it/;
 
-  it('an order of another app keeps the general answer, top-up included', async () => {
-    for (const over of [{ appId: 'merchant_openrouter', orderId: 'pl_1' }, { appId: 'merchant_x', orderId: undefined }, { appId: 'merchant_x', orderId: null }, { appId: 'merchant_x', orderId: 'x_mcp_b_1' }]) {
+  it('a checkout order keeps its top-up', async () => {
+    for (const over of [{ appId: 'merchant_openrouter', orderId: 'pl_1' }, { appId: 'merchant_openrouter', orderId: undefined }, { appId: 'merchant_openrouter', orderId: 'x_mcp_b_1' }]) {
       const plain = await readShort(over);
       expect(JSON.parse(plain)).toMatchObject({ coinbaseSettled: false, coinbaseStatus: 'ACTIVE', unsettledPayin: { canTopUp: true } });
       expect(plain).toContain('sending exactly the missing amount');
@@ -1077,9 +1081,9 @@ describe('payment_status on a bridge order', () => {
     }
   });
 
-  it('no mark and no appId: it may be a bridge order, so never a top-up', async () => {
+  it('not a checkout order: never a top-up', async () => {
     for (const orderId of [undefined, null, '', 1, 'order-1']) {
-      for (const appId of [undefined, null, '', ' ', '\t\n', 1, ['rozoAgent']]) {
+      for (const appId of [undefined, null, '', ' ', '\t\n', 1, ['rozoAgent'], 'merchant_x']) {
         const text = await readShort({ appId, orderId });
         expect([appId, orderId, JSON.parse(text)]).toEqual([appId, orderId, expect.objectContaining({ guidance: NO_TOP_UP, unsettledPayin: expect.objectContaining({ kind: 'underpaid', canTopUp: false }) })]);
         expect(text).not.toMatch(TOP_UP);
@@ -1136,7 +1140,7 @@ describe('received amounts: one strict reader', () => {
       const general = await call('payment_status', { rozoPaymentId: ORDER_ID }, fn, undefined, {});
       expect([name, v, status.p.state, general.p.state]).toEqual([name, v, state, state]);
       expect(general.p.moneyDetected).toBe(want !== 'none' || name === 'earlierPayment');
-      if (want === 'bad') expect([status.p.guidance, general.p.guidance]).toEqual([REVIEW, REVIEW]);
+      if (want === 'bad') expect([status.p.guidance, general.p.guidance]).toEqual([REVIEW, `${REVIEW}${CLAUSE}.`]);
     });
   });
 
@@ -1181,7 +1185,7 @@ describe('received amounts: one strict reader', () => {
     const hostile = { toString: 1, valueOf: 1 };
     for (const over of [{ source: { amountReceived: hostile } }, { source: { btc: { receivedSat: hostile, payinState: 'underpaid' } } }, { amountMismatch: { direction: 'underpay', receivedAmount: hostile } }]) {
       const fn = serving(order(BODY, over));
-      for (const tool of ['bridge_status', 'payment_status']) expect((await call(tool, { rozoPaymentId: ORDER_ID }, fn)).p).toMatchObject({ state: 'needs_review', guidance: REVIEW });
+      for (const [tool, guidance] of [['bridge_status', REVIEW], ['payment_status', `${REVIEW}${CLAUSE}.`]] as const) expect((await call(tool, { rozoPaymentId: ORDER_ID }, fn)).p).toMatchObject({ state: 'needs_review', guidance });
     }
     const closed = serving(order(BODY, { status: 'payment_refunded', source: { amountReceived: hostile, chainId: hostile } }));
     expect((await call('payment_status', { rozoPaymentId: ORDER_ID }, closed)).p).toMatchObject({ state: 'refunded', moneyDetected: true });

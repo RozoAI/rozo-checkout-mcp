@@ -77,17 +77,12 @@ export const REFUNDED_GUIDANCE =
   'This order was not completed and its payment was refunded. Do NOT pay again to its deposit address, and do not create a replacement order until the refund has arrived. ' +
   `If it does not arrive, contact ROZO support (${SUPPORT.email}) with the order id (rozoPaymentId).`;
 
-const HANDLED = 'The money is not lost. The ROZO team handles it, usually within 24 hours. Do NOT pay again and do not create a new order for this bill.';
+const HANDLED = 'The ROZO team handles it, usually within 24 hours. Do NOT pay again and do not create a new order for this bill.';
 
+/** Money that is over, late or held. An underpaid order is worded by underpaidNoTopUp or checkoutAdvice. */
 export function unsettledGuidance(u: NonNullable<ReturnType<typeof unsettledPayin>>): string {
   const unit = u.currency ?? '';
-  if (u.kind === 'underpaid') {
-    const facts = `Underpaid: received ${u.received} of ${u.expected} ${unit}, ${u.remaining} ${unit} missing.`;
-    return u.canTopUp
-      ? `${facts} While the order is open, sending exactly the missing amount to the same address, network and token completes it. Otherwise: ${HANDLED}`
-      : `${facts} Sending the difference now would not complete it automatically. ${HANDLED}`;
-  }
-  if (u.kind === 'overpaid') return `Overpaid: received ${u.received} of ${u.expected} ${unit}, ${u.excess} ${unit} extra. ${HANDLED}`;
+  if (u.kind === 'overpaid') return `Overpaid: received ${u.received} of ${u.expected ?? '?'} ${unit}${u.excess ? `, ${u.excess} ${unit} extra` : ''}. ${HANDLED}`;
   if (u.kind === 'late') return `The payment arrived after the order's time limit. ${HANDLED}`;
   return `The payment arrived and a person needs to check it. ${HANDLED}`;
 }
@@ -165,7 +160,7 @@ export function parseExpiry(v: unknown): number {
 
 /** Never a top-up, also when the API allows one. For a bridge order, and for one that may be one. */
 export const underpaidNoTopUp = (u: NonNullable<ReturnType<typeof unsettledPayin>>): string =>
-  `The amount received was short: ${u.received} of ${u.expected} ${u.currency ?? ''}. Do NOT send more, do NOT pay again and do not create a new order. ${CONTACT}`;
+  `The amount received was short: ${u.received} of ${u.expected ?? '?'} ${u.currency ?? ''}. Do NOT send more, do NOT pay again and do not create a new order. ${CONTACT}`;
 
 /** State and advice of an order. Money that arrived is read the same way as in payment_status. */
 export function bridgeState(o: Record<string, any>, nowMs: number): { state: State; guidance: string } {
@@ -181,7 +176,7 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
   if (unsettled?.kind === 'underpaid') return { state: 'needs_review', guidance: underpaidNoTopUp(unsettled) };
   if (unsettled) return { state: 'needs_review', guidance: unsettledGuidance(unsettled) };
   if (status === 'payment_payout_review') {
-    return { state: 'needs_review', guidance: `The payment arrived and the payout waits for a check by the ROZO team. The money is safe. Do NOT pay again. ${CONTACT}` };
+    return { state: 'needs_review', guidance: `The payment arrived and the payout waits for a check by the ROZO team. Do NOT pay again. ${CONTACT}` };
   }
   if (PROCESSING.has(status)) return { state: 'processing', guidance: 'Payment received; paying the recipient. Do NOT pay again; poll again in about 15 seconds.' };
   if (status === 'payment_unpaid' || status === 'payment_started' || status === 'payment_expired') {
@@ -202,4 +197,90 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
     return { state: 'awaiting_payment', guidance: 'No payment seen yet. If it was already sent, wait and poll again in about 15 seconds; do not send it twice.' };
   }
   return { state: 'unknown', guidance: `The state of this order could not be read. Do NOT pay again. ${CONTACT}` };
+}
+
+// ---------------------------------------------------------------- payment_status: what the payer may do now
+
+/**
+ * The one way payment_status words an answer after which nothing may be sent. `ref` is what support needs; `settling` is
+ * for an order that is done or on its way, where support is only needed when it gets stuck.
+ */
+export function noPayment(text: string, opts: { ref?: string; settling?: boolean } = {}): string {
+  return `${text} If you already sent funds for this order, do NOT pay again; contact ${SUPPORT.email} with the ${opts.ref ?? 'rozoPaymentId'}${opts.settling ? ' if this does not resolve' : ''}.`;
+}
+
+/** Intents app of every order that MPP Router creates for a payment link. */
+export const CHECKOUT_APP_ID = 'merchant_openrouter';
+/** Coinbase states of an invoice that nobody has paid: a payment link, a Payment Session. */
+const OPEN_INVOICE = new Set(['ACTIVE', 'PAYMENT_SESSION_STATUS_CREATED']);
+/** MPP Router states after a payment for the link was seen, by this order or another one. */
+const ROUTER_PAID = new Set([
+  'test_settled', 'payin_seen', 'payout_seen', 'provider_paying', 'provider_submitted', 'provider_submitted_ambiguous', 'provider_disabled',
+  'paid', 'capture_pending', 'pay_invoice_unknown', 'manual_review', 'claimed_by_other_channel', 'failed_provider',
+]);
+const invoiceOpen = (status: unknown): boolean => typeof status === 'string' && OPEN_INVOICE.has(status.toUpperCase());
+const routerStateOf = (router: any): unknown => (typeof router?.routerState === 'string' ? router.routerState : router?.routerState?.status);
+
+/** Is the order unpaid, with a time limit that can be read and is still ahead? The price lock of a native coin counts too. */
+function isOpen(o: Record<string, any>, nowMs: number): boolean {
+  const lock = parseExpiry(o.quoteExpiresAt);
+  return o.status === 'payment_unpaid' && parseExpiry(o.expiresAt) > nowMs && !(lock <= nowMs);
+}
+
+/**
+ * May the payer send the missing amount? Every condition must be read as true, so an unread invoice or a contradiction
+ * in the order is a no.
+ */
+function mayTopUp(o: Record<string, any>, router: any, nowMs: number): boolean {
+  return (
+    o.appId === CHECKOUT_APP_ID && !isBridgeOrder(o) && isOpen(o, nowMs) && !fundsSeen(o) && !o.paymentHold &&
+    o.amountMismatch?.direction === 'underpay' && o.amountMismatch.canTopUp === true && readAmount(o.amountMismatch.receivedAmount) === 'positive' && readAmount(o.amountMismatch.remainingAmount) === 'positive' &&
+    router?.coinbase?.settled === false && invoiceOpen(router.coinbase.status) && !ROUTER_PAID.has(routerStateOf(router) as string)
+  );
+}
+
+export interface Advice {
+  guidance: string;
+  /** What may be sent now. Null is the default: every answer without it goes through noPayment. */
+  pay: 'deposit' | 'top_up' | null;
+  moneyDetected: boolean;
+}
+
+/** payment_status of an order that is not a bridge order. `router` is the MPP Router answer, null when it could not be read. */
+export function checkoutAdvice(o: Record<string, any>, router: any, nowMs: number): Advice {
+  const unsettled = unsettledPayin(o);
+  const seen = fundsSeen(o);
+  const unreadable = receivedAmounts(o).includes('unreadable');
+  const closed = isBounced(o.status) || o.status === 'payment_refunded';
+  const paidElsewhere = ROUTER_PAID.has(routerStateOf(router) as string);
+  const money = closed || seen || unreadable || unsettled !== null || payinRecorded(o) || moneyDetected(o.source, o.status);
+  const no = (text: string, settling = false): Advice => ({ guidance: noPayment(text, { settling }), pay: null, moneyDetected: money });
+
+  if (router?.coinbase?.settled === true) {
+    return no(`Done: the Coinbase invoice is settled.${unsettled ? ' Nothing more to send, although this order itself received a different amount.' : ''}`, true);
+  }
+  if (seen) return no(FUNDS_SEEN_GUIDANCE);
+  if (isBounced(o.status)) return no(BOUNCED_GUIDANCE);
+  if (closed) return no(REFUNDED_GUIDANCE);
+  if (unreadable) return no(UNREADABLE_RECEIVED_GUIDANCE);
+  if (unsettled?.kind === 'underpaid') {
+    if (!mayTopUp(o, router, nowMs)) return no(underpaidNoTopUp(unsettled));
+    return {
+      guidance:
+        `Underpaid: received ${unsettled.received} of ${unsettled.expected ?? '?'} ${unsettled.currency ?? ''}, ${unsettled.remaining} ${unsettled.currency ?? ''} missing. ` +
+        `While the order is open, sending exactly the missing amount to the same address, network and token completes it. If you already sent the missing amount, do NOT send it again. Otherwise: ${HANDLED}`,
+      pay: 'top_up',
+      moneyDetected: true,
+    };
+  }
+  if (unsettled) return no(unsettledGuidance(unsettled));
+  if (money) return no('Funds detected. Do NOT pay again; poll again in about 10 seconds.', true);
+  if (paidElsewhere) return no('A payment for this invoice was already seen. Do not pay this order.');
+  const invoice = router?.coinbase?.status;
+  if (typeof invoice === 'string' && !invoiceOpen(invoice)) return no('This invoice can no longer be paid. Do not pay this order.');
+  if (isOpen(o, nowMs)) return { guidance: 'Awaiting deposit. If you already sent it, do not send it again. Poll again in about 10 seconds.', pay: 'deposit', moneyDetected: false };
+  if (o.status === 'payment_expired' || (o.status === 'payment_unpaid' && (parseExpiry(o.expiresAt) <= nowMs || parseExpiry(o.quoteExpiresAt) <= nowMs))) {
+    return no('Expired, no payment seen. Do not pay this order. If nothing was sent, create a fresh order if needed.');
+  }
+  return no('This order cannot be confirmed as open for payment. Do not pay it now; check again in a minute.');
 }
