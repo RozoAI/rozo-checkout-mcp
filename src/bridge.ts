@@ -28,11 +28,11 @@ import { canonicalAddress, sameAddress, solanaBytes, type AddressFamily } from '
 import { INTENTS_BASE, UpstreamError, rawRequest, type FetchLike, type RawResponse } from './api';
 import { isBlacklisted } from './blacklist';
 import { withClientIp, type ClientForward } from './client-ip';
+import { BRIDGE_APP_ID, BRIDGE_ORDER_PREFIX, bridgeState, isBridgeOrder } from './order-state';
 import { SUPPORT } from './support';
-import { BOUNCED_GUIDANCE, FUNDS_SEEN_GUIDANCE, REFUNDED_GUIDANCE, fundsSeen, moneyDetected, unsettledGuidance, unsettledPayin } from './tools';
 
-/** Keyless Intents app of the chat's Scan & Pay: the same price on every surface. */
-export const BRIDGE_APP_ID = 'rozoAgent';
+export { BRIDGE_APP_ID, bridgeState };
+
 export const HORIZON_BASE = 'https://horizon.stellar.org';
 const PAY_PAGE = 'https://invoice.rozo.ai/checkout?id=';
 
@@ -77,7 +77,6 @@ export const BRIDGE_QUOTE_TTL_MS = 5 * 60_000;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const QUOTE_ID_RE = /^bq1_([0-9a-z]{8,9})_([0-9a-f]{32})_([0-9a-f]{32})$/;
-const ORDER_PREFIX = 'mcp_b_';
 
 const NO_MEMO = 'No memo is sent to the recipient. If the recipient is an exchange that needs a memo, do not continue.';
 const DESTINATION_LIMIT =
@@ -244,7 +243,7 @@ async function newQuoteId(p: Plan, send: bigint, expiresMs: number): Promise<str
 
 /** The one upstream orderId of a quote. */
 export async function bridgeOrderId(quoteId: string): Promise<string> {
-  return ORDER_PREFIX + (await sha256Hex(`rozo-mcp-bridge-order:v1\n${quoteId}`)).slice(0, 40);
+  return BRIDGE_ORDER_PREFIX + (await sha256Hex(`rozo-mcp-bridge-order:v1\n${quoteId}`)).slice(0, 40);
 }
 
 // ---------------------------------------------------------------- upstream
@@ -318,38 +317,6 @@ async function requireTrustline(f: FetchLike, account: string, micros: bigint): 
 }
 
 // ---------------------------------------------------------------- order state
-
-type State = 'awaiting_payment' | 'processing' | 'completed' | 'expired' | 'bounced' | 'refunded' | 'needs_review' | 'unknown';
-
-const PROCESSING = new Set(['payment_payin_completed', 'payment_bridging', 'payment_payout_started']);
-const CONTACT = `Contact ${SUPPORT.email} with the rozoPaymentId.`;
-
-/** State and advice of an order. Money that arrived is read the same way as in payment_status. */
-export function bridgeState(o: Record<string, any>, nowMs: number): { state: State; guidance: string } {
-  const status = o.status;
-  if (status === 'payment_payout_completed' || status === 'payment_completed') return { state: 'completed', guidance: 'Done: the recipient has been paid. Nothing more to send.' };
-  if (status === 'payment_bounced') return { state: 'bounced', guidance: BOUNCED_GUIDANCE };
-  if (status === 'payment_refunded') return { state: 'refunded', guidance: REFUNDED_GUIDANCE };
-  if (fundsSeen(o)) return { state: 'processing', guidance: FUNDS_SEEN_GUIDANCE };
-  const unsettled = unsettledPayin(o);
-  // Never a top-up, also when the API allows one: the deposit address is not validated again here.
-  if (unsettled?.kind === 'underpaid') {
-    return { state: 'needs_review', guidance: `The amount received was short: ${unsettled.received} of ${unsettled.expected} ${unsettled.currency ?? ''}. Do NOT send more, do NOT pay again and do not create a new order. ${CONTACT}` };
-  }
-  if (unsettled) return { state: 'needs_review', guidance: unsettledGuidance(unsettled) };
-  if (status === 'payment_payout_review') {
-    return { state: 'needs_review', guidance: `The payment arrived and the payout waits for a check by the ROZO team. The money is safe. Do NOT pay again. ${CONTACT}` };
-  }
-  if (PROCESSING.has(status)) return { state: 'processing', guidance: 'Payment received; paying the recipient. Do NOT pay again; poll again in about 15 seconds.' };
-  if (status === 'payment_unpaid' || status === 'payment_started' || status === 'payment_expired') {
-    if (moneyDetected(obj(o.source), status)) return { state: 'processing', guidance: 'Funds detected. Do NOT pay again; poll again in about 15 seconds.' };
-    if (status === 'payment_expired' || Date.parse(String(o.expiresAt)) <= nowMs) {
-      return { state: 'expired', guidance: `Expired, no payment seen. Do not pay this order. If nothing was sent, get a new bridge_quote. If a payment was sent, do NOT pay again. ${CONTACT}` };
-    }
-    return { state: 'awaiting_payment', guidance: 'No payment seen yet. If it was already sent, wait and poll again in about 15 seconds; do not send it twice.' };
-  }
-  return { state: 'unknown', guidance: `The state of this order could not be read. Do NOT pay again. ${CONTACT}` };
-}
 
 type MemoType = 'text' | 'id' | 'hash' | 'return';
 
@@ -616,7 +583,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
             ? fail('NO_ORDER', 'This quote has no order. If bridge_create_order was called less than 30 seconds ago, check once more. After that it is safe to call it again with the SAME quoteId and values: one quoteId can only make one order.')
             : fail('ORDER_NOT_FOUND', 'No order has this rozoPaymentId. Check the id. Do not pay again.');
         }
-        if (o.appId !== BRIDGE_APP_ID || !String(o.orderId).startsWith(ORDER_PREFIX)) {
+        if (!isBridgeOrder(o)) {
           return fail('NOT_A_BRIDGE_ORDER', 'This order was not made with bridge_create_order. Use payment_status.');
         }
         const src = obj(o.source);

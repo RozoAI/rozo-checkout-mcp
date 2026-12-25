@@ -27,6 +27,18 @@ import {
   tokenDecimals,
 } from './coins';
 import { InputError, assertRozoPaymentId, parseCoinbaseLink, type ParsedLink } from './ids';
+import {
+  BOUNCED_GUIDANCE,
+  FUNDS_SEEN_GUIDANCE,
+  REFUNDED_GUIDANCE,
+  bridgeState,
+  fundsSeen,
+  isBounced,
+  isBridgeOrder,
+  moneyDetected,
+  unsettledGuidance,
+  unsettledPayin,
+} from './order-state';
 import { SUPPORT, normalizeContactEmail } from './support';
 import { paymentOptions } from './payment-options';
 import { NOT_FOUND_MESSAGE, findMerchant, listMerchants, loadDirectory, resolveMerchant } from './merchants';
@@ -165,90 +177,6 @@ export function derivePayable(snap: ReturnType<typeof quoteSnapshot>, now: numbe
   if (exp === null) return { payable: false, code: 'EXPIRY_UNPARSABLE', reason: 'Coinbase expiry missing or unparsable.' };
   if (exp <= now) return { payable: false, code: 'LINK_NO_LONGER_PAYABLE', reason: 'This payment link has expired.' };
   return { payable: true, code: null, reason: null, expiryMs: exp };
-}
-
-export function moneyDetected(source: any, status: unknown): boolean {
-  const received = Number(source?.amountReceived ?? 0);
-  return Boolean(
-    (source?.txHash && String(source.txHash)) ||
-      (source?.confirmedAt && String(source.confirmedAt)) ||
-      (Number.isFinite(received) ? received > 0 : source?.amountReceived != null) ||
-      (typeof status === 'string' && status !== 'payment_unpaid' && !['payment_expired', 'payment_bounced', 'payment_refunded'].includes(status)),
-  );
-}
-
-/**
- * Money that reached an order without settling it: amountMismatch (under or over paid) or paymentHold (late, held, or
- * mixed coins), including on-chain BTC and ZEC custody and expired orders (2026-12-16: order 68ac4f84 read "expired
- * unfunded" here although the customer's BTC had arrived).
- */
-export function unsettledPayin(payment: any): { kind: 'underpaid' | 'overpaid' | 'late' | 'held'; expected: string | null; received: string | null; remaining: string | null; excess: string | null; currency: string | null; canTopUp: boolean } | null {
-  const m = payment?.amountMismatch;
-  const none = { expected: null, received: null, remaining: null, excess: null, currency: null, canTopUp: false };
-  if (m && typeof m === 'object' && (m.direction === 'underpay' || m.direction === 'overpay')) {
-    return {
-      kind: m.direction === 'underpay' ? 'underpaid' : 'overpaid',
-      expected: str(m.expectedAmount),
-      received: str(m.receivedAmount),
-      remaining: str(m.remainingAmount),
-      excess: str(m.excessAmount),
-      currency: str(m.currency),
-      canTopUp: m.direction === 'underpay' && m.canTopUp === true,
-    };
-  }
-  const h = payment?.paymentHold;
-  if (h && typeof h === 'object') return { kind: h.kind === 'late_payin' ? 'late' : 'held', ...none };
-  for (const b of [payment?.source?.btc, payment?.source?.zec]) {
-    const got = Number(b?.receivedSat ?? b?.receivedZat ?? 0);
-    if (got > 0 && ['underpaid', 'late_review', 'manual_review'].includes(b?.payinState)) return { kind: b.payinState === 'late_review' ? 'late' : 'held', ...none };
-  }
-  return null;
-}
-
-/**
- * Upstream ended the order after the payer's coins arrived without delivering it (for example a slightly short LTC
- * payment). The record can carry no source txHash or received amount, so the status alone decides (2026-12-22: such
- * an order read "Awaiting deposit" here, which invites a second payment).
- */
-function isBounced(status: unknown): boolean {
-  return status === 'payment_bounced';
-}
-
-export const BOUNCED_GUIDANCE =
-  'Your payment was received but this order could not be completed automatically. Do NOT pay again and do not create a new order for this bill. ' +
-  'It is being handled by the ROZO team. ' +
-  `If it is not resolved within 1 hour, contact ROZO support and quote the order id (rozoPaymentId): ${SUPPORT.email}, X ${SUPPORT.x}, Discord ${SUPPORT.discord}. ` +
-  'You may poll again in about 5 minutes.';
-
-/**
- * Intents `earlierPayment: { detected: true, chainId, chainName, confirming? }`: money was seen on an address of an
- * order that still reads payment_unpaid or payment_expired (still confirming, or on another chain or token).
- */
-export function fundsSeen(payment: any): boolean {
-  return payment?.earlierPayment?.detected === true;
-}
-
-export const FUNDS_SEEN_GUIDANCE =
-  'Funds were already seen for this order. Do NOT pay again and do not create a replacement order. ' +
-  `Contact ROZO support (${SUPPORT.email}) with the order id (rozoPaymentId).`;
-
-export const REFUNDED_GUIDANCE =
-  'This order was not completed and its payment was refunded. Do NOT pay again to its deposit address, and do not create a replacement order until the refund has arrived. ' +
-  `If it does not arrive, contact ROZO support (${SUPPORT.email}) with the order id (rozoPaymentId).`;
-
-const HANDLED = 'The money is not lost. The ROZO team handles it, usually within 24 hours. Do NOT pay again and do not create a new order for this bill.';
-
-export function unsettledGuidance(u: NonNullable<ReturnType<typeof unsettledPayin>>): string {
-  const unit = u.currency ?? '';
-  if (u.kind === 'underpaid') {
-    const facts = `Underpaid: received ${u.received} of ${u.expected} ${unit}, ${u.remaining} ${unit} missing.`;
-    return u.canTopUp
-      ? `${facts} While the order is open, sending exactly the missing amount to the same address, network and token completes it. Otherwise: ${HANDLED}`
-      : `${facts} Sending the difference now would not complete it automatically. ${HANDLED}`;
-  }
-  if (u.kind === 'overpaid') return `Overpaid: received ${u.received} of ${u.expected} ${unit}, ${u.excess} ${unit} extra. ${HANDLED}`;
-  if (u.kind === 'late') return `The payment arrived after the order's time limit. ${HANDLED}`;
-  return `The payment arrived and a person needs to check it. ${HANDLED}`;
 }
 
 function isOffered(offered: readonly { chainId: string; tokens: readonly string[] }[], chainId: string, token: string): boolean {
@@ -815,9 +743,11 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         if (url !== undefined) return await statusByLink(ctx.api, parseCoinbaseLink(url));
         const id = assertRozoPaymentId(rozoPaymentId);
         const payment = await ctx.api.getPayment(id);
+        // A bridge order pays a wallet, not an invoice: the bridge rules decide, and they never ask for a top-up.
+        const bridge = isBridgeOrder(payment) ? bridgeState(payment, now()) : null;
         let router: any = null;
         try {
-          router = await ctx.api.invoiceStatus(id);
+          if (!bridge) router = await ctx.api.invoiceStatus(id);
         } catch {
           router = null;
         }
@@ -833,6 +763,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         return ok({
           rozoPaymentId: id,
           status,
+          ...(bridge ? { state: bridge.state } : {}),
           moneyDetected: funded,
           coinbaseSettled: router ? Boolean(settled) : null,
           coinbaseStatus: str(router?.coinbase?.status),
@@ -851,10 +782,12 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             senderAddressMasked: mask(source.senderAddress),
           },
           // A bounced or refunded order is closed upstream, and funds already seen may cover the rest: never advertise a top-up then.
-          ...(unsettled ? { unsettledPayin: bounced || refunded || seen ? { ...unsettled, canTopUp: false } : unsettled } : {}),
+          ...(unsettled && !bridge ? { unsettledPayin: bounced || refunded || seen ? { ...unsettled, canTopUp: false } : unsettled } : {}),
           payout: { txHash: str(payment?.destination?.txHash, 200), confirmedAt: str(payment?.destination?.confirmedAt) },
           support: SUPPORT,
-          guidance: settled
+          guidance: bridge
+            ? bridge.guidance
+            : settled
             ? (unsettled
               ? 'Done: the Coinbase invoice is settled. Nothing more to send, although this order itself received a different amount.'
               : 'Done: the Coinbase invoice is settled.') + (seen ? ' Do NOT pay again.' : '')
