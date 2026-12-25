@@ -815,6 +815,9 @@ function nextActionView(o: any, nowMs: number, confirmed: Confirmed | null): Rec
       : memoMissing(na.payment) ? 'memo_missing'
       : amountsComplete(orderFields(o)) ? null
       : 'instruction_invalid');
+    // The text of this reason lets the user pay elsewhere, so an order that is not the confirmed one says that instead.
+    const other = reason === 'chain_not_offered_here' && confirmed ? confirmationReason(orderFields(o), o, confirmed) : null;
+    if (other) return { type: 'do_not_pay', reason: other };
     const checked = reason ? { reason } : paymentOf(na, o.total);
     if (!('payment' in checked)) return { type: 'do_not_pay', reason: checked.reason };
     if (!confirmed) return { type: 'do_not_pay', reason: 'confirmation_missing', pass: [...CONFIRMED_ARGS] };

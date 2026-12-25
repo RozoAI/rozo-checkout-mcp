@@ -1089,7 +1089,26 @@ describe('summaries never lead to a wrong payment', () => {
       { chainId: '1600', tokenSymbol: 'USDT' }, { chainId: '9133', tokenSymbol: 'ZEC', tokenAddress: '' }, { chainId: '9000' }, { chainId: '2' }, { chainId: 'base' }, { chainId: '' }, { chainId: ' 8453' },
     ]) {
       for (const memo of [{}, { memo: '12345678' }, { memo: '' }]) {
-        await refuse(payOrder({ ...p, ...memo }), 'chain_not_offered_here', /If you already sent a payment for this order, do not pay again; check the order on the page where it was created, or contact Rozo support.*Only if nothing was sent can the user pay it/);
+        const order = payOrder({ ...p, ...memo }), args = confirmedFor(order), elsewhere = /If you already sent a payment for this order, do not pay again; check the order on the page where it was created, or contact Rozo support.*Only if nothing was sent can the user pay it/;
+        const read = (confirmed: object) => call('gift_order_status', { order_id: b.orderId, ...confirmed }, fixed({ status: 200, json: order }).fn);
+        // Without the confirmed values, or with those of the order: the user is told where it is paid.
+        for (const values of [{}, ...(args.chainId === p.chainId ? [args] : [])]) {
+          const out = await read(values);
+          expect(out.payload.next_action).toEqual({ type: 'do_not_pay', reason: 'chain_not_offered_here' });
+          expect(out.summary).toMatch(elsewhere);
+        }
+        // Another order than the confirmed one is never sent to another page to be paid.
+        for (const other of [{ product_id: 'steam-usa' }, { total: '1' }, { chainId: '8453' }, { tokenSymbol: 'SOL' }]) {
+          const out = await read({ ...args, ...other });
+          expect(out.payload.next_action, JSON.stringify({ p, other })).toEqual({ type: 'do_not_pay', reason: 'not_as_confirmed' });
+          expect(out.summary).not.toMatch(/on the page where/);
+        }
+        const made = await call('gift_create_order', buy(b, 'key-00000001'), fixed({ status: 201, json: order }).fn);
+        expect(made.payload.next_action).toEqual({ type: 'do_not_pay', reason: 'not_as_confirmed' });
+        expect(made.raw).not.toMatch(/pay exactly|receiverAddress|pay_by|on the page where/);
+        const listed = await call('gift_list_orders', {}, fixed({ status: 200, json: { orders: [order] } }).fn);
+        expect(listed.payload.orders[0]).toMatchObject({ payment_status: 'not_refreshed', next_action: { type: 'read_order_status' } });
+        expect(listed.raw).not.toMatch(/pay exactly|receiverAddress|on the page where/);
       }
       expect((await status(payOrder(p))).raw).not.toMatch(/lnbc|qpzry9x8|GAAAA/i);
     }

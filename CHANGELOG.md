@@ -13,8 +13,8 @@ text change the patch version. "Hidden" tools are not registered on the public s
   total (SOL has no price to compare with: the user confirms that amount) and the payment window has more than two minutes left.
 - Gift order tools (hidden): `gift_list_orders` and a repeated `gift_create_order` never show an order as unpaid, expired or
   ready to claim; `gift_order_status` has the live state.
-- Gift order tools (hidden): a custom amount that is not the amount of a package is checked against range and step before a quote, and a quote or new order
-  answer that is not JSON is an unknown outcome with what to do next.
+- Gift order tools (hidden): a custom amount that is not the amount of a package is checked against range and step before a quote, and a successful
+  HTTP answer to a quote or new order that is not JSON is an unknown outcome with what to do next.
 - Gift order tools (hidden): clearer warnings for an order on a chain not offered here, an expired quote and a repeated create.
 - Gift order tools (hidden): a stablecoin amount to send may be above the order total by 10% plus 10, and now by no more than
   10% plus the total itself on an order below 10.
@@ -24,6 +24,8 @@ text change the patch version. "Hidden" tools are not registered on the public s
   or to an earlier quote.
 - Gift order tools (hidden): a custom amount is not quoted when the product detail fails the check of
   `gift_product_detail`.
+- Gift order tools (hidden): an order on a chain not offered here that is not the one the user confirmed is
+  `not_as_confirmed` instead of `chain_not_offered_here`.
 - Gift order tools (hidden): a payable quote whose total is not in USDC is `not_orderable`.
 - Gift order tools (hidden): a claim link is shown only on gift.rozo.ai.
 - Gift catalog tools (hidden): an otherwise complete product with a package id twice is `PRODUCT_INCOMPLETE`, the summary names the
