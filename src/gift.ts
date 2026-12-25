@@ -57,7 +57,11 @@ const CURSOR_HELP = 'cursor must be the next_cursor of the previous page, unchan
 const QUERY_RE = /^[\p{L}\p{N} ._'&-]*$/u;
 /** Chains the Router can take a gift payment from (all switches on). The product's purchase_schema says which are open.
  *  Checked in the handler only and never listed in a schema or message: some chain ids are kept out of tools/list. */
-const SOURCE_CHAINS: ReadonlySet<string> = new Set(['1', '56', '137', '900', '1500', '1600', '5042', '8453', '9133', '42161', '42220', '728126428', 'lightning']);
+const SOURCE_CHAINS: ReadonlySet<string> = new Set(['1', '56', '137', '900', '1500', '1600', '5042', '8453', '9133', '42161', '42220', '728126428']);
+/** Lightning is not offered here: an invoice carries its own amount and expiry, which this server does not decode. */
+const LIGHTNING_UNAVAILABLE =
+  'Paying gift cards over Lightning is not available through this connector yet; choose another supported coin or buy on the Rozo website. Nothing was sent.';
+const isLightning = (chainId: unknown): boolean => typeof chainId === 'string' && chainId.trim().toLowerCase() === 'lightning';
 const CHAIN_HELP = 'chainId must be one of the source chain ids listed in the purchase_schema of gift_product_detail.';
 const PRODUCT_ID_HELP = 'product_id must be 1 to 128 lowercase letters, digits, dashes and underscores, as returned by gift_catalog_search, for example "netflix-usa".';
 /** The Router's catalog cursor: a page offset as a string (purchase-api.ts openCatalogList). */
@@ -368,7 +372,7 @@ function money(m: any): string {
 }
 
 const CHAIN_NAMES: Record<string, string> = {
-  '1': 'Ethereum', '56': 'BNB Chain', '137': 'Polygon', '900': 'Solana', '1500': 'Stellar', '5042': 'Arc', '8453': 'Base', '42161': 'Arbitrum', lightning: 'Lightning',
+  '1': 'Ethereum', '56': 'BNB Chain', '137': 'Polygon', '900': 'Solana', '1500': 'Stellar', '5042': 'Arc', '8453': 'Base', '42161': 'Arbitrum',
 };
 
 function chainLabel(id: unknown): string {
@@ -407,9 +411,15 @@ const fields = (shapes: Record<string, Shape>) => (v: unknown): Record<string, a
 /** The Router's plain decimal: at most 30 integer digits and 18 decimals, no exponent, always a string. */
 const DECIMAL_RE = /^(?:0|[1-9]\d{0,29})(?:\.\d{1,18})?$/;
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
-const CHAIN_RE = /^(?:\d{1,12}|lightning)$/;
+const CHAIN_RE = /^\d{1,12}$/;
 const SYMBOL_RE = /^[A-Za-z0-9]{1,16}$/;
-const decimal = match(DECIMAL_RE), face = match(FACE_RE), time = match(ISO_RE), chain = match(CHAIN_RE), symbol = match(SYMBOL_RE);
+/** A UTC time that exists: Date.parse alone turns 2026-02-30 into March 2, so the calendar fields must survive a round trip. */
+const time: Shape = (v) => {
+  if (typeof v !== 'string' || !ISO_RE.test(v)) return undefined;
+  const ms = Date.parse(v);
+  return !Number.isNaN(ms) && new Date(ms).toISOString().slice(0, 19) === v.slice(0, 19) ? v : undefined;
+};
+const decimal = match(DECIMAL_RE), face = match(FACE_RE), chain = match(CHAIN_RE), symbol = match(SYMBOL_RE);
 const uuid = match(UUID_RE), productId = match(PRODUCT_RE), packageId = label(256);
 /** Reason codes are fixed words, for example quote_expired; digits are refused so nothing code-like passes. */
 const reasonCode = match(/^[a-z]+(?:_[a-z]+)*$/);
@@ -421,6 +431,11 @@ const amountsComplete = (x: any): boolean =>
   ['face', 'total', 'service_fee'].every((k) => x[k]) &&
   ['face', 'total', 'service_fee', 'network_fee', 'source_estimate'].every((k) => x[k] === undefined || (typeof x[k].amount === 'string' && typeof x[k].currency === 'string'));
 const sourceOf = fields({ chainId: chain, tokenSymbol: symbol });
+/** A complete pair or nothing: half a pair would mislead. */
+const pairOf: Shape = (v) => {
+  const p = sourceOf(v);
+  return p?.chainId && p.tokenSymbol ? p : undefined;
+};
 const rangeOf = fields({ min: face, max: face, step: face, currency: symbol });
 
 const CATALOG_ITEM = {
@@ -444,7 +459,7 @@ const detailView = fields({
       source: fields({
         type: typeWord, required: names, additionalProperties: oneOf(false),
         properties: fields({ chainId: fields({ type: typeWord, enum: list(chain) }), tokenSymbol: fields({ type: typeWord }) }),
-        'x-allowed-pairs': list(sourceOf),
+        'x-allowed-pairs': list(pairOf),
       }),
     }),
   }),
@@ -493,8 +508,7 @@ function errorView(json: any): Record<string, any> {
 }
 
 /**
- * A payment value exactly as the Router sent it, at any length (a Lightning
- * invoice has hundreds of characters). null when it is not a string, is empty
+ * A payment value exactly as the Router sent it, never cut. null when it is not a string, is empty
  * or would be altered by output cleaning: such a value is never shown.
  */
 function exact(v: unknown): string | null {
@@ -503,18 +517,19 @@ function exact(v: unknown): string | null {
 
 /** The payment fields this server understands. Any other one may matter for the payment, so its presence blocks it. */
 const PAYMENT_KEYS = new Set(['rozoPaymentId', 'chainId', 'tokenSymbol', 'tokenAddress', 'amount', 'receiverAddress', 'memo', 'decimals']);
-const LIGHTNING_RE = /^lnbc\d{1,12}[munp]?1[02-9ac-hj-np-z]{50,2000}$/;
+/** A Lightning instruction, by its chain or by an invoice as the destination. */
+const paysLightning = (p: any): boolean => isLightning(p?.chainId) || (typeof p?.receiverAddress === 'string' && /^\s*(?:lightning:|ln(?:bc|tb|bcrt)\d)/i.test(p.receiverAddress));
 
 /** The validated payment instruction, or null when any part of it is missing, unknown or not exact. */
 function paymentOf(na: any): Record<string, unknown> | null {
   const p = na?.payment;
-  if (!p || typeof p !== 'object' || Array.isArray(p) || time(na.pay_by) === undefined || Number.isNaN(Date.parse(na.pay_by))) return null;
+  if (!p || typeof p !== 'object' || Array.isArray(p) || time(na.pay_by) === undefined) return null;
   if (Object.keys(p).some((k) => !PAYMENT_KEYS.has(k))) return null;
   // A JSON number may already have lost digits in parsing, so only a decimal string is an exact amount.
   if (decimal(p.amount) === undefined || !/[1-9]/.test(p.amount)) return null;
   if (chain(p.chainId) === undefined || symbol(p.tokenSymbol) === undefined) return null;
   if (exact(p.rozoPaymentId) === null || exact(p.receiverAddress) === null) return null;
-  if (p.chainId === 'lightning' ? !LIGHTNING_RE.test(p.receiverAddress) : p.receiverAddress.length > 128) return null;
+  if (p.receiverAddress.length > 128) return null;
   // The Router always sends tokenAddress; it is empty for some native coins.
   if (p.tokenAddress !== '' && exact(p.tokenAddress) === null) return null;
   // By presence, not truthiness: the memo "0" is a memo.
@@ -537,14 +552,14 @@ function notPayable(o: any): string | null {
 /**
  * next_action as shown to the agent. The only place a payment instruction can
  * pass: the order awaits payment, none was detected, pay_by is still ahead of
- * nowMs, and every field is valid.
+ * nowMs, it is not on Lightning, and every field is valid.
  * Otherwise a `pay` action becomes { type: "do_not_pay", reason } with no
  * payable field, in the structured result as well as in the summary.
  */
 function nextActionView(o: any, nowMs: number): Record<string, unknown> | undefined {
   const na = o.next_action;
   if (na?.type === 'pay') {
-    const reason = notPayable(o) ?? (time(na.pay_by) !== undefined && Date.parse(na.pay_by) <= nowMs ? 'expired' : null);
+    const reason = notPayable(o) ?? (time(na.pay_by) !== undefined && Date.parse(na.pay_by) <= nowMs ? 'expired' : paysLightning(na.payment) ? 'lightning_not_shown_here' : null);
     const payment = reason || !amountsComplete(orderFields(o)) ? null : paymentOf(na);
     return payment ? { type: 'pay', payment, pay_by: na.pay_by } : { type: 'do_not_pay', reason: reason ?? 'instruction_invalid' };
   }
@@ -587,14 +602,11 @@ const DO_NOT_PAY: Record<string, string> = {
   payment_received: 'Next: do NOT pay. A payment for this order was already received; check again later with gift_order_status.',
   under_review: `Next: do NOT pay. This order needs manual review; contact Rozo support (${SUPPORT.email}) with the order_id.`,
   expired: `Next: do NOT pay. The payment window of this order has passed. If nothing was sent, get a new quote with gift_quote; if a payment was sent, contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  lightning_not_shown_here:
+    'Next: do NOT pay from here. This order is paid over Lightning, which this connector does not show. The user can pay it on the page where they created the order; check gift_order_status afterwards.',
   not_awaiting_payment: `Next: do NOT pay. This order is not waiting for a payment. Check gift_order_status again; ${ASK_SUPPORT}`,
   instruction_invalid: `Next: do NOT pay. The payment instruction is incomplete or cannot be shown exactly here. Check gift_order_status again; ${ASK_SUPPORT}`,
 };
-
-/** The invoice expiry is not decoded here: the wallet reads it and refuses an expired invoice. */
-const LIGHTNING_EXPIRY =
-  'This Lightning invoice has its own expiry, which the wallet enforces and which may be earlier than the time above: an expired invoice cannot be paid. ' +
-  'If the wallet refuses it as expired, check gift_order_status first; do not simply request a new order.';
 
 function nextActionText(na: any): string {
   const type = na?.type;
@@ -605,8 +617,7 @@ function nextActionText(na: any): string {
       `Next: pay exactly ${p.amount} ${p.tokenSymbol} on ${chainLabel(p.chainId)}${p.tokenAddress ? ` (token ${p.tokenAddress})` : ''} ` +
       `to ${p.receiverAddress}${p.memo !== undefined ? ` with memo ${p.memo}` : ''} by ${na.pay_by}, once, from the user's own wallet. ` +
       `${p.amount} ${p.tokenSymbol} is the full amount to send (fees included; total above is only what the order settles): get the user's confirmation of this amount before they pay. ` +
-      'Use only this server-returned instruction.' +
-      (p.chainId === 'lightning' ? ` ${LIGHTNING_EXPIRY}` : '')
+      'Use only this server-returned instruction.'
     );
   }
   if (type === 'open_owner_claim_page') {
@@ -814,7 +825,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         face_amount: arg(20, 'face_amount must be a decimal string such as "25" or "25.50", not a number.')
           .optional()
           .describe('Custom card value in the card currency, as a decimal string with at most 2 decimals, for example "25" or "25.50". Only when gift_product_detail shows a range (min, max, step). Send instead of package_id.'),
-        chainId: z.union([z.string().regex(CHAIN_RE, argError(CHAIN_HELP)), z.number().int()], argError(CHAIN_HELP)).describe('Source chain id as listed in purchase_schema, for example "8453" (Base) or "1500" (Stellar).'),
+        chainId: z.union([z.string().refine((v) => isLightning(v) || CHAIN_RE.test(v), argError(CHAIN_HELP)), z.number().int()], argError(CHAIN_HELP)).describe('Source chain id as listed in purchase_schema, for example "8453" (Base) or "1500" (Stellar).'),
         tokenSymbol: arg(16).regex(SYMBOL_RE, argError('tokenSymbol must be 1 to 16 letters and digits, for example "USDC".')).describe('Source token, for example "USDC".'),
       },
       annotations: { title: 'Quote a gift card', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -827,6 +838,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       // Exactly one by presence; an empty string counts as sent and is then an invalid value.
       if ((package_id === undefined) === (face_amount === undefined)) return fail('BAD_VALUE', INPUT_REASONS.send_exactly_one!);
       const pkg = package_id?.trim();
+      if (isLightning(chainId)) return fail('BAD_VALUE', LIGHTNING_UNAVAILABLE);
       if (!SOURCE_CHAINS.has(String(chainId))) return fail('BAD_VALUE', CHAIN_HELP);
       if (pkg !== undefined && /[\p{Cc}\p{Cf}]/u.test(pkg)) return fail('BAD_VALUE', 'package_id must be exactly as returned by gift_product_detail.');
       if (pkg === '') return fail('BAD_VALUE', 'package_id must not be empty; use a package_id from gift_product_detail.');

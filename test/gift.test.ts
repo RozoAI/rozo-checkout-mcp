@@ -27,7 +27,7 @@ const schemaFor = (id: string, pkgs: string[]) => ({
   properties: {
     product_id: { const: id },
     package_id: { type: 'string', enum: pkgs },
-    source: { type: 'object', required: ['chainId', 'tokenSymbol'], properties: { chainId: { type: 'string', enum: ['1', '56', '137', '900', '1500', '5042', '8453', '42161', 'lightning'] }, tokenSymbol: { type: 'string' } }, 'x-allowed-pairs': [{ chainId: '8453', tokenSymbol: 'USDC' }, { chainId: '1500', tokenSymbol: 'USDC' }] },
+    source: { type: 'object', required: ['chainId', 'tokenSymbol'], properties: { chainId: { type: 'string', enum: ['1', '56', '137', '900', '1500', '5042', '8453', '42161'] }, tokenSymbol: { type: 'string' } }, 'x-allowed-pairs': [{ chainId: '8453', tokenSymbol: 'USDC' }, { chainId: '1500', tokenSymbol: 'USDC' }] },
   },
 });
 
@@ -412,7 +412,7 @@ describe('errors', () => {
     ['gift_list_orders', {}, 401, { error: 'UNAUTHENTICATED' }, {}],
     ['gift_order_status', { order_id: BRANDS[0]!.orderId }, 404, { error: 'NOT_FOUND' }, {}],
     ['gift_quote', { ...QUOTE_ARGS }, 422, { error: 'INPUT_REQUIRED', fields: ['package_id'], allowed: { package_id: ['netflix-usa<&>30', 'netflix-usa<&>60'] } }, { fields: ['package_id'], allowed: { package_id: ['netflix-usa<&>30', 'netflix-usa<&>60'] } }],
-    ['gift_quote', { ...QUOTE_ARGS, tokenSymbol: 'DOGE' }, 422, { error: 'UNSUPPORTED_SOURCE', fields: ['source'], allowed: { '8453': ['USDC'], lightning: ['BTC'] } }, { fields: ['source'], allowed: { '8453': ['USDC'], lightning: ['BTC'] } }],
+    ['gift_quote', { ...QUOTE_ARGS, tokenSymbol: 'DOGE' }, 422, { error: 'UNSUPPORTED_SOURCE', fields: ['source'], allowed: { '8453': ['USDC'], lightning: ['BTC'] } }, { fields: ['source'], allowed: { '8453': ['USDC'] } }],
     ['gift_create_order', ORDER_ARGS, 409, { error: 'IDEMPOTENCY_CONFLICT' }, { idempotency_key: 'same-key-0001' }],
     ['gift_create_order', ORDER_ARGS, 409, { error: 'QUOTE_ALREADY_ORDERED' }, {}],
     ['gift_create_order', ORDER_ARGS, 409, { error: 'REQUOTE_REQUIRED', reason: 'quote_expired' }, { reason: 'quote_expired' }],
@@ -835,21 +835,6 @@ describe('summaries never lead to a wrong payment', () => {
   const status = async (order: unknown) => call('gift_order_status', { order_id: b.orderId }, fixed({ status: 200, json: order }).fn);
   const INVOICE = 'lnbc310u1' + 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'.repeat(20); // synthetic, 649 chars
 
-  it('shows a long Lightning invoice complete, in every tool that summarizes an order', async () => {
-    const order = payOrder({ chainId: 'lightning', tokenSymbol: 'BTC', tokenAddress: '', amount: '0.00031', receiverAddress: INVOICE });
-    const outs = [
-      await status(order),
-      await call('gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }, fixed({ status: 201, json: order }).fn),
-      await call('gift_list_orders', {}, fixed({ status: 200, json: { orders: [order] } }).fn),
-    ];
-    for (const out of outs) {
-      expect(out.summary).toContain(`pay exactly 0.00031 BTC on Lightning (chainId lightning) to ${INVOICE} by `);
-      expect(out.summary).toMatch(/invoice has its own expiry, which the wallet enforces.*cannot be paid.*check gift_order_status first; do not simply request a new order/);
-    }
-    expect((await status(unpaid(b))).summary).not.toContain('Lightning invoice');
-    expect(outs[0]!.payload.next_action.payment.receiverAddress).toBe(INVOICE);
-  });
-
   it('shows a long memo complete', async () => {
     const memo = 'm'.repeat(200);
     expect((await status(payOrder({ memo }))).summary).toContain(` with memo ${memo} by `);
@@ -896,11 +881,57 @@ describe('summaries never lead to a wrong payment', () => {
     // Destination, chain and token.
     { receiverAddress: AK }, { receiverAddress: `UQ${AC}xyz` }, { receiverAddress: '' }, { receiverAddress: undefined }, { receiverAddress: 'x'.repeat(129) }, { tokenAddress: AK }, { tokenAddress: `x${GB}` }, { tokenAddress: undefined },
     { chainId: 8453 }, { chainId: 'base' }, { tokenSymbol: 'US DC' }, { rozoPaymentId: undefined }, { decimals: '6' },
-    { chainId: 'lightning', tokenSymbol: 'BTC', tokenAddress: '', receiverAddress: 'lnbc1short' },
     // A field this server does not know may matter for the payment.
     { receiverAddressContract: 'C1', receiverMemoContract: 'memo_1' }, { stellarWallet: true }, { comment: 'x' },
   ] as Record<string, unknown>[])('an invalid payment field shows no instruction: %j', async (p) => {
     await refuse(payOrder(p), 'instruction_invalid', /incomplete or cannot be shown exactly/);
+  });
+
+  it('a Lightning order opened elsewhere shows no invoice, on create, status and list', async () => {
+    const ln = { chainId: 'lightning', tokenSymbol: 'BTC', tokenAddress: '', amount: '0.00031', receiverAddress: INVOICE };
+    // Also when only the chain or only the destination says Lightning.
+    for (const p of [ln, { ...ln, chainId: 'Lightning' }, { ...ln, receiverAddress: 'x' }, { receiverAddress: INVOICE }, { receiverAddress: `lightning:${INVOICE.toUpperCase()}` }]) {
+      await refuse(payOrder(p), 'lightning_not_shown_here', /pay it on the page where they created the order/);
+      expect((await status(payOrder(p))).raw).not.toMatch(/lnbc|qpzry9x8/i);
+    }
+    // The state of the order still comes first.
+    await refuse(payOrder(ln, { payment_detected: true }), 'payment_detected', /Do NOT pay again/);
+  });
+
+  it('Lightning is refused before any request and is not listed as a source', async () => {
+    const { fn, calls } = router();
+    for (const chainId of ['lightning', 'Lightning', ' LIGHTNING ']) {
+      const out = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId, tokenSymbol: 'BTC' }, fn);
+      expect(out.payload.error.code).toBe('BAD_VALUE');
+      expect(out.summary).toMatch(/over Lightning is not available through this connector yet; choose another supported coin or buy on the Rozo website/);
+    }
+    // gift_create_order has no source argument at all.
+    const res = await handleMcp(mcpRequest('tools/call', { name: 'gift_create_order', arguments: { quote_id: b.quoteId, idempotency_key: 'key-00000001', chainId: 'lightning' } }, HDR), fn, ON);
+    expect(((await res.json()) as any).result.isError).toBe(true);
+    expect(calls).toHaveLength(0);
+    expect(JSON.stringify((await list(ON, fn)).filter((t) => String(t.name).startsWith('gift_')))).not.toMatch(/lightning/i);
+    const raw = detail(b) as any;
+    raw.purchase_schema.properties.source.properties.chainId.enum.push('lightning');
+    raw.purchase_schema.properties.source['x-allowed-pairs'].push({ chainId: 'lightning', tokenSymbol: 'BTC' });
+    const shownDetail = await call('gift_product_detail', { product_id: b.product_id }, fixed({ status: 200, json: raw }).fn);
+    expect(shownDetail.raw).not.toMatch(/lightning/i);
+    // A pair without a chain would be meaningless, so the whole pair goes.
+    expect(shownDetail.payload).toEqual(detail(b));
+    const quoted = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' }, fixed({ status: 200, json: { ...quote(b), source: { chainId: 'lightning', tokenSymbol: 'BTC' } } }).fn);
+    expect(quoted.payload).toMatchObject({ status: 'not_orderable', quote_id: null });
+  });
+
+  it('a date that does not exist is not a time, for pay_by and expires_at', async () => {
+    const q = (expires_at: string) => call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' }, fixed({ status: 200, json: { ...quote(b), expires_at } }).fn);
+    const o = (pay_by: string) => ({ ...unpaid(b), next_action: { ...unpaid(b).next_action, pay_by } });
+    for (const t of ['2027-02-30T10:00:00Z', '2027-02-29T10:00:00.000Z', '2027-04-31T10:00:00Z', '2027-01-01T24:00:00Z', '2027-13-01T10:00:00Z', '2027-01-01T10:60:00Z', '2027-01-01T10:00:00+09:00', '2027-01-01']) {
+      expect((await q(t)).payload, t).toMatchObject({ status: 'not_orderable', reason: 'expires_at_invalid', quote_id: null });
+      await refuse(o(t), 'instruction_invalid', /incomplete/);
+    }
+    for (const t of ['2028-02-29T10:00:00Z', '2027-01-01T10:00:00.5Z', '2026-12-31T23:59:59.999Z']) {
+      expect((await q(t)).payload, t).toMatchObject({ status: 'payable', expires_at: t });
+      expect((await status(o(t))).payload.next_action, t).toMatchObject({ type: 'pay', pay_by: t });
+    }
   });
 
   it('a missing payment or an invalid pay_by shows no instruction', async () => {

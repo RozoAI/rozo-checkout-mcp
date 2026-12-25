@@ -203,8 +203,8 @@ and the server instructions do not mention them. The Router API has its own swit
 - A quote or order amount (face, total, fees, estimate) is shown complete or not at all. A payable quote with an
   amount that is not exact, or with a missing, invalid or past `expires_at`, becomes `status: "not_orderable"`
   without a `quote_id`.
-- A Lightning invoice has its own expiry, which the wallet enforces and this server does not decode. If the wallet
-  refuses the invoice as expired, check `gift_order_status` before anything else.
+- Not covered: Lightning. An invoice carries its own amount and expiry, which this server does not decode, so
+  `gift_quote` refuses it and an order opened with it elsewhere shows `do_not_pay` (`lightning_not_shown_here`).
 - Every tool refuses unknown arguments. It also refuses a call whose arguments contain a credential (`gb_live_`, `ac_live_` or `ac_test_` + 43
   characters anywhere, `ak_` + at least 20 at the start of a word) before any request
   (`CREDENTIAL_IN_ARGUMENT`), and asks the user to revoke that credential and create a new one.
