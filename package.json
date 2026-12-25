@@ -1,6 +1,6 @@
 {
   "name": "rozo-checkout-mcp",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "private": true,
   "description": "Pay OpenRouter and Coinbase payment links with USDC, USDT, ETH, BNB, POL, SOL, TRX, BTC Lightning, or LTC, DOGE and BCH (Beta). Non-custodial remote MCP server (Cloudflare Worker).",
   "type": "module",

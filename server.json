@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.RozoAI/checkout",
   "title": "Rozo Checkout",
-  "description": "Pay OpenRouter and other AI services with crypto. Bridge USDC Base <-> Stellar. Find gift cards.",
-  "version": "0.9.0",
+  "description": "Pay OpenRouter and other AI services with crypto. Bridge USDC Base <-> Stellar. Buy gift cards.",
+  "version": "0.10.0",
   "websiteUrl": "https://checkout.rozo.ai",
   "repository": {
     "url": "https://github.com/RozoAI/rozo-checkout-mcp",

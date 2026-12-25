@@ -20,7 +20,7 @@ this server does not create those orders (`supported_coins` lists them under `we
 
 This server can also bridge USDC between Base and Stellar, both directions, up to 10,000 USDC per order: see [Bridge](#bridge-beta).
 
-It can also search the Rozo gift card catalog (read only, with a buyer token): see
+It can also search the Rozo gift card catalog and order gift cards, with a buyer token: see
 [Gift cards](#gift-cards-in-chat-and-mcp).
 
 ### TRON and TON
@@ -179,7 +179,8 @@ compromised-address list, and at least 10 minutes must remain on the order, the 
 native coin, the price lock (`quoteExpiresAt`). Native coins are also checked against the invoice's
 `supportedSources` and the USD limits before any order is created.
 
-Upstream endpoints (identical request shapes to the CLI, all keyless; the gift card endpoints and their buyer token are in the next section):
+Upstream endpoints (identical request shapes to the CLI, all keyless; the gift card tools instead send the buyer token, see the next
+section, to `/v1/catalog`, `/v1/quotes` and `/v1/orders` of the same host):
 
 - `POST https://apiserver.mpprouter.dev/v1/services/rozo-agent-api/quote-invoice`
 - `POST https://apiserver.mpprouter.dev/v1/services/rozo-agent-api/create-invoice`
@@ -191,7 +192,7 @@ Upstream endpoints (identical request shapes to the CLI, all keyless; the gift c
 
 Buyers can check regional availability of gift cards, for example Netflix or OpenAI/ChatGPT in the US, in [Rozo chat](https://rozo.ai/chat). The order determines the supported payment assets.
 
-The two catalog tools, `gift_catalog_search` and `gift_product_detail`, are on this server since 0.9.0. Both are read only. Buying is not available through this server yet; the user buys on the Rozo website.
+The two catalog tools, `gift_catalog_search` and `gift_product_detail`, are on this server since 0.9.0. Both are read only. The four order tools are on since 0.10.0.
 
 To use them:
 
@@ -210,15 +211,25 @@ on that page. Signing out of rozo.ai does not stop it, and neither does signing 
 are set, `X-Rozo-Gift-Buyer-Token` is the one used. The server sends the token only to `https://apiserver.mpprouter.dev`
 and does not store or log it.
 
-In all there are six gift tools. They use the MPP Router gift purchase API, behind two Worker variables (`true` or `1` is on):
+Buying:
+
+- A quote, then an order, then the user pays once from their own wallet. A payable quote reserves a real supplier invoice, so
+  the agent asks for one only after the user has chosen the product, the amount and the payment coin.
+- Payable with USDC or USDT on Ethereum, BNB Chain, Polygon and Arbitrum; USDC on Base; USDC, USDT or SOL on Solana, as far
+  as the product's purchase schema allows. Stellar, TON, TRON, Lightning and native ETH, BNB and POL are not offered for
+  gift cards here. A user with USDC on Stellar can first [bridge](#bridge-beta) it to their own Base wallet.
+- Limits apply per buyer and per day.
+- A payment that is too low, too high, late or in the wrong asset is handled manually by support: hi@rozo.ai (see
+  [Support](#support)). This server makes no automatic refund.
+- The agent never receives the card code: the buyer claims it on https://gift.rozo.ai with their Passkey.
+
+The six gift tools use the MPP Router gift purchase API, behind two Worker variables (`true` or `1` is on):
 
 - `EXPOSE_GIFT_TOOLS` registers `gift_catalog_search` and `gift_product_detail`, which only read the catalog.
 - `EXPOSE_GIFT_ORDER_TOOLS` also registers `gift_quote`, `gift_create_order`, `gift_order_status` and
   `gift_list_orders`. It has no effect unless `EXPOSE_GIFT_TOOLS` is on.
 
-`wrangler.toml` sets only `EXPOSE_GIFT_TOOLS`, so `tools/list` shows the two catalog tools and not the other four, and the
-server instructions do not mention those. Changing either variable is a manual, owner-approved deploy, with its own
-approval for the order tools.
+`wrangler.toml` sets both, so `tools/list` shows all six tools. Changing either variable is a manual, owner-approved deploy.
 
 | Tool | Input | What it does |
 | --- | --- | --- |
@@ -232,11 +243,6 @@ approval for the order tools.
 The tool answers are the source of truth for error codes, reasons and what to do next. In particular, follow the answer
 when an outcome is unknown: do not pay, and do not start another purchase.
 
-The rest of this section is about the four order tools, which are not on this server yet. They need the same token.
-
-**Payment coins.** USDC and USDT on Ethereum, BNB Chain, Polygon and Arbitrum; USDC on Base; USDC, USDT and SOL on
-Solana. The product's purchase schema says which of them are open for it.
-
 **Before a payment instruction is shown**, `gift_create_order` and `gift_order_status` check that:
 
 - the order still awaits payment and its payment window has more than two minutes left;
@@ -248,12 +254,6 @@ Solana. The product's purchase schema says which of them are open for it.
 
 These checks do not catch every wrong amount, so the user confirms the exact amount before sending it. The user pays
 from their own wallet; this server cannot move funds.
-
-**Limits.** The Router limits quotes and orders; an answer that refuses for a limit says so.
-
-**Claiming.** No tool claims or shows a card code. The buyer claims the card on https://gift.rozo.ai with their Passkey.
-
-**Support.** See [Support](#support).
 
 ### Bridge (beta)
 

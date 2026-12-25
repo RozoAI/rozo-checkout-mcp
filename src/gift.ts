@@ -73,8 +73,8 @@ const stables = (c: { usdc: string; usdt?: string }, decimals: number): Record<s
  * Everything a gift can be paid with here: per chain, each token with its one
  * accepted address and its decimals. The one table for both directions: gift_quote accepts only
  * these pairs, and an instruction that matches no row is not shown. The
- * product's purchase_schema says which are open. Never listed whole in a
- * schema or message.
+ * product's purchase_schema says which are open. Listed whole only in the terms
+ * (PAYABLE_WITH), never in a schema or a refusal.
  *
  * Contracts: BRIDGE_CHAINS (bridge.ts), the canonical table of this repo. SOL:
  * the Router's gift orders name it "native" (purchase-api.ts solanaDecimals).
@@ -287,6 +287,16 @@ function fail(code: string, message: string, extra: Record<string, unknown> = {}
   return result(`${code}: ${message}`, { error: { code, message }, ...extra }, true);
 }
 
+const orList = (xs: string[]): string => (xs.length > 1 ? `${xs.slice(0, -1).join(', ')} or ${xs.at(-1)}` : xs.join(''));
+/** Every pair of OFFERED in words, chain by chain. */
+const PAYABLE_WITH = [...OFFERED.values()].map((c) => `${orList(Object.keys(c.tokens))} on ${c.name}`).join('; ');
+const CLAIM_BY_BUYER = 'The agent never receives the card code: the buyer claims it on https://gift.rozo.ai with their Passkey.';
+const MANUAL_HANDLING = `A payment that is too low, too high, late or in the wrong asset is handled manually by support (${SUPPORT.email}); this server makes no automatic refund.`;
+/** The public terms of buying, for the server instructions. withBridge: the bridge tools are registered too. */
+export const giftOrderTerms = (withBridge: boolean): string =>
+  `Payable with at most: ${PAYABLE_WITH}; the product's purchase_schema says which are open. Stellar, TON, TRON, Lightning and native ETH, BNB and POL are not offered for gift cards here. ` +
+  (withBridge ? 'A user with USDC on Stellar can first bridge it to their own Base wallet with the bridge tools, and quote the gift card after it has arrived. ' : '') +
+  `Limits apply per buyer and per day. ${MANUAL_HANDLING} ${CLAIM_BY_BUYER} `;
 /** Where the user creates and revokes the buyer credential. */
 const CONNECT_AGENT_URL = 'https://rozo.ai/connect-agent';
 /** How to connect, for the server instructions. */
@@ -1322,6 +1332,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'Price one package, or one custom face_amount, for one payment source (chainId and tokenSymbol, see the product purchase_schema). Needs the buyer credential on the MCP connection. ' +
         'Each payable quote reserves a real supplier invoice and counts toward daily limits: request exactly one quote, only after the user has chosen the product, amount and payment source. ' +
         'Never quote speculatively or to compare prices; browse with gift_product_detail. ' +
+        `Payable with at most: ${PAYABLE_WITH}. ` +
         'status "payable" returns a quote_id that can be ordered before expires_at, after the user confirms the amounts. ' +
         'status "indicative" is a price estimate only and cannot be ordered. Nothing is paid by this call.',
       inputSchema: ORDER_SHAPES.gift_quote,
@@ -1374,7 +1385,8 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'idempotency_key is required: generate one new UUID per purchase confirmation and reuse exactly the same key (and quote_id) on any retry of that confirmation; ' +
         'never retry with a different key. product_id, total, chainId and tokenSymbol repeat what the user confirmed; an order that differs is not shown for payment. ' +
         'If the outcome is unknown, do not pay and do not start another purchase: repeat this same call or check gift_list_orders. The result holds the payment instruction (next_action.payment); a next_action of type do_not_pay means the order must not be paid. If it is still wait, the instruction comes later from gift_order_status, called with the same product_id, total, chainId and tokenSymbol. The user pays it once from their own wallet. ' +
-        'The card code is never returned here; when ready, only the original buyer claims it on the owner claim page with their Passkey.',
+        'The card code is never returned here; when ready, only the original buyer claims it on the owner claim page with their Passkey. ' +
+        MANUAL_HANDLING,
       inputSchema: ORDER_SHAPES.gift_create_order,
       annotations: { title: 'Order a gift card', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },

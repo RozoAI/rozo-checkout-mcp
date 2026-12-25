@@ -18,5 +18,7 @@ directory = "./public"
 [vars]
 EXPOSE_BRIDGE_TOOLS = "true"
 BRIDGE_MAX_ORDER_USD = "10000" # per order, on the amount the user pays, fee included
-# Gift card catalog, read only (README "Gift cards in chat and MCP"). To close it: remove the line and deploy.
+# Gift cards (README "Gift cards in chat and MCP"): the read-only catalog, and the quote and order tools. To close the
+# order tools: remove the second line and deploy. The Router has its own switch, which is what stops purchases.
 EXPOSE_GIFT_TOOLS = "true"
+EXPOSE_GIFT_ORDER_TOOLS = "true"
