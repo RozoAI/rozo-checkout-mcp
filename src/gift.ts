@@ -131,7 +131,7 @@ export function giftCredentialFromRequest(request: Request): GiftCredential {
     const v = dedicated.trim().replace(/^Bearer\s+/i, '');
     return TOKEN_RE.test(v) ? { state: 'ok', value: v } : { state: 'malformed' };
   }
-  const m = /^Bearer\s+(\S+)\s*$/i.exec(request.headers.get('authorization') ?? '');
+  const m = /^Bearer\s+(\S.*?)\s*$/i.exec(request.headers.get('authorization') ?? '');
   const token = m?.[1] ?? '';
   if (!token.startsWith('gb_')) return { state: 'missing' };
   return TOKEN_RE.test(token) ? { state: 'ok', value: token } : { state: 'malformed' };
@@ -355,7 +355,8 @@ const INPUT_REASONS: Record<string, string> = {
 function errorMessage(kind: Kind, code: string, info: Record<string, any>, help: string): string {
   const reason: string = info.reason ?? '';
   if (code === 'UNAUTHENTICATED') return ERROR_MESSAGES.UNAUTHENTICATED + (kind === 'create' ? CREATE_UNAUTHENTICATED : '') + help;
-  if (code === 'REQUOTE_REQUIRED' && reason === 'quote_not_payable') return ERROR_MESSAGES.REQUOTE_REQUIRED + CHECK_ORDERS_FIRST;
+  // Not in the catalog-only setup, where the order tools it names do not exist.
+  if (code === 'REQUOTE_REQUIRED' && reason === 'quote_not_payable' && help !== CATALOG_CREDENTIAL_REQUIRED) return ERROR_MESSAGES.REQUOTE_REQUIRED + CHECK_ORDERS_FIRST;
   if (code === 'PURCHASE_PAUSED' && reason === DELEGATION_CLOSED) return DELEGATION_CLOSED_MESSAGE;
   if (code === 'INPUT_REQUIRED') {
     if (Object.hasOwn(INPUT_REASONS, reason)) return INPUT_REASONS[reason]!;
@@ -620,7 +621,8 @@ function hasPurchaseDetails(raw: any, d: Record<string, any>): boolean {
   const ids: string[] = d.packages.map((p: any) => p.package_id);
   const listed = props.package_id?.enum;
   if (listed?.length !== ids.length || rawProps.package_id.enum.length !== ids.length) return false;
-  if (!ids.every((id) => listed.includes(id)) || !d.packages.every((p: any) => hundredths(p.face_amount))) return false;
+  // Same length, no id twice and every id listed: the two sets are equal.
+  if (new Set(ids).size !== ids.length || !ids.every((id) => listed.includes(id)) || !d.packages.every((p: any) => hundredths(p.face_amount))) return false;
   const r = d.range, f = props.face_amount;
   const rangeMatches =
     raw.range === undefined ? rawProps.face_amount === undefined
@@ -657,13 +659,14 @@ function differs(raw: any, asked: QuoteChoice): boolean {
  */
 function quoteView(raw: unknown, nowMs: number, asked: QuoteChoice): Record<string, any> | undefined {
   const q = quoteFields(raw);
-  if (q && differs(raw, asked)) return { status: 'not_orderable', reason: 'quote_mismatch', quote_id: null };
   // Neither payable nor indicative: an unreadable answer, and an invoice may have been reserved.
   if (!q?.status) return undefined;
+  if (differs(raw, asked)) return { status: 'not_orderable', reason: 'quote_mismatch', quote_id: null };
   if (q.status !== 'payable') return { ...q, quote_id: null };
   const complete = q.quote_id && q.source?.chainId && q.source.tokenSymbol && q.supplier && amountsComplete(q);
   const expires = typeof q.expires_at === 'string' ? Date.parse(q.expires_at) : NaN;
-  const reason = !complete ? 'amount_not_exact' : Number.isNaN(expires) ? 'expires_at_invalid' : expires <= nowMs ? 'expired' : null;
+  // gift_create_order gets the confirmed total as a number only, and an order total is in USDC: so is the quote's.
+  const reason = !complete ? 'amount_not_exact' : q.total?.currency !== 'USDC' ? 'total_not_usdc' : Number.isNaN(expires) ? 'expires_at_invalid' : expires <= nowMs ? 'expired' : null;
   return reason ? { ...q, status: 'not_orderable', reason, quote_id: null } : q;
 }
 /** Every order field except next_action, which has its own rules (see orderView). */
@@ -734,20 +737,23 @@ function atto(v: unknown): bigint | null {
   return BigInt(whole + frac.padEnd(18, '0'));
 }
 /**
- * How far a stablecoin amount may be above the order total: this percentage plus this many whole tokens. An engineering
- * guard, not a Router rule: far above any real network and bridge fee, far below a wrong unit or a misplaced decimal point.
+ * How far a stablecoin amount may be above the order total: this percentage, plus this many whole tokens but never more than
+ * the total itself. An engineering guard, not a Router rule. It is above any network and bridge fee known here (at most 0.10
+ * plus a fraction of a percent) and bounds the amount to 2.1 times a total up to 10, and to 10% plus 10 above a larger one.
  */
 const PAY_MAX_EXTRA_PERCENT = 10n;
 const PAY_MAX_EXTRA_FLAT = 10n;
 /**
  * Whether the amount to send can belong to the order. The Router prices a stablecoin 1:1 and adds the network and
  * bridge fee on the paying side, so the amount is the order total or somewhat more, up to
- * PAY_MAX_EXTRA_PERCENT and PAY_MAX_EXTRA_FLAT on top. SOL has no stated price to compare with; the user confirms that amount.
+ * PAY_MAX_EXTRA_PERCENT and min(PAY_MAX_EXTRA_FLAT, total) on top. SOL has no stated price to compare with; the user confirms that amount.
  */
 function amountFitsTotal(row: OfferedToken, amount: unknown, total: any): boolean {
   if (row.address === NATIVE) return true;
   const send = atto(amount), settles = total?.currency === 'USDC' ? atto(total.amount) : null;
-  return send !== null && settles !== null && send >= settles && send <= settles + (settles * PAY_MAX_EXTRA_PERCENT) / 100n + PAY_MAX_EXTRA_FLAT * 10n ** 18n;
+  if (send === null || settles === null) return false;
+  const flat = PAY_MAX_EXTRA_FLAT * 10n ** 18n;
+  return send >= settles && send <= settles + (settles * PAY_MAX_EXTRA_PERCENT) / 100n + (settles < flat ? settles : flat);
 }
 
 /** The validated payment instruction, or why it is not shown: some part is missing, unknown, not exact or not payable. */
@@ -826,14 +832,18 @@ function nextActionView(o: any, nowMs: number, confirmed: Confirmed | null): Rec
       : memoMissing(na.payment) ? 'memo_missing'
       : amountsComplete(orderFields(o)) ? null
       : 'instruction_invalid');
+    // The text of this reason lets the user pay elsewhere, so an order that is not the confirmed one says that instead.
+    const other = reason === 'chain_not_offered_here' && confirmed ? confirmationReason(orderFields(o), o, confirmed) : null;
+    if (other) return { type: 'do_not_pay', reason: other };
     const checked = reason ? { reason } : paymentOf(na, o.total);
     if (!('payment' in checked)) return { type: 'do_not_pay', reason: checked.reason };
     if (!confirmed) return { type: 'do_not_pay', reason: 'confirmation_missing', pass: [...CONFIRMED_ARGS] };
-    if (!asConfirmed(orderFields(o), o, confirmed)) return { type: 'do_not_pay', reason: 'not_as_confirmed' };
+    const differs = confirmationReason(orderFields(o), o, confirmed);
+    if (differs) return { type: 'do_not_pay', reason: differs };
     return { type: 'pay', payment: checked.payment, pay_by: na.pay_by };
   }
   if (na?.type === 'open_owner_claim_page') {
-    const url = typeof na.url === 'string' && /^https:\/\/(?:[a-z0-9-]+\.)*rozo\.ai\/claim-pk\/[0-9a-f-]{36}$/.test(na.url) && na.url.endsWith(`/${o.order_id}`) ? na.url : undefined;
+    const url = typeof na.url === 'string' && /^https:\/\/gift\.rozo\.ai\/claim-pk\/[0-9a-f-]{36}$/.test(na.url) && na.url.endsWith(`/${o.order_id}`) ? na.url : undefined;
     return { type: na.type, ...(url ? { url } : {}) };
   }
   return fields({ type: oneOf('claim_with_guest_session', 'wait', 'requote', 'contact_support', 'none'), poll_after_seconds: count })(na);
@@ -847,7 +857,8 @@ function orderView(raw: unknown, nowMs: number, confirmed: Confirmed | null): Re
   if (!out) return undefined;
   const next = nextActionView(raw, nowMs, confirmed);
   // Not open for payment yet: the product and total can be compared already, the source once there is an instruction.
-  if (confirmed && notOpenYet({ ...out, next_action: next }) && !asConfirmed(out, raw, confirmed)) return { ...out, next_action: { type: 'do_not_pay', reason: 'not_as_confirmed' } };
+  const differs = confirmed && notOpenYet({ ...out, next_action: next }) ? confirmationReason(out, raw, confirmed) : null;
+  if (differs) return { ...out, next_action: { type: 'do_not_pay', reason: differs } };
   return next ? { ...out, next_action: next } : out;
 }
 /** Reasons that rest on the stored state, or whose text lets the user pay elsewhere: a stored order may be paid already. */
@@ -901,6 +912,9 @@ function asConfirmed(o: any, raw: any, c: Confirmed): boolean {
     (p === undefined || (p?.chainId === c.chainId && p.tokenSymbol === c.tokenSymbol))
   );
 }
+/** Why an order is not the confirmed one, or null when it is. Without a product or total there is nothing to compare: the answer is incomplete. */
+const confirmationReason = (o: any, raw: any, c: Confirmed): string | null =>
+  asConfirmed(o, raw, c) ? null : o.product_id && o.total?.amount ? 'not_as_confirmed' : 'instruction_invalid';
 
 /** One-paragraph summary of an order, from orderView output only (never from a raw Router order). */
 function summarizeOrder(o: any): string {
@@ -1052,6 +1066,21 @@ function rangeText(r: any): string {
   return `from ${s(r?.min)} to ${s(r?.max)} ${s(r?.currency)} in steps of ${s(r?.step)}`;
 }
 
+/**
+ * The range of custom amounts that can be ordered, or null when there is none or its step cannot be read. It is the range as
+ * sent, unless x-step-origin puts min off the step: then from the first to the last amount on the step.
+ */
+function orderableRange(d: any, raw: any): Record<string, any> | null {
+  const r = d.range;
+  if (!r || originUnreadable(raw)) return null;
+  const min = hundredths(r.min)!, max = hundredths(r.max)!, step = hundredths(r.step)!;
+  const origin = hundredths(d.purchase_schema.properties.face_amount?.['x-step-origin']) ?? min;
+  const over = (x: bigint) => (((x - origin) % step) + step) % step;
+  if (over(min) === 0n) return r;
+  const first = min + step - over(min), last = max - over(max);
+  return first <= last ? { ...r, min: fromHundredths(first), max: fromHundredths(last) } : null;
+}
+
 /** Said with every quote answer that cannot be read or confirmed: the quote may exist at the Router all the same. */
 const INVOICE_MAYBE = 'A supplier invoice may already be reserved for it and counts toward the limits, so ask for the same quote at most once more, after a minute; do not try other amounts or coins to get around this. The user can also buy on the Rozo website.';
 
@@ -1062,6 +1091,9 @@ function summarizeQuote(q: any): string {
   }
   if (q?.status === 'not_orderable' && q.reason === 'expired') {
     return `Quote for ${s(q.product_id)}: it has already expired, so do NOT ask the user to confirm it and do not order it. Only if the user still wants to buy, request a new one: ${INVOICE_MAYBE}`;
+  }
+  if (q?.status === 'not_orderable' && q.reason === 'total_not_usdc') {
+    return `Quote for ${s(q.product_id)}: its total is not in USDC, so do NOT ask the user to confirm it and do not order it. ${INVOICE_MAYBE}`;
   }
   if (q?.status === 'not_orderable') {
     return `Quote for ${s(q.product_id)}: it cannot be shown exactly here, so do NOT ask the user to confirm it and do not order it. ${INVOICE_MAYBE}`;
@@ -1075,7 +1107,7 @@ function summarizeQuote(q: any): string {
   }
   const next =
     q?.reason === 'order_limit_reached'
-      ? ' This buyer has too many open quotes or orders. Use a quote or order that is still open (gift_list_orders), or try again later; do not ask for more quotes now.'
+      ? ' This buyer has too many open quotes or orders. gift_list_orders shows the existing orders, not open quotes. Try again later; do not ask for more quotes now, and do not order an earlier quote instead unless the user now asks for exactly that one.'
       : ' Do not repeat the quote right away.';
   return `${base} Indicative only (status ${s(q?.status)}${q?.reason ? `, reason ${s(q.reason)}` : ''}): it cannot be ordered.${next}`;
 }
@@ -1089,10 +1121,11 @@ function stockText(i: any): string {
   return i.inventory_status === 'available' ? `in stock when last checked${at}` : i.inventory_status === 'sold_out' ? `sold out when last checked${at}` : 'stock unknown';
 }
 
-function catalogLine(i: any): string {
+/** orderable: false when a detail shows that nothing can be ordered now, so the line does not say "buyable". */
+function catalogLine(i: any, orderable = true): string {
   const status =
     i.purchase_status !== 'buyable' ? `browse_only, not purchasable now, ${stockText(i)}`
-    : i.inventory_status === 'available' ? `buyable, ${stockText(i)}`
+    : i.inventory_status === 'available' ? `${orderable ? 'buyable, ' : ''}${stockText(i)}`
     : i.inventory_status === 'sold_out' ? `${stockText(i)}, cannot be bought now`
     : `${stockText(i)}, not confirmed as available`;
   return `${s(i.brand)} (${s(i.product_id)}, ${s(i.country)}, ${s(i.face_currency)}, ${status})`;
@@ -1103,7 +1136,7 @@ function notForSale(d: any, raw: any): string | null {
   if (d.purchase_status !== 'buyable') return 'Not purchasable now: the Router only lists this product.';
   if (d.inventory_status === 'sold_out') return 'Not purchasable now: it is sold out. Do not offer it; check again later.';
   if (d.inventory_status !== 'available') return 'Its stock is unknown: do not say that it is available or sold out, and do not offer it; check again later.';
-  if (!d.packages.length && !d.range) return 'Not purchasable now: no package or amount can be chosen. Do not offer it; check again later.';
+  if (!d.packages.length && !orderableRange(d, raw)) return 'Not purchasable now: no package or amount can be chosen. Do not offer it; check again later.';
   if (!raw.purchase_schema.properties.source['x-allowed-pairs'].length) return 'Not purchasable now: no payment source is open. Do not offer it; check again later.';
   return null;
 }
@@ -1247,7 +1280,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
           ? ` More products: repeat this search with cursor "${j.next_cursor}".`
           : raw.next_cursor !== null && raw.next_cursor !== undefined ? ' More products exist: narrow the search.' : '';
         return items.length
-          ? `${items.length}${of} gift card product(s): ${items.map(catalogLine).join('; ')}. Use gift_product_detail for packages.${more}`
+          ? `${items.length}${of} gift card product(s): ${items.map((i: any) => catalogLine(i)).join('; ')}. Use gift_product_detail for packages.${more}`
           : `No gift card products ${cursor ? 'on this page' : 'match'}.`;
       });
     },
@@ -1275,11 +1308,12 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         return d;
       }, (j, raw) => {
         const pk: any[] = j.packages;
+        const custom = orderableRange(j, raw), blocked = notForSale(j, raw);
         const payableHere = j.purchase_schema.properties.source['x-allowed-pairs'].length > 0;
         return (
-          `${catalogLine(j)}. Packages: ${pk.map((p: any) => `${s(p?.package_id)} (face ${s(p?.face_amount)} ${s(j.face_currency)})`).join(', ') || 'none'}. ` +
-          (j.range?.min && j.range.max && j.range.step ? `Custom face_amount ${rangeText(j.range)}. ` : '') +
-          (notForSale(j, raw) ??
+          `${catalogLine(j, blocked === null)}. Packages: ${pk.map((p: any) => `${s(p?.package_id)} (face ${s(p?.face_amount)} ${s(j.face_currency)})`).join(', ') || 'none'}. ` +
+          (custom ? `Custom face_amount ${rangeText(custom)}. ` : j.range ? 'No custom face_amount can be ordered now. ' : '') +
+          (blocked ??
             (!orders ? BUY_ON_WEBSITE
             : payableHere ? 'Use purchase_schema for accepted payment sources, then gift_quote.'
             : 'None of its payment sources is offered through this connector; the user can buy on the Rozo website.'))
@@ -1321,14 +1355,20 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (face !== undefined) {
         if (!hundredths(face)) return fail('BAD_VALUE', INPUT_REASONS.format!);
         // Confirm the product and amount first: a quote reserves a supplier invoice, so without an answer none is requested.
-        let badOrigin = false;
+        let badOrigin = false, blocked: string | null = null;
         const detail = await read(`/v1/catalog/${encodeURIComponent(id)}`, cred, (raw) => {
           badOrigin = originUnreadable(raw);
-          return requestedProduct(raw, id);
+          const d = requestedProduct(raw, id);
+          // The same check as gift_product_detail: what it refuses to show is not quoted either.
+          if (d && !hasPurchaseDetails(raw, d)) throw new ProductIncomplete();
+          blocked = d ? notForSale(d, raw) : null;
+          return d;
         }, () => '');
         if (detail.isError) return detail;
         const refused = outsideRange(face, detail.structuredContent, badOrigin);
         if (refused) return refused;
+        // What gift_product_detail says not to offer is not quoted either.
+        if (blocked) return fail('NOT_FOR_SALE', `${blocked} No quote was requested.`);
       }
       const body: QuoteChoice = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId), tokenSymbol: token } };
       return read('/v1/quotes', cred, (raw) => quoteView(raw, now(), body), summarizeQuote, 'POST', body);
@@ -1381,7 +1421,8 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         // Only 201 is a new order; anything else returns the stored one.
         const payload = res.status === 201 ? orderView(res.json, now(), confirmed) : storedOrderView(res.json, now());
         if (!payload?.order_id) return fail('OUTCOME_UNKNOWN', UNKNOWN_CREATE, { ...keyInfo, httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
-        if (payload.next_action?.type !== 'do_not_pay' && !asConfirmed(payload, res.json, confirmed)) payload.next_action = { type: 'do_not_pay', reason: 'not_as_confirmed' };
+        const differs = payload.next_action?.type !== 'do_not_pay' ? confirmationReason(payload, res.json, confirmed) : null;
+        if (differs) payload.next_action = { type: 'do_not_pay', reason: differs };
         const replay = res.status !== 201 ? `${payload.next_action?.type === 'read_order_status' ? '' : STORED_ORDER} (existing order for this quote; not a new purchase)` : '';
         return result(summarizeOrder(payload) + replay, payload);
       } catch {
