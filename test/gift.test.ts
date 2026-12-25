@@ -27,7 +27,7 @@ const schemaFor = (id: string, pkgs: string[]) => ({
   properties: {
     product_id: { const: id },
     package_id: { type: 'string', enum: pkgs },
-    source: { type: 'object', required: ['chainId', 'tokenSymbol'], properties: { chainId: { type: 'string', enum: ['1', '56', '137', '900', '1500', '5042', '8453', '42161'] }, tokenSymbol: { type: 'string' } }, 'x-allowed-pairs': [{ chainId: '8453', tokenSymbol: 'USDC' }, { chainId: '1500', tokenSymbol: 'USDC' }] },
+    source: { type: 'object', required: ['chainId', 'tokenSymbol'], properties: { chainId: { type: 'string', enum: ['1', '56', '137', '900', '5042', '8453', '42161'] }, tokenSymbol: { type: 'string' } }, 'x-allowed-pairs': [{ chainId: '8453', tokenSymbol: 'USDC' }, { chainId: '42161', tokenSymbol: 'USDC' }] },
   },
 });
 
@@ -38,7 +38,7 @@ interface Brand {
 
 const BRANDS: Brand[] = [
   { name: 'netflix-usa', product_id: 'netflix-usa', brand: 'Netflix', pkg: 'netflix-usa<&>30', face: '30', total: '30.81', fee: '0.31', paid: '30.86', quoteId: '6aca3fb4-a42b-44f8-8e81-87b457b73035', orderId: '858bf78f-f8c3-4d0c-88bd-3e63dda8a569', chainId: '8453', packages: ['netflix-usa<&>30', 'netflix-usa<&>60'] },
-  { name: 'steam-usa', product_id: 'steam-usa', brand: 'Steam', pkg: 'steam-usa<&>20', face: '20', total: '20.71', fee: '0.21', paid: '20.76', quoteId: 'b1a4f0f7-b0bb-400b-9642-664c00c42ffe', orderId: '7be8affb-f705-4ecb-bd50-459f26fbfc9b', chainId: '1500', packages: ['steam-usa<&>20', 'steam-usa<&>30', 'steam-usa<&>50'] },
+  { name: 'steam-usa', product_id: 'steam-usa', brand: 'Steam', pkg: 'steam-usa<&>20', face: '20', total: '20.71', fee: '0.21', paid: '20.76', quoteId: 'b1a4f0f7-b0bb-400b-9642-664c00c42ffe', orderId: '7be8affb-f705-4ecb-bd50-459f26fbfc9b', chainId: '42161', packages: ['steam-usa<&>20', 'steam-usa<&>30', 'steam-usa<&>50'] },
 ];
 
 const catalog = () => ({ items: [catalogItem('netflix-usa', 'Netflix'), catalogItem('steam-usa', 'Steam')] });
@@ -303,7 +303,7 @@ describe('credential handling', () => {
       const outs = [
         await call('gift_catalog_search', {}, fn, headers),
         await call('gift_product_detail', { product_id: 'netflix-usa' }, fn, headers),
-        await call('gift_quote', { product_id: 'steam-usa', package_id: 'steam-usa<&>20', chainId: '1500', tokenSymbol: 'USDC' }, fn, headers),
+        await call('gift_quote', { product_id: 'steam-usa', package_id: 'steam-usa<&>20', chainId: '42161', tokenSymbol: 'USDC' }, fn, headers),
         await call('gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'key-00000001' }, fn, headers),
         await call('gift_order_status', { order_id: BRANDS[1]!.orderId }, fn, headers),
         await call('gift_list_orders', {}, fn, headers),
@@ -949,6 +949,30 @@ describe('summaries never lead to a wrong payment', () => {
     }
     // The state of the order still comes first.
     await refuse(payOrder(ln, { payment_detected: true }), 'payment_detected', /Do NOT pay again/);
+  });
+
+  it('Stellar and TON are refused before any request, for every token, and are not listed as a source', async () => {
+    const { fn, calls } = router();
+    for (const [chainId, token, name] of [['1500', 'USDC', 'Stellar'], [1500, 'XLM', 'Stellar'], ['1600', 'USDT', 'TON'], [1600, 'TON', 'TON']] as const) {
+      for (const choice of [{ package_id: b.pkg }, { face_amount: '25' }]) {
+        const out = await call('gift_quote', { product_id: b.product_id, ...choice, chainId, tokenSymbol: token }, fn);
+        expect(out.payload.error.code).toBe('BAD_VALUE');
+        expect(out.summary).toContain(`on ${name} is not available through this connector yet; choose another supported coin or buy on the Rozo website`);
+      }
+    }
+    expect(calls).toHaveLength(0);
+    expect(JSON.stringify((await list(ON, fn)).filter((t) => String(t.name).startsWith('gift_')))).not.toMatch(/stellar|\bTON\b|1500|1600/i);
+    const raw = detail(b) as any;
+    raw.purchase_schema.properties.source.properties.chainId.enum.push('1500', '1600');
+    raw.purchase_schema.properties.source['x-allowed-pairs'].push({ chainId: '1500', tokenSymbol: 'USDC' }, { chainId: '1500', tokenSymbol: 'XLM' }, { chainId: '1600', tokenSymbol: 'USDT' });
+    expect((await call('gift_product_detail', { product_id: b.product_id }, fixed({ status: 200, json: raw }).fn)).payload).toEqual(detail(b));
+    const Q = { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' };
+    const allowed = { '8453': ['USDC'], '1500': ['USDC', 'XLM'], '1600': ['USDT'] };
+    expect((await call('gift_quote', Q, fixed({ status: 422, json: { error: 'UNSUPPORTED_SOURCE', allowed } }).fn)).payload.allowed).toEqual({ '8453': ['USDC'] });
+    for (const chainId of ['1500', '1600']) {
+      const quoted = await call('gift_quote', Q, fixed({ status: 200, json: { ...quote(b), source: { chainId, tokenSymbol: 'USDC' } } }).fn);
+      expect(quoted.payload).toMatchObject({ status: 'not_orderable', quote_id: null });
+    }
   });
 
   it('Lightning is refused before any request and is not listed as a source', async () => {

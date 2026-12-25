@@ -57,10 +57,17 @@ const CURSOR_HELP = 'cursor must be the next_cursor of the previous page, unchan
 const QUERY_RE = /^[\p{L}\p{N} ._'&-]*$/u;
 /** Chains the Router can take a gift payment from (all switches on). The product's purchase_schema says which are open.
  *  Checked in the handler only and never listed in a schema or message: some chain ids are kept out of tools/list. */
-const SOURCE_CHAINS: ReadonlySet<string> = new Set(['1', '56', '137', '900', '1500', '1600', '5042', '8453', '9133', '42161', '42220', '728126428']);
-/** Lightning is not offered here: an invoice carries its own amount and expiry, which this server does not decode. */
-const LIGHTNING_UNAVAILABLE =
-  'Paying gift cards over Lightning is not available through this connector yet; choose another supported coin or buy on the Rozo website. Nothing was sent.';
+const SOURCE_CHAINS: ReadonlySet<string> = new Set(['1', '56', '137', '900', '5042', '8453', '9133', '42161', '42220', '728126428']);
+/**
+ * Sources the Router has and this server does not offer (any token), refused before a request and left out of every list:
+ * - Lightning: an invoice carries its own amount and expiry, which are not decoded here;
+ * - Stellar and TON: the instruction does not say whether its address belongs to one order or is shared and needs a memo.
+ */
+const NOT_OFFERED: ReadonlyMap<string, string> = new Map([['lightning', 'over Lightning'], ['1500', 'on Stellar'], ['1600', 'on TON']]);
+const notOffered = (chainId: unknown): string | null => {
+  const how = NOT_OFFERED.get(String(chainId).trim().toLowerCase());
+  return how ? `Paying gift cards ${how} is not available through this connector yet; choose another supported coin or buy on the Rozo website. Nothing was sent.` : null;
+};
 const isLightning = (chainId: unknown): boolean => typeof chainId === 'string' && chainId.trim().toLowerCase() === 'lightning';
 const CHAIN_HELP = 'chainId must be one of the source chain ids listed in the purchase_schema of gift_product_detail.';
 const PRODUCT_ID_HELP = 'product_id must be 1 to 128 lowercase letters, digits, dashes and underscores, as returned by gift_catalog_search, for example "netflix-usa".';
@@ -434,7 +441,9 @@ const amountOf: Shape = (v) => amountFields(v) ?? {};
 const amountsComplete = (x: any): boolean =>
   ['face', 'total', 'service_fee'].every((k) => x[k]) &&
   ['face', 'supplier', 'total', 'service_fee', 'network_fee', 'source_estimate'].every((k) => x[k] === undefined || (typeof x[k].amount === 'string' && typeof x[k].currency === 'string'));
-const sourceOf = fields({ chainId: chain, tokenSymbol: symbol });
+/** A chain this server offers as a payment source. */
+const sourceChain: Shape = (v) => (notOffered(v) ? undefined : chain(v));
+const sourceOf = fields({ chainId: sourceChain, tokenSymbol: symbol });
 /** A complete pair or nothing: half a pair would mislead. */
 const pairOf: Shape = (v) => {
   const p = sourceOf(v);
@@ -462,7 +471,7 @@ const detailView = fields({
       face_amount: fields({ type: typeWord, 'x-minimum': face, 'x-maximum': face, 'x-step': face, 'x-step-origin': face }),
       source: fields({
         type: typeWord, required: names, additionalProperties: oneOf(false),
-        properties: fields({ chainId: fields({ type: typeWord, enum: list(chain) }), tokenSymbol: fields({ type: typeWord }) }),
+        properties: fields({ chainId: fields({ type: typeWord, enum: list(sourceChain) }), tokenSymbol: fields({ type: typeWord }) }),
         'x-allowed-pairs': list(pairOf),
       }),
     }),
@@ -498,7 +507,7 @@ const orderFields = fields({
 const allowedSources = (v: unknown): Record<string, unknown> | undefined => {
   // UNSUPPORTED_SOURCE: a map of chainId -> token symbols.
   if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
-  const kept = Object.entries(v).filter(([k, x]) => CHAIN_RE.test(k) && Array.isArray(x)).map(([k, x]) => [k, list(symbol)(x)]);
+  const kept = Object.entries(v).filter(([k, x]) => sourceChain(k) !== undefined && Array.isArray(x)).map(([k, x]) => [k, list(symbol)(x)]);
   return kept.length ? Object.fromEntries(kept) : undefined;
 };
 const allowedInputs = fields({ product_id: list(productId), package_id: list(packageId), face_amount: list(face), range: rangeOf });
@@ -846,7 +855,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         face_amount: arg(20, 'face_amount must be a decimal string such as "25" or "25.50", not a number.')
           .optional()
           .describe('Custom card value in the card currency, as a decimal string with at most 2 decimals, for example "25" or "25.50". Only when gift_product_detail shows a range (min, max, step). Send instead of package_id.'),
-        chainId: z.union([z.string().refine((v) => isLightning(v) || CHAIN_RE.test(v), argError(CHAIN_HELP)), z.number().int()], argError(CHAIN_HELP)).describe('Source chain id as listed in purchase_schema, for example "8453" (Base) or "1500" (Stellar).'),
+        chainId: z.union([z.string().refine((v) => isLightning(v) || CHAIN_RE.test(v), argError(CHAIN_HELP)), z.number().int()], argError(CHAIN_HELP)).describe('Source chain id as listed in purchase_schema, for example "8453" (Base) or "42161" (Arbitrum).'),
         tokenSymbol: arg(16).regex(SYMBOL_RE, argError('tokenSymbol must be 1 to 16 letters and digits, for example "USDC".')).describe('Source token, for example "USDC".'),
       },
       annotations: { title: 'Quote a gift card', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -859,7 +868,8 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       // Exactly one by presence; an empty string counts as sent and is then an invalid value.
       if ((package_id === undefined) === (face_amount === undefined)) return fail('BAD_VALUE', INPUT_REASONS.send_exactly_one!);
       const pkg = package_id?.trim();
-      if (isLightning(chainId)) return fail('BAD_VALUE', LIGHTNING_UNAVAILABLE);
+      const refusal = notOffered(chainId);
+      if (refusal) return fail('BAD_VALUE', refusal);
       if (!SOURCE_CHAINS.has(String(chainId))) return fail('BAD_VALUE', CHAIN_HELP);
       if (pkg !== undefined && /[\p{Cc}\p{Cf}]/u.test(pkg)) return fail('BAD_VALUE', 'package_id must be exactly as returned by gift_product_detail.');
       if (pkg === '') return fail('BAD_VALUE', 'package_id must not be empty; use a package_id from gift_product_detail.');
