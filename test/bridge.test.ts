@@ -3,7 +3,7 @@ import { handleMcp, type Env } from '../src/index';
 import { INTENTS_BASE } from '../src/api';
 import { ADDRESSES, isBlacklisted } from '../src/blacklist';
 import { canonicalAddress, isOnCurve, isStellarAccount, solanaBytes, toChecksumAddress } from '../src/address';
-import { BRIDGE_APP_ID, BRIDGE_CHAINS, HORIZON_BASE, bridgeState, fromMicros, toMicros } from '../src/bridge';
+import { BRIDGE_APP_ID, BRIDGE_CHAINS, HORIZON_BASE, bridgeState, depositMemo, fromMicros, toMicros } from '../src/bridge';
 import { CLIENT_IP_HEADER, DIRECT_INTENTS_BASE, PROXY_AUTH_HEADER } from '../src/client-ip';
 import { ACCEPTED_DEPOSIT_TOKENS } from '../src/funding';
 
@@ -537,6 +537,37 @@ describe('bridge_create_order', () => {
     }
   });
 
+  it('a create answered with an existing order (200): only a fresh read by id decides', async () => {
+    const paid = { status: 'payment_payin_completed' };
+    const seen = { earlierPayment: { detected: true, chainId: '900', chainName: 'Solana' } };
+    const cases: [(o: any) => Reply, string | null, string][] = [
+      [(o) => ({ status: 200, json: o }), null, ''],
+      [(o) => ({ status: 200, json: { ...o, ...paid } }), 'ORDER_NOT_PAYABLE', 'Do NOT pay again'],
+      [(o) => ({ status: 200, json: { ...o, ...seen } }), 'ORDER_NOT_PAYABLE', 'Do NOT pay again'],
+      [(o) => ({ status: 200, json: { ...o, orderId: 'other' } }), 'STATUS_UNAVAILABLE', 'Do not pay'],
+      [() => 'throw', 'STATUS_UNAVAILABLE', 'Do not pay'],
+      [() => ({ status: 500 }), 'STATUS_UNAVAILABLE', 'Do not pay'],
+      [() => ({ status: 429 }), 'STATUS_UNAVAILABLE', 'Do not pay'],
+      [() => NOT_FOUND, 'STATUS_UNAVAILABLE', 'Do not pay'],
+    ];
+    for (const [read, code, message] of cases) {
+      let made: any = null;
+      const b = backend({ create: (c) => ({ status: 200, json: (made = order(c.body)) }), byId: () => read(made) });
+      const out = await call('bridge_create_order', await confirmed(b.fn), b.fn);
+      expect(b.calls.at(-1)).toMatchObject({ method: 'GET', url: expect.stringMatching(new RegExp(`/payments/${ORDER_ID}$`)) });
+      expect(b.creates()).toHaveLength(1);
+      if (code === null) {
+        expect(out.p).toMatchObject({ rozoPaymentId: ORDER_ID, replayed: true, state: 'awaiting_payment', deposit: { address: SOL_OFF_CURVE } });
+        continue;
+      }
+      expect(out.p.error.code).toBe(code);
+      expect(out.p.error.message).toContain(message);
+      expect(out.p.deposit).toBeUndefined();
+      expect(out.text).not.toContain(SOL_OFF_CURVE);
+      expect(out.text).not.toContain('invoice.rozo.ai');
+    }
+  });
+
   it('a clear refusal is not an unknown outcome', async () => {
     const b = backend({ create: () => ({ status: 429, json: { error: { code: 'rate_limited' } } }) });
     expect((await call('bridge_create_order', await confirmed(b.fn), b.fn)).p.error.code).toBe('RATE_LIMITED');
@@ -568,10 +599,63 @@ describe('bridge_create_order', () => {
     const plan = { ...PLAN, sourceChain: 'stellar', sourceToken: 'USDC' };
     const b = backend();
     const { p } = await call('bridge_create_order', await confirmed(b.fn, plan), b.fn);
-    expect(p.deposit).toMatchObject({ address: G_DEPOSIT, memo: '12345678' });
+    expect(p.deposit).toMatchObject({ address: G_DEPOSIT, memo: '12345678', memoType: 'text' });
     expect(p.instructions.join(' ')).toMatch(/memo is required/);
     const none = backend({ create: (c) => ({ status: 201, json: order(c.body, { source: { receiverMemo: null } }) }) });
     expect((await call('bridge_create_order', await confirmed(none.fn, plan), none.fn)).p.error.code).toBe('DEPOSIT_INCOMPLETE');
+  });
+
+  it('Stellar source: the memo is checked raw and shown verbatim, or no instruction is shown', async () => {
+    const plan = { ...PLAN, sourceChain: 'stellar', sourceToken: 'USDC' };
+    const HEX = 'aB'.repeat(32);
+    const cases: [unknown, unknown, string | null][] = [
+      ['a'.repeat(28), undefined, 'text'],
+      ['a'.repeat(28), 'text', 'text'],
+      ['order 42', 'MEMO_TEXT', 'text'],
+      ['\u00e9'.repeat(14), 'text', 'text'],
+      ['0', 'id', 'id'],
+      ['18446744073709551615', 'id', 'id'],
+      [HEX, 'hash', 'hash'],
+      [HEX, 'return', 'return'],
+      ['a'.repeat(29), undefined, null],
+      ['a'.repeat(200), undefined, null],
+      ['\u00e9'.repeat(14) + 'a', 'text', null],
+      [' 12345678', 'text', null],
+      ['12345678\n', 'text', null],
+      ['1234\u200b5678', 'text', null],
+      ['1234\u00a05678', 'text', null],
+      ['', 'text', null],
+      [12345678, 'text', null],
+      ['18446744073709551616', 'id', null],
+      ['007', 'id', null],
+      ['-1', 'id', null],
+      ['1.0', 'id', null],
+      [HEX, undefined, null],
+      [HEX.slice(1), 'hash', null],
+      ['0x' + HEX, 'hash', null],
+      ['g' + HEX.slice(1), 'return', null],
+      ['12345678', 'none', null],
+      ['12345678', 'other', null],
+    ];
+    for (const [receiverMemo, receiverMemoType, type] of cases) {
+      const b = backend({ create: (c) => ({ status: 201, json: order(c.body, { source: { receiverMemo, receiverMemoType } }) }) });
+      const { p, text } = await call('bridge_create_order', await confirmed(b.fn, plan), b.fn);
+      if (type) {
+        expect(p.deposit).toMatchObject({ memo: receiverMemo, memoType: type });
+        expect(p.instructions[0]).toContain(`deposit.memo as a memo of type ${type}`);
+        continue;
+      }
+      expect([receiverMemo, p.error?.code]).toEqual([receiverMemo, 'DEPOSIT_INCOMPLETE']);
+      expect(p.deposit).toBeUndefined();
+      expect(text).not.toContain(G_DEPOSIT);
+      expect(text).not.toContain('invoice.rozo.ai');
+    }
+  });
+
+  it('other sources: no memo is fine, a long one is not cut, and EVM cannot carry one', () => {
+    for (const family of ['evm', 'solana'] as const) expect(depositMemo(family, { receiverMemo: null })).toBeNull();
+    expect(depositMemo('solana', { receiverMemo: 'm'.repeat(200) })).toEqual({ memo: 'm'.repeat(200), type: null });
+    expect(depositMemo('evm', { receiverMemo: '1' })).toBe('unusable');
   });
 });
 

@@ -351,6 +351,27 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
   return { state: 'unknown', guidance: `The state of this order could not be read. Do NOT pay again. ${CONTACT}` };
 }
 
+type MemoType = 'text' | 'id' | 'hash' | 'return';
+
+/**
+ * The deposit memo exactly as the API gave it, null when there is none, 'unusable' when it cannot be sent as it is.
+ * The API names no memo type for its Stellar deposits; Rozo's own payers sign those as text, so that is the default.
+ */
+export function depositMemo(family: AddressFamily, src: Record<string, any>): { memo: string; type: MemoType | null } | null | 'unusable' {
+  const memo: unknown = src.receiverMemo;
+  if (memo === undefined || memo === null || memo === '') return family === 'stellar' ? 'unusable' : null;
+  // An EVM token transfer cannot carry a memo. Invisible characters and outer spaces get lost when copied.
+  if (family === 'evm' || typeof memo !== 'string' || memo !== memo.trim() || /(?! )[\p{C}\p{Z}]/u.test(memo)) return 'unusable';
+  if (family !== 'stellar') return { memo, type: null };
+  const type = String(src.receiverMemoType ?? 'text').toLowerCase().replace(/^memo_/, '');
+  const usable =
+    type === 'text' ? new TextEncoder().encode(memo).length <= 28
+    : type === 'id' ? /^(0|[1-9]\d{0,19})$/.test(memo) && BigInt(memo) < 2n ** 64n
+    : type === 'hash' || type === 'return' ? /^[0-9a-f]{64}$/i.test(memo)
+    : false;
+  return usable ? { memo, type: type as MemoType } : 'unusable';
+}
+
 /** The deposit instruction of an order that is exactly the confirmed payment and can still be paid. */
 function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: string, replayed: boolean, nowMs: number): ToolResult {
   const base = { rozoPaymentId: o.id as string, quoteId, replayed, support: SUPPORT };
@@ -372,25 +393,27 @@ function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: str
   const from = chainOf(p.from);
   const to = chainOf(p.to);
   const address = str(src.receiverAddress);
-  const memo = str(src.receiverMemo);
+  const memoOf = depositMemo(from.family, src);
   const expiresMs = Date.parse(String(o.expiresAt));
   // A Solana deposit address may be a program derived one; a Stellar one is shared, so it is useless without its memo.
   const valid = address && (from.family === 'solana' ? solanaBytes(address) : canonicalAddress(from.family, address));
-  if (!valid || !Number.isFinite(expiresMs) || (from.family === 'stellar' && !memo)) {
-    return fail('DEPOSIT_INCOMPLETE', `The order carries no complete deposit instruction. ${DO_NOT_REPEAT}`, base);
+  if (!valid || !Number.isFinite(expiresMs) || memoOf === 'unusable') {
+    return fail('DEPOSIT_INCOMPLETE', `The order carries no complete and usable deposit instruction. Do not pay it. ${DO_NOT_REPEAT}`, base);
   }
   if (isBlacklisted(address)) return fail('BLACKLIST_HIT', 'The deposit address matches a known compromised address. Do NOT send anything.', base);
+  const memo = memoOf?.memo ?? null;
+  const memoType = memoOf?.type ?? null;
   const amount = fromMicros(send);
   const expiresAt = new Date(expiresMs).toISOString();
   return ok({
     ...base,
     state,
-    deposit: { chain: from.label, chainId: from.id, token: p.token, tokenAddress: sourceContract(p), address, amount, memo, expiresAt },
+    deposit: { chain: from.label, chainId: from.id, token: p.token, tokenAddress: sourceContract(p), address, amount, memo, ...(memoType ? { memoType } : {}), expiresAt },
     recipient: { chain: to.label, chainId: to.id, token: 'USDC', address: p.address, amount: fromMicros(p.amount) },
     fee: { token: p.token, amount: fromMicros(price.fee), includedInDeposit: true },
     payPage: PAY_PAGE + o.id,
     instructions: [
-      `Pay ONCE, from the user's own wallet, before ${expiresAt}: either on payPage, or by sending EXACTLY ${amount} ${p.token} on ${from.label} to deposit.address${memo ? ' with deposit.memo' : ''}. Never both.`,
+      `Pay ONCE, from the user's own wallet, before ${expiresAt}: either on payPage, or by sending EXACTLY ${amount} ${p.token} on ${from.label} to deposit.address${memo ? ` with deposit.memo${memoType ? ` as a memo of type ${memoType}` : ''}` : ''}. Never both.`,
       ...(memo ? ['The memo is required: a payment without it is not matched to this order.'] : []),
       'Another chain, another token or a second payment needs manual handling. This server never holds keys or funds.',
       'Then poll bridge_status with rozoPaymentId.',
@@ -511,6 +534,8 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
           return fail('QUOTE_CHANGED', 'These values are not the ones of this quote. Nothing was created. Use exactly the quoted values, or quote again and ask the user to confirm the new quote.');
         }
         const orderId = await bridgeOrderId(quoteId);
+        const statusUnavailable = () =>
+          fail('STATUS_UNAVAILABLE', 'This quote already has an order, but its status is not available right now. Do not pay and do not take a new quote; check bridge_status with the same quoteId in a minute.', { quoteId });
 
         // The order of this quote may exist already (repeated call, lost answer): it is returned, also past the quote time.
         const existing = await readOrder(f, { orderId });
@@ -526,9 +551,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
           }
           // The payment may have arrived during that wait: decide on a fresh read, with nothing awaited after it.
           const latest = await readOrder(f, { orderId });
-          if (latest === null || latest === 'none') {
-            return fail('STATUS_UNAVAILABLE', 'This quote already has an order, but its status is not available right now. Do not pay and do not take a new quote; check bridge_status with the same quoteId in a minute.', { quoteId });
-          }
+          if (latest === null || latest === 'none') return statusUnavailable();
           return orderResult(latest, p, send, quoteId, true, now());
         }
 
@@ -542,7 +565,11 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
 
         const res = await callOrNull(f, 'POST', `${INTENTS_BASE}/payments`, requestBody(p, orderId));
         if ((res?.status === 200 || res?.status === 201) && UUID_RE.test(String(res.json?.id)) && res.json.orderId === orderId) {
-          return orderResult(res.json, p, send, quoteId, false, now());
+          if (res.status === 201) return orderResult(res.json, p, send, quoteId, false, now());
+          // 200 is a snapshot of an order that existed already: it may be paid by now, so only a fresh read decides.
+          const current = await readOrder(f, { id: res.json.id }).catch(() => null);
+          if (current === null || current === 'none' || current.orderId !== orderId) return statusUnavailable();
+          return orderResult(current, p, send, quoteId, true, now());
         }
         // A clear refusal created nothing. Everything else is settled by one read, never by a second create.
         if (res && [400, 401, 403, 404, 422, 429].includes(res.status)) throw refusal(res);
