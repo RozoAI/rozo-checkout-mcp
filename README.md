@@ -198,13 +198,14 @@ and the server instructions do not mention them. The Router API has its own swit
   plus a one-line summary. Unknown fields, free-text notes and the Router's `message` are dropped. For `next_action.type == "pay"` the summary repeats only the server-returned
   payment instruction; for `open_owner_claim_page` it gives the URL and says only the original buyer can
   claim there with their Passkey.
-- A catalog answer without `items`, or a product detail without a field the Router always sends, is an error
-  (`OUTCOME_UNKNOWN`), never an empty result. A detail of another product is refused (`PRODUCT_MISMATCH`). A
+- A search answer without `items` or with any incomplete item, or a product detail without a field the Router always
+  sends, is an error (`OUTCOME_UNKNOWN`), never an empty or partial result. A detail of another product is refused (`PRODUCT_MISMATCH`). A
   `next_cursor` that is not ahead of the page asked for is not offered.
 - Custom amounts: `face_amount` is the card value in the card currency, a decimal string (never a number), for products whose detail has a `range`.
   `gift_quote` reads the detail first and refuses an amount outside min and max without asking for a quote
-  (an amount equal to a package is fine). When the detail or its range is not available the Router decides, and
-  its `INPUT_REQUIRED` reason (`below_min`, `above_max`, `off_grid`, `no_range`, `format`) is explained.
+  (an amount equal to a package is fine). When the detail cannot be read, is for another product or has neither a usable
+  range nor a package of that amount, no quote is requested. The Router's `INPUT_REQUIRED` reason (`below_min`,
+  `above_max`, `off_grid`, `no_range`, `format`) is explained.
 - Payment gate: a payment instruction is returned, in the summary and in the structured result, only when the order
   awaits payment (`awaiting_funds`, `pending`, no payout and no supplier settlement), `payment_detected` is not true, `pay_by` is still ahead
   and every field is valid: amount as an exact decimal string, address and memo complete at any length, no unknown
@@ -233,7 +234,7 @@ and the server instructions do not mention them. The Router API has its own swit
 - Not covered: TRON, Arc and Celo. This repo records no token contract for them to check an instruction against.
 - Not covered: ZEC. The Router offers it only on a beta request.
 - Every tool refuses unknown arguments. It also refuses a call whose arguments contain a credential (`gb_live_`, `ac_live_` or `ac_test_` + 43
-  characters anywhere, `ak_` + at least 20 at the start of a word) before any request
+  characters, `ak_` + at least 20, all anywhere in a value) before any request
   (`CREDENTIAL_IN_ARGUMENT`), and asks the user to revoke that credential and create a new one.
 - No tool can claim or reveal a card code. Only documented fields are returned; as a second layer,
   card material keys (`pin`, `card_code`, `claim_code`, `redemption_code`, `ack_token`, `secret`, `delivery`) are

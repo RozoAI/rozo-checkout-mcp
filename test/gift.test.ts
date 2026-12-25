@@ -646,8 +646,7 @@ describe('output boundary', () => {
   it('finds a credential glued after an underscore, a letter or a digit, in text and structuredContent', async () => {
     const forms = (s: string) => [`see ${s}.`, `token:${s}`, `(${s})`];
     for (const s of [GB, AC, AK]) {
-      // ak_ has no fixed length, so it counts only at the start of a token.
-      for (const glued of [...forms(s), ...(s === AK ? [] : [`buyer_token_${s}`, `x${s}`, `9${s}`])]) {
+      for (const glued of [...forms(s), `buyer_token_${s}`, `x${s}`, `9${s}`, `-${s}`, `${s}_x`]) {
         expect(maskCredentials(glued)).not.toContain(s);
         expect(maskCredentials(glued)).toContain(`${s.slice(0, 2)}_<redacted>`);
         const err = await call('gift_list_orders', {}, fixed({ status: 409, json: { error: 'REQUOTE_REQUIRED', reason: glued } }).fn);
@@ -773,20 +772,37 @@ describe('current purchase API: ids, custom amounts, quota errors, descriptions'
     }
   });
 
-  it('passes through when the range is not available and explains the Router reason', async () => {
-    for (const d of ['throw', { status: 500, text: 'x' }, { status: 200, json: openai(null) }, { status: 200, json: null }] as Reply[]) {
-      const { fn, calls } = shop(d, { status: 422, json: { error: 'INPUT_REQUIRED', fields: ['face_amount'], reason: 'no_range', allowed: { face_amount: ['10', '20'] } } });
+  it('a product detail that does not confirm the product and amount stops before the quote', async () => {
+    for (const [d, code] of [
+      ['throw', 'OUTCOME_UNKNOWN'], [{ status: 500, text: 'x' }, 'OUTCOME_UNKNOWN'], [{ status: 302, text: '' }, 'OUTCOME_UNKNOWN'], [{ status: 404, json: { error: 'NOT_FOUND' } }, 'NOT_FOUND'],
+      [{ status: 200, json: null }, 'OUTCOME_UNKNOWN'], [{ status: 200, text: 'x' }, 'OUTCOME_UNKNOWN'], [{ status: 200, json: { ...openai(), packages: undefined } }, 'OUTCOME_UNKNOWN'],
+      [{ status: 200, json: { ...openai(), product_id: 'steam-usa' } }, 'PRODUCT_MISMATCH'], [{ status: 200, json: { ...openai(), product_id: undefined } }, 'PRODUCT_MISMATCH'],
+      [{ status: 200, json: openai(null) }, 'BAD_VALUE'], [{ status: 200, json: openai({ ...RANGE, max: 250 }) }, 'BAD_VALUE'], [{ status: 200, json: openai({}) }, 'BAD_VALUE'],
+    ] as [Reply, string][]) {
+      const { fn, calls } = shop(d);
       const out = await call('gift_quote', ARGS, fn);
-      expect(posts(calls)).toHaveLength(1);
-      expect(out.payload.error).toEqual({ code: 'INPUT_REQUIRED', message: expect.stringMatching(/does not take a custom amount/) });
-      expect(out.payload).toMatchObject({ reason: 'no_range', allowed: { face_amount: ['10', '20'] } });
+      expect(out.payload.error.code, JSON.stringify(d)).toBe(code);
+      expect(calls.map((c) => c.method)).toEqual(['GET']);
+      if (code === 'BAD_VALUE') {
+        expect(out.payload.error.message).toMatch(/does not take a custom amount.*No quote was requested/);
+        expect(out.payload.allowed).toEqual({ face_amount: ['10', '20'] });
+      }
     }
-    for (const [reason, text] of [['below_min', /below the minimum/], ['above_max', /above the maximum/], ['off_grid', /min \+ n \* step/], ['format', /plain positive decimal/]] as const) {
-      const { fn } = shop({ status: 200, json: openai() }, { status: 422, json: { error: 'INPUT_REQUIRED', fields: ['face_amount'], reason } });
-      expect((await call('gift_quote', ARGS, fn)).payload.error.message).toMatch(text);
+    // Without a range, the amount of a package is still confirmed.
+    const { fn, calls } = shop({ status: 200, json: openai(null) });
+    await call('gift_quote', { ...ARGS, face_amount: '20.00' }, fn);
+    expect(posts(calls)).toHaveLength(1);
+  });
+
+  it('explains the Router reason when it refuses the amount', async () => {
+    for (const [reason, text] of [['no_range', /does not take a custom amount/], ['below_min', /below the minimum/], ['above_max', /above the maximum/], ['off_grid', /min \+ n \* step/], ['format', /plain positive decimal/]] as const) {
+      const { fn } = shop({ status: 200, json: openai() }, { status: 422, json: { error: 'INPUT_REQUIRED', fields: ['face_amount'], reason, allowed: { face_amount: ['10', '20'] } } });
+      const out = await call('gift_quote', ARGS, fn);
+      expect(out.payload.error.message).toMatch(text);
+      expect(out.payload).toMatchObject({ reason, allowed: { face_amount: ['10', '20'] } });
     }
     // Custom amounts off at the Router: face_amount is unknown there and package_id is missing.
-    const off = shop({ status: 200, json: openai(null) }, { status: 422, json: { error: 'INPUT_REQUIRED', fields: ['package_id'] } });
+    const off = shop({ status: 200, json: openai() }, { status: 422, json: { error: 'INPUT_REQUIRED', fields: ['package_id'] } });
     expect((await call('gift_quote', ARGS, off.fn)).payload.error.message).toMatch(/custom amounts are not accepted right now/);
   });
 
@@ -1372,11 +1388,15 @@ describe('a catalog answer that cannot be read is an error, never an empty resul
   const both = async (name: string, args: unknown, json: unknown) => Promise.all([ON, CATALOG_ONLY].map((env) => call(name, args, fixed({ status: 200, json }).fn, HDR, env)));
 
   it('search needs items', async () => {
-    for (const json of [{}, [], { total: 0 }, { items: null }, { items: {} }, { items: 'x' }, { items: ['x'] }, { items: [{}] }, { error: 'x' }]) {
+    for (const json of [{}, [], { total: 0 }, { items: null }, { items: {} }, { items: 'x' }, { items: ['x'] }, { items: [{}] }, { error: 'x' },
+      // One bad item refuses the whole page.
+      ...['product_id', 'brand', 'category', 'country', 'face_currency', 'inventory_status', 'purchase_status'].flatMap((k) =>
+        [undefined, null, 1, '', ' '].map((v) => ({ items: [catalogItem('steam-usa', 'Steam'), { ...catalogItem('netflix-usa', 'Netflix'), [k]: v }], total: 2, next_cursor: null }))),
+      { items: [catalogItem('steam-usa', 'Steam'), null] }, { items: [catalogItem('steam-usa', 'Steam'), 'x'] }]) {
       for (const out of await both('gift_catalog_search', { query: 'x' }, json)) {
         expect(out.payload, JSON.stringify(json)).toEqual({ error: { code: 'OUTCOME_UNKNOWN', message: expect.stringMatching(/could not be read/) }, httpStatus: 200, cause: 'HTTP_BAD_JSON' });
         expect(out.isError).toBe(true);
-        expect(out.raw).not.toMatch(/No gift card products/);
+        expect(out.raw).not.toMatch(/No gift card products|gift card product\(s\)|steam/i);
       }
     }
     for (const out of await both('gift_catalog_search', { query: 'x' }, { items: [], total: 0, next_cursor: null })) {
@@ -1388,7 +1408,8 @@ describe('a catalog answer that cannot be read is an error, never an empty resul
   it('detail needs every field the Router always sends', async () => {
     const pkg = { package_id: b.pkg, face_amount: '30' };
     for (const extra of [
-      ...['brand', 'face_currency', 'purchase_status', 'packages', 'purchase_schema'].flatMap((k) => [{ [k]: undefined }, { [k]: null }]),
+      ...['brand', 'category', 'country', 'face_currency', 'inventory_status', 'purchase_status', 'packages', 'purchase_schema'].flatMap((k) => [{ [k]: undefined }, { [k]: null }]),
+      { purchase_schema: {} }, { purchase_schema: [] }, { purchase_schema: { note: 'x' } }, { packages: [{ ...pkg, package_id: ' ' }] }, { packages: [pkg, { ...pkg, package_id: '\u00a0 ' }] }, { packages: [{ ...pkg, package_id: '' }] },
       { packages: {} }, { packages: 'x' }, { packages: [pkg, 'x'] }, { packages: [pkg, { package_id: b.pkg }] }, { packages: [{ face_amount: '30' }] }, { packages: [{ ...pkg, face_amount: 30 }] },
     ]) {
       for (const out of await both('gift_product_detail', { product_id: b.product_id }, { ...detail(b), ...extra })) {
@@ -1498,7 +1519,7 @@ describe('a credential in any tool argument is refused before any request', () =
     const cut = (c: string, gap: string) => `${c.slice(0, 6)}${gap}${c.slice(6, 20)}${gap}${c.slice(20)}`;
     const values = [
       GB, GB2, AC, AK20, `see ${GB} please`, `x${GB}`, `9${AC}`, `buyer_token_${GB}`, `token:${AC}`, `(${AK20})`, GB.toUpperCase(), AC.replace('test', 'live'),
-      cut(GB, '\u200b '), cut(GB, ' '), cut(AC, '\n'), `see ${cut(GB, ' ')}`, cut(AK20, '\u200b'), cut(AK20, '\n'),
+      `x${AK20}`, `9${AK20}`, `netflix-${AK20}`, `steak_${AK20}`, `st${AK20}`, `x${cut(AK20, '\u200b')}`, cut(GB, '\u200b '), cut(GB, ' '), cut(AC, '\n'), `see ${cut(GB, ' ')}`, cut(AK20, '\u200b'), cut(AK20, '\n'),
     ];
     for (const tool of tools) {
       const args = Object.keys(tool.inputSchema.properties ?? {});
@@ -1518,7 +1539,7 @@ describe('a credential in any tool argument is refused before any request', () =
   });
 
   it('ordinary ids and words that contain ak_, ac_ or gb_ are not credentials', async () => {
-    const ids = ['steak_house_usa', 'black_friday', 'mac_os', 'snack_pack_us', 'big_steak_house_restaurants_and_grill_usa', 'mac_live_wallpapers', 'ak_47_skins', 'gb_live_music'];
+    const ids = ['steak_house_usa', 'black_friday', 'mac_os', 'snack_pack_us', 'mac_live_wallpapers', 'ak_47_skins', 'gb_live_music'];
     for (const id of ids) {
       const { fn, calls } = fixed({ status: 200, json: {} });
       await call('gift_catalog_search', { query: id }, fn);
@@ -1537,7 +1558,7 @@ describe('a credential in any tool argument is refused before any request', () =
   });
 
   it('ids from search and detail come back verbatim and can be quoted', async () => {
-    for (const id of ['steak_house_usa', 'black_friday', 'mac_os', 'big_steak_house_restaurants_and_grill_usa']) {
+    for (const id of ['steak_house_usa', 'black_friday', 'mac_os', 'snack_pack_us']) {
       const b: Brand = { ...BRANDS[0]!, product_id: id, pkg: `${id}<&>30`, packages: [`${id}<&>30`] };
       const search = { items: [catalogItem(id, id)] };
       const found = await call('gift_catalog_search', { query: id }, fixed({ status: 200, json: search }).fn);
@@ -1552,6 +1573,27 @@ describe('a credential in any tool argument is refused before any request', () =
       expect(quoted.payload).toEqual(shown(quote(b)));
       for (const out of [found, got, quoted]) expect(out.raw).not.toContain('redacted');
     }
+  });
+
+  it('an ak_ key glued inside an id is refused as an argument and masked in a result', async () => {
+    const key = `ak_${'k7'.repeat(10)}`; // the shortest body that counts
+    for (const id of [`netflix${key}`, `st${key}`, `gift-${key}`, `a_${key}-usa`]) {
+      const { fn, calls } = router();
+      for (const [name, args] of [['gift_catalog_search', { query: id }], ['gift_product_detail', { product_id: id }], ['gift_quote', { product_id: id, face_amount: '25', chainId: '8453', tokenSymbol: 'USDC' }]] as const) {
+        const out = await call(name, args, fn);
+        expect(out.payload.error.code).toBe('CREDENTIAL_IN_ARGUMENT');
+        expect(out.raw).not.toContain(key);
+      }
+      expect(calls).toHaveLength(0);
+      const found = await call('gift_catalog_search', {}, fixed({ status: 200, json: { items: [catalogItem(id, `Brand ${id}`)] } }).fn);
+      expect(found.payload.items[0].product_id).toContain('ak_<redacted>');
+      expect(found.raw).not.toContain(key);
+    }
+    // One character less is an ordinary id.
+    const short = `netflix${key.slice(0, -1)}`;
+    expect((await call('gift_catalog_search', {}, fixed({ status: 200, json: { items: [catalogItem(short, 'x')] } }).fn)).payload.items[0].product_id).toBe(short);
+    // The price of the rule: a long id with "ak_" in it looks the same. No known catalog id does.
+    expect(maskCredentials('big_steak_house_restaurants_and_grill_usa')).toBe('big_steak_<redacted>');
   });
 
   it('an argument no tool has is never sent', async () => {

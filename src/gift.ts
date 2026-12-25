@@ -209,16 +209,17 @@ const body = (re: RegExp) => re.source.replace(/^\^/, '').replace(/\$$/, '');
  * Credential shapes, strict enough that an id such as steak_house_usa passes
  * unchanged in both directions (search result -> quote argument):
  * - gb_live_ (TOKEN_RE) and ac_live_ / ac_test_ (agent-checkout CREDENTIAL_RE)
- *   with their issued 43 characters, anywhere, also glued to other characters;
- * - the x402 agent key ak_, at the start of a token, with at least AK_MIN
- *   characters. x402 KEY_RE accepts 8, which ordinary ids would also match.
+ *   with their issued 43 characters;
+ * - the x402 agent key ak_ with at least AK_MIN characters. x402 KEY_RE
+ *   accepts 8, which ordinary ids would also match.
+ * All of them anywhere, also glued to other characters. An id with 20 or more
+ * such characters after "ak_" therefore counts as a credential too.
  */
 const AK_MIN = 20;
-const TOKEN_START = '(?<![A-Za-z0-9_-])';
 
 /** Results: the whole credential, written without gaps. */
 const CREDENTIAL_SHAPES = new RegExp(
-  `${body(TOKEN_RE)}|${body(AC_CREDENTIAL_RE)}|${TOKEN_START}ak_[A-Za-z0-9_-]{${AK_MIN},}`,
+  `${body(TOKEN_RE)}|${body(AC_CREDENTIAL_RE)}|ak_[A-Za-z0-9_-]{${AK_MIN},}`,
   'gi',
 );
 
@@ -231,7 +232,7 @@ const split = (prefix: string, length: number, gap: string) => `${[...prefix].jo
 const INVISIBLE = '[\\p{Cc}\\p{Cf}]*';
 const GAP = '[\\p{Cc}\\p{Cf}\\s]*';
 const CREDENTIAL_ARGUMENT = new RegExp(
-  `${['gb_live_', 'ac_live_', 'ac_test_'].map((p) => split(p, 43, GAP)).join('|')}|${TOKEN_START}${split('ak_', AK_MIN, INVISIBLE)}`,
+  `${['gb_live_', 'ac_live_', 'ac_test_'].map((p) => split(p, 43, GAP)).join('|')}|${split('ak_', AK_MIN, INVISIBLE)}`,
   'iu',
 );
 
@@ -500,14 +501,16 @@ const CATALOG_ITEM = {
   inventory_status: oneOf('available', 'sold_out', 'unknown'), observed_at: orNull(time), purchase_status: oneOf('buyable', 'browse_only'),
 };
 const catalogView = fields({ items: list(fields(CATALOG_ITEM)), total: count, next_cursor: orNull(match(CURSOR_RE)) });
+/** A catalog item has every field the Router always sends (all but observed_at), each readable. */
+const itemComplete = (i: any): boolean => Object.keys(CATALOG_ITEM).every((k) => k === 'observed_at' || (typeof i[k] === 'string' && i[k].trim() !== ''));
 /**
- * One page of a search. undefined (an unreadable answer) without `items`, or when none of its entries can be read: that
- * is not "no products". The cursor is a page offset, so one that is not ahead of the page asked for would repeat pages;
+ * One page of a search. undefined (an unreadable answer) without `items` or with any incomplete item: neither "no
+ * products" nor a partial list. The cursor is a page offset, so one that is not ahead of the page asked for would repeat pages;
  * it is dropped.
  */
 function searchView(raw: any, sentCursor: string | undefined): Record<string, any> | undefined {
   const out = catalogView(raw);
-  if (!out?.items || (raw.items.length > 0 && !out.items.some((i: any) => i.product_id))) return undefined;
+  if (!out?.items || out.items.length !== raw.items.length || !out.items.every(itemComplete)) return undefined;
   if (typeof out.next_cursor === 'string' && Number(out.next_cursor) <= Number(sentCursor ?? '0')) delete out.next_cursor;
   return out;
 }
@@ -538,8 +541,8 @@ function requestedProduct(raw: any, id: string): Record<string, any> | undefined
   if (raw.product_id !== id) throw new ProductMismatch();
   const d = detailView(raw);
   const complete =
-    d?.brand && d.face_currency && d.purchase_status && d.purchase_schema &&
-    d.packages?.length === raw.packages?.length && d.packages?.every((p: any) => p.package_id && p.face_amount);
+    d && itemComplete(d) && Object.keys(d.purchase_schema ?? {}).length > 0 &&
+    d.packages?.length === raw.packages?.length && d.packages?.every((p: any) => p.package_id?.trim() && p.face_amount);
   return complete ? d : undefined;
 }
 const quoteFields = fields({
@@ -800,16 +803,18 @@ function hundredths(v: unknown): bigint | null {
 }
 
 /**
- * Refuse a custom amount outside the min and max of the product detail. null =
- * go on: in range, equal to a package face amount (the Router sells that
- * package), or no usable range here, in which case the Router decides.
+ * Refuse a custom amount that the product detail (from requestedProduct) does
+ * not confirm. null = go on: equal to a package face amount (the Router sells
+ * that package) or between min and max. The step is left to the Router.
  */
 function outsideRange(face: string, detail: any): ToolResult | null {
-  const range = detail?.range;
+  const range = detail.range;
   const v = hundredths(face), min = hundredths(range?.min), max = hundredths(range?.max);
-  if (v === null || min === null || max === null || (v >= min && v <= max)) return null;
-  const packages = Array.isArray(detail.packages) ? detail.packages : [];
-  if (packages.some((p: any) => hundredths(p?.face_amount) === v)) return null;
+  if (detail.packages.some((p: any) => hundredths(p.face_amount) === v)) return null;
+  if (v === null || min === null || max === null) {
+    return fail('BAD_VALUE', `${INPUT_REASONS.no_range} No quote was requested.`, { allowed: { face_amount: detail.packages.map((p: any) => p.face_amount) } });
+  }
+  if (v >= min && v <= max) return null;
   return fail('BAD_VALUE', `face_amount must be ${rangeText(range)}. No quote was requested.`, { range });
 }
 
@@ -1011,10 +1016,10 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       const face = face_amount;
       if (face !== undefined) {
         if (!hundredths(face)) return fail('BAD_VALUE', INPUT_REASONS.format!);
-        // Check the range first, so an impossible amount never reaches the quote endpoint.
-        const detail = await giftCall(ctx.fetchFn, 'GET', `/v1/catalog/${encodeURIComponent(id)}`, cred).catch(() => null);
-        if (detail && (detail.status === 401 || detail.status === 429)) return fromResponse('read', detail);
-        const refused = detail?.status === 200 ? outsideRange(face, detailView(detail.json)) : null;
+        // Confirm the product and amount first: a quote reserves a supplier invoice, so without an answer none is requested.
+        const detail = await read(`/v1/catalog/${encodeURIComponent(id)}`, cred, (raw) => requestedProduct(raw, id), () => '');
+        if (detail.isError) return detail;
+        const refused = outsideRange(face, detail.structuredContent);
         if (refused) return refused;
       }
       const body: QuoteChoice = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId), tokenSymbol: token } };
