@@ -793,16 +793,71 @@ describe('bridge_status', () => {
     }
   });
 
-  it('payment_started counts as paid only with a recorded pay-in', async () => {
+  // The API's answer for a started order: no pay-in recorded, and never an earlierPayment.
+  const NO_PAYIN = { senderAddress: null, txHash: null, amountReceived: null, confirmedAt: null };
+  const started = (over: Record<string, any> = {}) => ({ status: 'payment_started', refundStatus: 'none', ...over, source: { ...NO_PAYIN, ...(over.source ?? {}) } });
+  const STARTED = 'A payment was started for this order. If you already sent it, do NOT send again; check status again shortly. If you have not sent anything, do not pay this order: request a new quote.';
+
+  it('payment_started without a recorded pay-in is neither payable nor received, in every tool', async () => {
+    const hidden = (text: string) => {
+      expect(text).not.toContain(SOL_OFF_CURVE);
+      expect(text).not.toContain('invoice.rozo.ai');
+      expect(text).not.toContain('5.05');
+      expect(text).not.toMatch(/"amount": "|"memo"|deposit/);
+    };
+    const { p, text } = await read(started());
+    expect(p).toMatchObject({ state: 'started_unconfirmed', guidance: STARTED, payin: { expected: null }, payout: { amount: null } });
+    hidden(text.replace(/"expiresAt": "[^"]*"/, ''));
+    for (const env of [ON, {}]) {
+      const s = await call('payment_status', { rozoPaymentId: ORDER_ID }, backend({ byId: () => ({ status: 200, json: order(BODY, started()) }) }).fn, undefined, env);
+      expect(s.p).toMatchObject({ state: 'started_unconfirmed', moneyDetected: false, guidance: STARTED, payin: { expected: null } });
+      hidden(s.text.replace(/"expiresAt": "[^"]*"/, ''));
+    }
+    let made: any = null;
+    const b = backend({ create: (c) => ({ status: 201, json: (made = order(c.body)) }), byOrder: () => (made ? { status: 200, json: made } : NOT_FOUND) });
+    const args = await confirmed(b.fn);
+    expect((await call('bridge_create_order', args, b.fn)).isError).toBe(false);
+    made = { ...made, status: 'payment_started', source: { ...made.source, ...NO_PAYIN } };
+    const again = await call('bridge_create_order', args, b.fn);
+    expect(again.p).toMatchObject({ error: { code: 'ORDER_NOT_PAYABLE' }, state: 'started_unconfirmed' });
+    expect(again.p.error.message).toContain(STARTED);
+    hidden(again.text);
+    expect(b.creates()).toHaveLength(1);
+  });
+
+  it('a started order past its expiry is expired, with a way out for funds that were sent', async () => {
+    const past = new Date(Date.now() - 1000).toISOString();
+    for (const over of [started({ expiresAt: past }), started({ status: 'payment_expired', expiresAt: past })]) {
+      const { p } = await read(over);
+      expect(p.state).toBe('expired');
+      expect(p.guidance).toMatch(/request a new quote\. If you did send funds, contact support with the order id \(rozoPaymentId\) at hi@rozo\.ai and do NOT pay again/);
+    }
+  });
+
+  it('a received amount that is not a number needs review and is never "processing"', async () => {
+    for (const amountReceived of ['abc', 'NaN', '', ' ', '-1', '5,05', '0x10', '1e3', {}]) {
+      for (const status of ['payment_unpaid', 'payment_started', 'payment_expired', 'payment_payin_completed']) {
+        const { p } = await read({ status, source: { ...NO_PAYIN, amountReceived, txHash: 'tx' } });
+        expect([amountReceived, status, p.state]).toEqual([amountReceived, status, 'needs_review']);
+        expect(p.guidance).toMatch(/could not be read\. Do not pay this order and do NOT pay again\. Contact hi@rozo\.ai/);
+      }
+    }
+    for (const amountReceived of ['5.05', '5.050000', 5.05]) expect((await read({ source: { ...NO_PAYIN, amountReceived } })).p.state).toBe('processing');
+    for (const amountReceived of ['0', '0.000000', 0]) expect((await read({ source: { ...NO_PAYIN, amountReceived } })).p.state).toBe('awaiting_payment');
+    const s = await call('payment_status', { rozoPaymentId: ORDER_ID }, backend({ byId: () => ({ status: 200, json: order(BODY, { source: { amountReceived: 'abc' } }) }) }).fn);
+    expect(s.p).toMatchObject({ state: 'needs_review', moneyDetected: true });
+  });
+
+  it('payment_started counts as paid with a recorded pay-in', async () => {
     const status = 'payment_started';
     const past = new Date(Date.now() - 1000).toISOString();
     const cases: [Record<string, unknown>, string][] = [
-      [{ status }, 'awaiting_payment'],
       [{ status, expiresAt: past }, 'expired'],
       [{ status, expiresAt: undefined }, 'unknown'],
       [{ status, source: { txHash: 'tx' } }, 'processing'],
       [{ status, expiresAt: past, source: { amountReceived: '5.05' } }, 'processing'],
       [{ status, source: { confirmedAt: past } }, 'processing'],
+      // Defensive only: the API does not send earlierPayment on a started order.
       [{ status, earlierPayment: { detected: true, chainId: '56', chainName: 'BNB Chain' } }, 'processing'],
     ];
     for (const [over, state] of cases) expect([over, (await read(over)).p.state]).toEqual([over, state]);

@@ -598,13 +598,15 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         const dst = obj(o.destination);
         const { state, guidance } = bridgeState(o, now());
         const refund = str(o.refundStatus, 32);
+        // Nothing to pay from: a second payment is the risk in this state.
+        const hideAmounts = state === 'started_unconfirmed';
         return ok({
           rozoPaymentId: o.id,
           status: str(o.status, 40),
           state,
           expiresAt: str(o.expiresAt, 40),
-          payin: { chainId: str(src.chainId, 16), token: str(src.tokenSymbol, 16), expected: str(src.amount, 40), received: str(src.amountReceived, 40), txHash: str(src.txHash) },
-          payout: { chainId: str(dst.chainId, 16), token: str(dst.tokenSymbol, 16), amount: str(dst.amount, 40), txHash: str(dst.txHash) },
+          payin: { chainId: str(src.chainId, 16), token: str(src.tokenSymbol, 16), expected: hideAmounts ? null : str(src.amount, 40), received: str(src.amountReceived, 40), txHash: str(src.txHash) },
+          payout: { chainId: str(dst.chainId, 16), token: str(dst.tokenSymbol, 16), amount: hideAmounts ? null : str(dst.amount, 40), txHash: str(dst.txHash) },
           ...(refund && refund !== 'none' ? { refund: { status: refund, txHash: str(o.refundTxHash) } } : {}),
           guidance:
             state === 'awaiting_payment'

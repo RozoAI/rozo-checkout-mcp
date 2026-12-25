@@ -116,7 +116,7 @@ export function isBridgeOrder(o: any): boolean {
   return orderOrigin(o) === 'bridge';
 }
 
-type State = 'awaiting_payment' | 'processing' | 'completed' | 'expired' | 'bounced' | 'refunded' | 'needs_review' | 'unknown';
+type State = 'awaiting_payment' | 'started_unconfirmed' | 'processing' | 'completed' | 'expired' | 'bounced' | 'refunded' | 'needs_review' | 'unknown';
 
 const PROCESSING = new Set(['payment_payin_completed', 'payment_bridging', 'payment_payout_started']);
 const CONTACT = `Contact ${SUPPORT.email} with the rozoPaymentId.`;
@@ -126,9 +126,18 @@ export function shortGuidance(u: NonNullable<ReturnType<typeof unsettledPayin>>)
   return `The amount received was short: ${u.received} of ${u.expected} ${u.currency ?? ''}. Do NOT send more, do NOT pay again and do not create a new order. ${CONTACT}`;
 }
 
-/** Did money arrive for this bridge order? payment_started alone is no sign of it: the order can still be unpaid. */
+/** A received amount that is there but is not a plain number. What arrived is then unknown. */
+function unreadableReceived(o: Record<string, any>): boolean {
+  const v = o.source?.amountReceived;
+  return v !== undefined && v !== null && !/^\d+(\.\d+)?$/.test(String(v));
+}
+
+/**
+ * Did money arrive for this bridge order? payment_started alone does not tell: the API looks for early or wrong-chain
+ * money on unpaid and expired orders only, so a started order can hold money that no field shows.
+ */
 export function bridgeMoneyDetected(o: Record<string, any>): boolean {
-  return moneyDetected(o.source, o.status === 'payment_started' ? 'payment_unpaid' : o.status);
+  return unreadableReceived(o) || moneyDetected(o.source, o.status === 'payment_started' ? 'payment_unpaid' : o.status);
 }
 
 /** State and advice of an order. Money that arrived is read the same way as in payment_status. */
@@ -142,6 +151,9 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
   // Never a top-up, also when the API allows one: the deposit address is not validated again here.
   if (unsettled?.kind === 'underpaid') return { state: 'needs_review', guidance: shortGuidance(unsettled) };
   if (unsettled) return { state: 'needs_review', guidance: unsettledGuidance(unsettled) };
+  if (unreadableReceived(o)) {
+    return { state: 'needs_review', guidance: `The amount received for this order could not be read. Do not pay this order and do NOT pay again. ${CONTACT}` };
+  }
   if (status === 'payment_payout_review') {
     return { state: 'needs_review', guidance: `The payment arrived and the payout waits for a check by the ROZO team. The money is safe. Do NOT pay again. ${CONTACT}` };
   }
@@ -153,7 +165,13 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
       return { state: 'unknown', guidance: `The expiry of this order could not be read, so do not pay it. If a payment was sent, do NOT pay again. ${CONTACT}` };
     }
     if (status === 'payment_expired' || expiresMs <= nowMs) {
-      return { state: 'expired', guidance: `Expired, no payment seen. Do not pay this order. If nothing was sent, request a new quote. If a payment was sent, do NOT pay again. ${CONTACT}` };
+      return { state: 'expired', guidance: `Expired, no payment seen. Do not pay this order. If nothing was sent, request a new quote. If you did send funds, contact support with the order id (rozoPaymentId) at ${SUPPORT.email} and do NOT pay again.` };
+    }
+    if (status === 'payment_started') {
+      return {
+        state: 'started_unconfirmed',
+        guidance: 'A payment was started for this order. If you already sent it, do NOT send again; check status again shortly. If you have not sent anything, do not pay this order: request a new quote.',
+      };
     }
     return { state: 'awaiting_payment', guidance: 'No payment seen yet. If it was already sent, wait and poll again in about 15 seconds; do not send it twice.' };
   }

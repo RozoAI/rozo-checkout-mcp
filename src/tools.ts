@@ -777,7 +777,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           payin: {
             chainId: str(source.chainId),
             tokenSymbol: str(source.tokenSymbol),
-            expected: str(source.amount),
+            expected: bridge?.state === 'started_unconfirmed' ? null : str(source.amount),
             amountUnit: str(source.amountUnit),
             received: str(source.amountReceived),
             txHash: str(source.txHash, 200),
