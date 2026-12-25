@@ -4,22 +4,27 @@ All notable changes to this server are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). A new public capability raises the minor version, a fix or a
 text change the patch version. "Hidden" tools are not registered on the public server.
 
-## [Unreleased]
+## [0.8.0] - 2026-12-25
 
 ### Added
 
+- The four bridge tools are public: `bridge_supported`, `bridge_quote`, `bridge_create_order` and `bridge_status`. USDC between
+  Base and Stellar, both directions, up to 10,000 USDC per order, counted on the amount the user pays, fee included. The
+  public server has 18 tools (14 + 4).
 - `GET /version`: the server version, the tools it lists now with their capability classes and a SHA-256 of their input
   schema, and which optional tool groups are on.
 - This changelog.
 
 ### Changed
 
-- Bridge tools (hidden): `bridge_status` with a `quoteId` compares the unpaid order with the quote, the recipient address
+- `quote_invoice`, `create_deposit_order`, `list_crypto_merchants` and the server instructions say which Coinbase links can be
+  submitted for a quote. Text only.
+- `bridge_status` with a `quoteId` compares the unpaid order with the quote, the recipient address
   included, and says not to pay an order that differs. With only a `rozoPaymentId` it says first that it cannot check this.
-- Bridge tools (hidden): `PRICE_CHANGED`, `QUOTE_EXPIRED` and `QUOTE_CHANGED` say not to pay again if a payment was already
+- Bridge tools: `PRICE_CHANGED`, `QUOTE_EXPIRED` and `QUOTE_CHANGED` say not to pay again if a payment was already
   sent.
-- Bridge tools (hidden): `bridge_status` for an expired quote without an order asks for a new quote instead of a retry.
-- Bridge tools (hidden): an order that comes back under another app is `ORDER_MISMATCH` in both `bridge_create_order` and
+- `bridge_status` for an expired quote without an order asks for a new quote instead of a retry.
+- Bridge tools: an order that comes back under another app is `ORDER_MISMATCH` in both `bridge_create_order` and
   `bridge_status`.
 
 ## [0.7.0] - 2026-12-23

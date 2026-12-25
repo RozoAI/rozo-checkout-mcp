@@ -42,7 +42,7 @@ import {
 } from './order-state';
 import { SUPPORT, normalizeContactEmail } from './support';
 import { paymentOptions } from './payment-options';
-import { NOT_FOUND_MESSAGE, findMerchant, listMerchants, loadDirectory, resolveMerchant } from './merchants';
+import { COINBASE_LINK_NOTE, NOT_FOUND_MESSAGE, findMerchant, listMerchants, loadDirectory, resolveMerchant } from './merchants';
 
 /** Minimum time left on both the Rozo order and the Coinbase link before we hand out a deposit. */
 export const MIN_REMAINING_MS = 10 * 60 * 1000;
@@ -440,7 +440,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         'Answers what a specific OpenRouter top-up or other AI service invoice charges, whether it can still be paid through Rozo Checkout, and which coins can pay it. ' +
         'Takes the payment link URL and returns the merchant, invoice amount, callerPays (the total USD charged: invoice plus the Rozo service fee; also callerPaysAtomicUsdc in 6-decimal units), ' +
         'the breakdown original (invoice face value), serviceFee and feeBps (fee rate in basis points, 100 = 1%), the link expiry, payability and supportedSources: the coins THIS invoice can be paid with. ' +
-        'The exact amount to send in a given coin, which adds bridge and network fees, or the FX spread on a native coin, on top of callerPays, comes from create_deposit_order. Offer a native coin (ETH, BNB, POL, SOL, and the Beta LTC, DOGE, BCH) only when it appears in supportedSources. Creates nothing and moves no funds.',
+        'The exact amount to send in a given coin, which adds bridge and network fees, or the FX spread on a native coin, on top of callerPays, comes from create_deposit_order. Offer a native coin (ETH, BNB, POL, SOL, and the Beta LTC, DOGE, BCH) only when it appears in supportedSources. Creates nothing and moves no funds. ' +
+        COINBASE_LINK_NOTE,
       inputSchema: { url: linkUrlSchema },
       annotations: { title: 'Quote an AI service invoice', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -493,7 +494,9 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         'For TRON or TON the result carries the receiving address, the exact amount, the TON comment when one is required, the fees and expiresAt, and no rozoPaymentId: track it with payment_status and the url. ' +
         NATIVE_NOTE +
         ' ' +
-        TRON_TON_NOTE,
+        TRON_TON_NOTE +
+        ' ' +
+        COINBASE_LINK_NOTE,
       inputSchema: {
         url: linkUrlSchema,
         chainId: z
@@ -847,7 +850,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     {
       title: 'List crypto merchants',
       description:
-        'Lists the services in the public ROZO Checkout directory (checkout.rozo.ai/services) and how each is paid with crypto: payVia "this_server" (pay its payment link here) or "web_checkout" (pay on the web page). Optional category filter ("Model provider" or "other"). Reads checkout.rozo.ai/services.json; source says "live" or "snapshot" (bundled copy used when it is unreachable).',
+        'Lists the services in the public ROZO Checkout directory (checkout.rozo.ai/services) and how each is paid with crypto: payVia "this_server" (pay its payment link here) or "web_checkout" (pay on the web page). Optional category filter ("Model provider" or "other"). Reads checkout.rozo.ai/services.json; source says "live" or "snapshot" (bundled copy used when it is unreachable). ' +
+        COINBASE_LINK_NOTE,
       inputSchema: { category: z.string().max(64).optional().describe('Filter: "Model provider" or "other".') },
       annotations: { title: 'List crypto merchants', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },

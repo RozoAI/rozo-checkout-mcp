@@ -13,3 +13,8 @@ routes = [
 
 [assets]
 directory = "./public"
+
+# Bridge tools (README "Bridge"). To close them: remove both lines and deploy.
+[vars]
+EXPOSE_BRIDGE_TOOLS = "true"
+BRIDGE_MAX_ORDER_USD = "10000" # per order, on the amount the user pays, fee included

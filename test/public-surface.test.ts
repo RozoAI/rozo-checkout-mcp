@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { handleMcp, type Env } from '../src/index';
 import { sha256Hex } from '../src/sha256';
 
-/* The public surface with every hidden flag off. The snapshot was recorded on 86be4d6, before the bridge order cap and
+/* The surface with every optional flag off, which is what a rollback of the bridge leaves (the public configuration is in
+ * committed-config.test.ts). The snapshot was recorded on 86be4d6, before the bridge order cap and
  * route table existed. A deliberate change of a public tool updates it (npx vitest run -u); a change of a hidden tool
  * must not. */
 
@@ -66,15 +67,15 @@ describe('public surface with EXPOSE_BRIDGE_TOOLS off', () => {
           "payment_status": "76c4ddccc6cd1790",
           "supported_coins": "1e2a2f2b9d9fd114",
         },
-        "initialize": "7cddd2c4228171a2",
+        "initialize": "56de8c3b6c2dc406",
         "tools": {
-          "create_deposit_order": "c970283350f8cdc5",
+          "create_deposit_order": "ca88cbe44c503970",
           "find_crypto_merchant": "ed3ed13b8a827191",
           "funding_capabilities": "a2d6f8210b3c18e3",
-          "list_crypto_merchants": "d7e6e5ba257c9d65",
+          "list_crypto_merchants": "eafbc66f03a89332",
           "payment_options": "7b513988432e7b07",
           "payment_status": "b8aefa1b4a70fca0",
-          "quote_invoice": "b06d1e7b65aa7cd3",
+          "quote_invoice": "0d3bae886b408db5",
           "stellar_wallet_create_order": "3b11e124f3ad87d1",
           "stellar_wallet_get_signing_request": "23ecb16d87a9195c",
           "stellar_wallet_order_status": "c03ce88bd1dfe4d0",
@@ -83,7 +84,7 @@ describe('public surface with EXPOSE_BRIDGE_TOOLS off', () => {
           "supported_coins": "416597ea99d40d97",
           "upi_create_checkout": "8720f06f6be915c3",
         },
-        "toolsList": "caed18ba63ea1b0b",
+        "toolsList": "3507e1d94db45dd6",
       }
     `);
   });

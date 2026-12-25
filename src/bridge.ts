@@ -91,6 +91,9 @@ const QUOTE_ID_RE = /^bq1_([0-9a-z]{8,9})_([0-9a-f]{32})_([0-9a-f]{32})$/;
 const NO_MEMO = 'No memo is sent to the recipient. If the recipient is an exchange that needs a memo, do not continue.';
 const DESTINATION_LIMIT =
   'The server refuses malformed, known compromised and burn addresses and the USDC and USDT contracts it uses, nothing more: the user must double check the destination; a wrong address cannot be recovered.';
+const CHECK_ADDRESSES =
+  'Before confirming, the user compares the recipient address character by character with the one they were given; before paying, the deposit address in their wallet with the one returned.';
+const MANUAL_HANDLING = `Underpayment, a payment in the wrong asset and refunds are handled manually by support (${SUPPORT.email}).`;
 const DO_NOT_REPEAT = 'Do NOT pay and do not create another order for this request.';
 
 type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
@@ -175,6 +178,15 @@ function requireWithinCap(micros: bigint, cap: bigint, what: string): void {
 
 const routeText = (): string =>
   BRIDGE_ROUTES.map((r) => `${chainOf(r.from).label} ${r.fromToken === chainOf(r.from).usdt ? 'USDT' : 'USDC'} to ${chainOf(r.to).label} USDC`).join('; ') || 'none';
+
+const limitText = (cap: bigint | null): string =>
+  cap === null
+    ? 'The limit per order is in bridge_supported.'
+    : `Limit: ${fromMicros(cap)} USDC per order, counted on the amount the user pays, fee included; when a fee applies, the most that can arrive is slightly less.`;
+
+/** The public terms of the bridge, for the server instructions. */
+export const bridgeTerms = (maxOrderUsd: unknown): string =>
+  `Routes: ${routeText()}; nothing else. ${limitText(parseOrderCap(maxOrderUsd))} ${CHECK_ADDRESSES} ${MANUAL_HANDLING}`;
 
 const isListed = (p: Plan): boolean =>
   BRIDGE_ROUTES.some((r) => r.from === p.from && r.fromToken === sourceContract(p) && r.to === p.to && r.toToken === chainOf(p.to).usdc);
@@ -520,7 +532,8 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
       title: 'Supported bridge routes',
       description:
         'Which chains and tokens can I bridge from, and on which chains can the recipient get USDC? Live list of routes; any other pair is refused. ' +
-        'Also returns the amount limits. Read-only, creates nothing.',
+        `Routes of this server: ${routeText()}. ` +
+        `Also returns the amount limits. ${limitText(orderCap)} Read-only, creates nothing.`,
       inputSchema: {},
       annotations: { title: 'Supported bridge routes', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -556,9 +569,9 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
       title: 'Quote a bridge payment',
       description:
         'What do I have to send so that this address gets exactly this much USDC on that chain? Returns the amount to send, the fee inside it, and a quoteId valid for 5 minutes. ' +
-        `Routes: ${routeText()}. Any other route is refused. ` +
+        `Routes: ${routeText()}. Any other route is refused. ${limitText(orderCap)} ` +
         'Read-only: no order, no deposit address. Show the whole quote to the user before bridge_create_order. ' +
-        DESTINATION_LIMIT,
+        `${DESTINATION_LIMIT} ${CHECK_ADDRESSES}`,
       inputSchema: planSchema,
       annotations: { title: 'Quote a bridge payment', readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
@@ -598,7 +611,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         'The user pays once from their own wallet; this server never holds keys or funds, and an unpaid order expires at no cost. ' +
         'Never retry on a timeout or an unknown outcome, and never take a new quote then, without first checking bridge_status with the same quoteId. One quoteId can only ever make one order. ' +
         'quoteId only catches accidental changes since the quote; it does not prove that the user confirmed anything. ' +
-        DESTINATION_LIMIT,
+        `${DESTINATION_LIMIT} ${CHECK_ADDRESSES} ${limitText(orderCap)} ${MANUAL_HANDLING}`,
       inputSchema: {
         ...planSchema,
         sendAmount: z.string().max(24).describe('send.amount of the quote the user confirmed.'),
@@ -678,7 +691,8 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
       title: 'Bridge order status',
       description:
         'Did my bridge payment arrive, and has the recipient been paid? Pass rozoPaymentId, or quoteId when bridge_create_order gave no clear answer. ' +
-        'Only for orders made with bridge_create_order; use payment_status for others. Read-only.',
+        'Only for orders made with bridge_create_order; use payment_status for others. Read-only. ' +
+        MANUAL_HANDLING,
       inputSchema: {
         rozoPaymentId: z.string().max(64).optional().describe('rozoPaymentId from bridge_create_order.'),
         quoteId: z.string().max(128).optional().describe('quoteId from bridge_quote (use instead of rozoPaymentId).'),
