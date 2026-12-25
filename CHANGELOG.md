@@ -10,6 +10,13 @@ text change the patch version. "Hidden" tools are not registered on the public s
 
 - Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
 
+## [0.10.2] - 2026-12-25
+
+### Changed
+
+- Gift cards on Stellar (off, `EXPOSE_GIFT_STELLAR`): a quote whose total cannot be sent on Stellar is not orderable, the
+  texts say that the amount to send is the total, and USDC on Stellar is listed once. Nothing changes while it is off.
+
 ## [0.10.1] - 2026-12-25
 
 ### Added

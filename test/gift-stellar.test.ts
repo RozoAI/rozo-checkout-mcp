@@ -131,7 +131,7 @@ describe('gift_quote on Stellar', () => {
       const out = await call('gift_quote', { ...QUOTE, chainId, tokenSymbol: 'usdc' }, fn);
       expect(calls.map((c) => c.body)).toEqual([{ product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', source: { chainId: '1500', tokenSymbol: 'USDC', stellarWallet: true } }]);
       expect(out.payload).toEqual(quoteBody(SOURCE));
-      expect(out.summary).toMatch(/source USDC on Stellar \(chainId 1500\).*Payable quote_id.*total is also the exact amount to send.*text memo.*required.*starts with G.*Pay only once/);
+      expect(out.summary).toMatch(/source USDC on Stellar \(chainId 1500\).*Payable quote_id.*The amount to send is exactly total; no fee is added to it.*any other amount.*do not pay then, and contact Rozo support.*text memo.*required.*starts with G.*Pay only once/);
     }
   });
 
@@ -144,6 +144,20 @@ describe('gift_quote on Stellar', () => {
     }
     // The mode without its chain and token.
     expect((await call('gift_quote', QUOTE, api({ status: 200, json: quoteBody({ stellarWallet: true }) }).fn)).payload).toMatchObject({ status: 'not_orderable', quote_id: null });
+  });
+
+  it('a total that cannot be sent on Stellar is not orderable', async () => {
+    const quoted = (amount: unknown, source?: unknown) => ({ status: 200, json: { ...quoteBody(source), total: { amount, currency: 'USDC' } } });
+    for (const amount of ['30.50000001', '0.00000001', '0', '0.0000000', '-30.5', '3.05e1', '1e-7', 30.5, null, undefined, '']) {
+      const out = await call('gift_quote', QUOTE, api(quoted(amount)).fn);
+      expect(out.payload, String(amount)).toMatchObject({ status: 'not_orderable', reason: 'amount_not_exact', quote_id: null });
+      expect(out.summary).toMatch(/do NOT ask the user to confirm it and do not order it/);
+      expect(out.raw).not.toContain(QUOTE_ID);
+    }
+    for (const amount of ['0.0000001', '30.5000001', '30.50000000', '30']) expect((await call('gift_quote', QUOTE, api(quoted(amount)).fn)).payload, amount).toMatchObject({ status: 'payable', quote_id: QUOTE_ID });
+    // Another chain keeps its rule.
+    const base = { chainId: '8453', tokenSymbol: 'USDC' };
+    for (const amount of ['30.50000001', '0']) expect((await call('gift_quote', { ...QUOTE, ...base }, api(quoted(amount, base)).fn)).payload.status).toBe('payable');
   });
 
   it('XLM is refused before any request, and other coins never send the mode', async () => {
@@ -165,9 +179,26 @@ describe('gift_quote on Stellar', () => {
       packages: [{ package_id: 'netflix-usa<&>30', face_amount: '30' }],
       purchase_schema: { type: 'object', properties: { product_id: { const: 'netflix-usa' }, package_id: { type: 'string', enum: ['netflix-usa<&>30'] }, source: source(pairs) } },
     });
-    const out = await call('gift_product_detail', { product_id: 'netflix-usa' }, api({ status: 200, json: detail([{ ...pair, intent: 'stellar_payin_contracts' }, { chainId: '1500', tokenSymbol: 'XLM' }]) }).fn);
-    expect(out.payload).toEqual(detail([pair]));
-    expect(out.summary).toMatch(/then gift_quote\.$/);
+    const contract = { ...pair, intent: 'stellar_payin_contracts' }, wallet = { ...pair, stellarWallet: true }, xlm = { chainId: '1500', tokenSymbol: 'XLM' };
+    // Both modes, in either order, are one way to pay here.
+    for (const pairs of [[contract, xlm], [contract, wallet], [wallet, xlm, contract], [pair, contract, wallet]]) {
+      const out = await call('gift_product_detail', { product_id: 'netflix-usa' }, api({ status: 200, json: detail(pairs) }).fn);
+      expect(out.payload).toEqual(detail([pair]));
+      expect(out.summary).toMatch(/then gift_quote\.$/);
+    }
+  });
+
+  it('the pairs of other chains are as the Router sent them, also twice, with the flag on or off', async () => {
+    const base = { chainId: '8453', tokenSymbol: 'USDC' }, sol = { chainId: '900', tokenSymbol: 'SOL' };
+    const detail = (pairs: unknown[]) => ({
+      product_id: 'netflix-usa', brand: 'Netflix', category: 'gift_card', country: 'US', face_currency: 'USD', inventory_status: 'available', observed_at: null, purchase_status: 'buyable',
+      packages: [{ package_id: 'netflix-usa<&>30', face_amount: '30' }],
+      purchase_schema: { type: 'object', properties: { product_id: { const: 'netflix-usa' }, package_id: { type: 'string', enum: ['netflix-usa<&>30'] }, source: { type: 'object', properties: { chainId: { type: 'string', enum: ['8453', '900'] } }, 'x-allowed-pairs': pairs } } },
+    });
+    for (const env of [ON, { ...ON, EXPOSE_GIFT_STELLAR: undefined }]) {
+      const json = detail([base, sol, base]);
+      expect((await rpc('tools/call', { name: 'gift_product_detail', arguments: { product_id: 'netflix-usa' } }, api({ status: 200, json }).fn, env)).result.structuredContent).toEqual(json);
+    }
   });
 });
 
@@ -393,6 +424,35 @@ describe('no second payment on Stellar', () => {
 });
 
 describe('wording with the flag on', () => {
+  /** What the texts of other chains say about fees. On Stellar the amount to send is the total. */
+  const GENERIC = /added on the paying side|not in total|estimated amount to send|only what the order settles|total is not the amount to send|network and bridge fee/;
+  const FEES = { network_fee: usdc('0.05') };
+
+  it('no text about fees on top of the total in a quote or an order', async () => {
+    const quotes = [{}, { status: 'indicative', reason: 'purchase_paused', quote_id: null }].map((x) => ({ ...quoteBody(), ...FEES, source_estimate: usdc('30.55'), ...x }));
+    const texts = await Promise.all(quotes.map(async (json) => (await call('gift_quote', QUOTE, api({ status: 200, json }).fn)).summary));
+    for (const extra of [{}, pay({ amount: '30.55' }), { next_action: WAIT }, { payment_detected: true, next_action: WAIT }, { payment_status: 'expired', next_action: { type: 'requote' } }]) {
+      const json = orderBody({ ...FEES, ...extra });
+      texts.push((await status(json)).summary);
+      for (const code of [200, 201]) texts.push((await call('gift_create_order', CREATE, api((m) => ({ status: m === 'POST' ? code : 200, json })).fn)).summary);
+    }
+    texts.push((await call('gift_list_orders', {}, api({ status: 200, json: { orders: [orderBody(FEES)] } }).fn)).summary);
+    for (const text of texts) expect(text).not.toMatch(GENERIC);
+    expect((await status(orderBody())).summary).toContain('30.5 USDC is the full amount to send (exactly the total above, no fee is added to it)');
+    expect((await status(orderBody(pay({ amount: '30.55' })))).summary).toMatch(/do NOT pay\. The amount to send does not fit the total.*Do NOT send anything; contact Rozo support/);
+  });
+
+  it('other chains keep their texts about fees', async () => {
+    const base = { chainId: '8453', tokenSymbol: 'USDC' };
+    const quoted = await call('gift_quote', { ...QUOTE, ...base }, api({ status: 200, json: { ...quoteBody(base), ...FEES, source_estimate: usdc('30.55') } }).fn);
+    for (const part of ['(added on the paying side, not in total)', 'estimated amount to send 30.55 USDC', 'total is not the amount to send']) expect(quoted.summary).toContain(part);
+    const { memo: _m, stellarWallet: _w, ...rest } = PAYMENT;
+    const order = orderBody({ ...FEES, next_action: { type: 'pay', pay_by: PAY_BY, payment: { ...rest, ...base, tokenAddress: BRIDGE_CHAINS.base.usdc, receiverAddress: `0x${'cd'.repeat(20)}`, amount: '30.55' } } });
+    // The chain of the order decides, not the one the caller names.
+    for (const args of [{ ...STATUS, ...base }, STATUS]) expect((await status(order, args)).summary).toContain('(added on the paying side, not in total)');
+    expect((await status(order, { ...STATUS, ...base })).summary).toContain('total above is only what the order settles');
+  });
+
   it('instructions and the quote and create descriptions have the terms; only those tools change, and no schema', async () => {
     const env: Env = { ...ON, EXPOSE_BRIDGE_TOOLS: 'true', BRIDGE_MAX_ORDER_USD: '10000' };
     const { EXPOSE_GIFT_STELLAR: _s, ...off } = env;
