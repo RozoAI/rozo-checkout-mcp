@@ -99,15 +99,34 @@ export const BRIDGE_APP_ID = 'rozoAgent';
 /** Start of the orderId that bridge_create_order gives every order. */
 export const BRIDGE_ORDER_PREFIX = 'mcp_b_';
 
-/** Was this order made by bridge_create_order? The API returns the appId and orderId it was created with. Unclear is no. */
+/**
+ * Was this order made by bridge_create_order? The API returns the appId and orderId it was created with. 'unclear' when
+ * either is not there to read: such an order may be a bridge order, so it is never told to top up.
+ */
+export function orderOrigin(o: any): 'bridge' | 'other' | 'unclear' {
+  const [appId, orderId] = [o?.appId, o?.orderId];
+  if (typeof appId !== 'string' || !appId || typeof orderId !== 'string' || !orderId) return 'unclear';
+  return appId === BRIDGE_APP_ID && orderId.startsWith(BRIDGE_ORDER_PREFIX) ? 'bridge' : 'other';
+}
+
 export function isBridgeOrder(o: any): boolean {
-  return o?.appId === BRIDGE_APP_ID && typeof o.orderId === 'string' && o.orderId.startsWith(BRIDGE_ORDER_PREFIX);
+  return orderOrigin(o) === 'bridge';
 }
 
 type State = 'awaiting_payment' | 'processing' | 'completed' | 'expired' | 'bounced' | 'refunded' | 'needs_review' | 'unknown';
 
 const PROCESSING = new Set(['payment_payin_completed', 'payment_bridging', 'payment_payout_started']);
 const CONTACT = `Contact ${SUPPORT.email} with the rozoPaymentId.`;
+
+/** Advice for a short payment that must not be topped up. */
+export function shortGuidance(u: NonNullable<ReturnType<typeof unsettledPayin>>): string {
+  return `The amount received was short: ${u.received} of ${u.expected} ${u.currency ?? ''}. Do NOT send more, do NOT pay again and do not create a new order. ${CONTACT}`;
+}
+
+/** Did money arrive for this bridge order? payment_started alone is no sign of it: the order can still be unpaid. */
+export function bridgeMoneyDetected(o: Record<string, any>): boolean {
+  return moneyDetected(o.source, o.status === 'payment_started' ? 'payment_unpaid' : o.status);
+}
 
 /** State and advice of an order. Money that arrived is read the same way as in payment_status. */
 export function bridgeState(o: Record<string, any>, nowMs: number): { state: State; guidance: string } {
@@ -118,22 +137,20 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
   if (fundsSeen(o)) return { state: 'processing', guidance: FUNDS_SEEN_GUIDANCE };
   const unsettled = unsettledPayin(o);
   // Never a top-up, also when the API allows one: the deposit address is not validated again here.
-  if (unsettled?.kind === 'underpaid') {
-    return { state: 'needs_review', guidance: `The amount received was short: ${unsettled.received} of ${unsettled.expected} ${unsettled.currency ?? ''}. Do NOT send more, do NOT pay again and do not create a new order. ${CONTACT}` };
-  }
+  if (unsettled?.kind === 'underpaid') return { state: 'needs_review', guidance: shortGuidance(unsettled) };
   if (unsettled) return { state: 'needs_review', guidance: unsettledGuidance(unsettled) };
   if (status === 'payment_payout_review') {
     return { state: 'needs_review', guidance: `The payment arrived and the payout waits for a check by the ROZO team. The money is safe. Do NOT pay again. ${CONTACT}` };
   }
   if (PROCESSING.has(status)) return { state: 'processing', guidance: 'Payment received; paying the recipient. Do NOT pay again; poll again in about 15 seconds.' };
   if (status === 'payment_unpaid' || status === 'payment_started' || status === 'payment_expired') {
-    if (moneyDetected(o.source, status)) return { state: 'processing', guidance: 'Funds detected. Do NOT pay again; poll again in about 15 seconds.' };
+    if (bridgeMoneyDetected(o)) return { state: 'processing', guidance: 'Funds detected. Do NOT pay again; poll again in about 15 seconds.' };
     const expiresMs = Date.parse(String(o.expiresAt));
     if (status !== 'payment_expired' && !Number.isFinite(expiresMs)) {
       return { state: 'unknown', guidance: `The expiry of this order could not be read, so do not pay it. If a payment was sent, do NOT pay again. ${CONTACT}` };
     }
     if (status === 'payment_expired' || expiresMs <= nowMs) {
-      return { state: 'expired', guidance: `Expired, no payment seen. Do not pay this order. If nothing was sent, get a new bridge_quote. If a payment was sent, do NOT pay again. ${CONTACT}` };
+      return { state: 'expired', guidance: `Expired, no payment seen. Do not pay this order. If nothing was sent, request a new quote. If a payment was sent, do NOT pay again. ${CONTACT}` };
     }
     return { state: 'awaiting_payment', guidance: 'No payment seen yet. If it was already sent, wait and poll again in about 15 seconds; do not send it twice.' };
   }

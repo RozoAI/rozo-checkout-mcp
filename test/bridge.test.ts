@@ -410,6 +410,40 @@ describe('bridge_create_order', () => {
     });
   });
 
+  it('refuses a deposit address that is a burn address or a token contract', async () => {
+    const c = BRIDGE_CHAINS;
+    const cases: [string, string, string[]][] = [
+      ['base', 'USDC', ['0x' + '0'.repeat(40), '0x' + '0'.repeat(36) + 'dEaD', c.base.usdc, toChecksumAddress(c.base.usdc), c.bnb.usdt]],
+      ['solana', 'USDC', ['1'.repeat(32), '1nc1nerator11111111111111111111111111111111', c.solana.usdc, c.solana.usdt]],
+      ['stellar', 'USDC', ['G' + 'A'.repeat(52) + 'WHF', c.stellar.usdc]],
+    ];
+    for (const [sourceChain, sourceToken, addresses] of cases) {
+      for (const receiverAddress of addresses) {
+        const b = backend({ create: (x) => ({ status: 201, json: order(x.body, { source: { receiverAddress } }) }) });
+        const out = await call('bridge_create_order', await confirmed(b.fn, { ...PLAN, destinationChain: 'polygon', sourceChain, sourceToken }), b.fn);
+        expect([receiverAddress, out.p.error?.code]).toEqual([receiverAddress, 'BAD_DEPOSIT_ADDRESS']);
+        expect(out.p.error.message).toMatch(/Do NOT send anything/);
+        expect(out.p.deposit).toBeUndefined();
+        expect(out.text).not.toContain('invoice.rozo.ai');
+      }
+    }
+  });
+
+  it('every replayed instruction starts with a warning not to send twice', async () => {
+    const WARNING = 'If you already sent this payment, do NOT send again; check bridge_status.';
+    for (const plan of [PLAN, { ...PLAN, destinationChain: 'stellar', destinationAddress: G }]) {
+      const b = backend();
+      const args = await confirmed(b.fn, plan);
+      expect((await call('bridge_create_order', args, b.fn)).p.instructions).not.toContain(WARNING);
+      expect((await call('bridge_create_order', args, b.fn)).p.instructions[0]).toBe(WARNING);
+    }
+    let made: any = null;
+    const lost = backend({ create: (c) => { made = order(c.body); return 'throw'; }, byOrder: () => (made ? { status: 200, json: made } : NOT_FOUND) });
+    expect((await call('bridge_create_order', await confirmed(lost.fn), lost.fn)).p.instructions[0]).toBe(WARNING);
+    const old = backend({ create: (c) => ({ status: 200, json: (made = order(c.body)) }), byId: () => ({ status: 200, json: made }) });
+    expect((await call('bridge_create_order', await confirmed(old.fn), old.fn)).p.instructions[0]).toBe(WARNING);
+  });
+
   it('a repeated call returns the same order and creates no second one', async () => {
     const b = backend();
     const args = await confirmed(b.fn);
@@ -759,6 +793,26 @@ describe('bridge_status', () => {
     }
   });
 
+  it('payment_started counts as paid only with a recorded pay-in', async () => {
+    const status = 'payment_started';
+    const past = new Date(Date.now() - 1000).toISOString();
+    const cases: [Record<string, unknown>, string][] = [
+      [{ status }, 'awaiting_payment'],
+      [{ status, expiresAt: past }, 'expired'],
+      [{ status, expiresAt: undefined }, 'unknown'],
+      [{ status, source: { txHash: 'tx' } }, 'processing'],
+      [{ status, expiresAt: past, source: { amountReceived: '5.05' } }, 'processing'],
+      [{ status, source: { confirmedAt: past } }, 'processing'],
+      [{ status, earlierPayment: { detected: true, chainId: '56', chainName: 'BNB Chain' } }, 'processing'],
+    ];
+    for (const [over, state] of cases) expect([over, (await read(over)).p.state]).toEqual([over, state]);
+  });
+
+  it('an awaited order hidden by PRICE_CHANGED is called not payable', async () => {
+    const { p } = await read({});
+    expect(p.guidance).toMatch(/answered PRICE_CHANGED for it, this order is not payable: do not pay it, request a new quote\. Otherwise,/);
+  });
+
   it('a refunded order asks to wait for the refund before a replacement', async () => {
     expect((await read({ status: 'payment_refunded', refundStatus: 'sent' })).p.guidance).toMatch(/do not create a replacement order until the refund has arrived/);
   });
@@ -822,6 +876,8 @@ describe('payment_status on a bridge order', () => {
       [{ expiresAt: undefined }, false],
       [{ expiresAt: new Date(Date.now() - 1000).toISOString() }, false],
       [{ status: 'payment_expired' }, false],
+      [{ status: 'payment_started' }, false],
+      [{ status: 'payment_started', ...paid }, true],
       [paid, true],
       [{ status: 'payment_payin_completed' }, true],
       [{ status: 'payment_payout_review' }, true],
@@ -840,7 +896,16 @@ describe('payment_status on a bridge order', () => {
     }
   });
 
-  it('an order that is not clearly a bridge order keeps the general answer', async () => {
+  it('names no bridge tool, because the tools may be hidden', async () => {
+    const past = new Date(Date.now() - 1000).toISOString();
+    for (const over of [{}, { status: 'payment_expired' }, { expiresAt: past }, { expiresAt: undefined }, { status: 'payment_started' }, { status: 'something_new' }]) {
+      const { status } = await both(over, {});
+      expect(status.text).not.toMatch(/bridge_/);
+    }
+    expect((await both({ status: 'payment_expired' }, {})).status.p.guidance).toMatch(/If nothing was sent, request a new quote\./);
+  });
+
+  it('an order that clearly is another one keeps the general answer; an unclear one is never told to top up', async () => {
     const read = async (over: Record<string, unknown>) => {
       const b = backend({ byId: () => ({ status: 200, json: order(BODY, { amountMismatch: short, ...over }) }) });
       const router = (async (url: string, init?: RequestInit) =>
@@ -851,8 +916,17 @@ describe('payment_status on a bridge order', () => {
     expect(JSON.parse(plain)).toMatchObject({ coinbaseSettled: false, coinbaseStatus: 'ACTIVE', unsettledPayin: { canTopUp: true } });
     expect(plain).toContain('sending exactly the missing amount');
     expect(plain).not.toContain('"state"');
-    const unclear = [{ appId: undefined }, { orderId: undefined }, { orderId: null }, { appId: 'merchant_x' }, { orderId: 'scan_1' }, { orderId: 'x_mcp_b_1' }, { orderId: 1 }];
+    const unclear = [{ appId: undefined }, { orderId: undefined }, { orderId: null }, { orderId: '' }, { orderId: 1 }, { appId: null }, { appId: 1 }, { appId: 'merchant_x', orderId: undefined }];
     const noTime = (s: string) => s.replace(/"expiresAt": "[^"]*"/, '');
-    for (const over of unclear) expect(noTime(await read(over))).toBe(noTime(plain));
+    for (const over of [{ appId: 'merchant_x' }, { orderId: 'scan_1' }, { orderId: 'x_mcp_b_1' }]) expect(noTime(await read(over))).toBe(noTime(plain));
+    for (const over of unclear) {
+      for (const status of ['payment_unpaid', 'payment_expired']) {
+        const text = await read({ ...over, status });
+        const p = JSON.parse(text);
+        expect(p).toMatchObject({ moneyDetected: true, unsettledPayin: { kind: 'underpaid', canTopUp: false } });
+        expect(p.guidance).toMatch(/^The amount received was short: 3 of 5\.05 USDT\. Do NOT send more, do NOT pay again.*Contact hi@rozo\.ai/);
+        expect(text).not.toMatch(/sending exactly|completes it/);
+      }
+    }
   });
 });

@@ -31,11 +31,13 @@ import {
   BOUNCED_GUIDANCE,
   FUNDS_SEEN_GUIDANCE,
   REFUNDED_GUIDANCE,
+  bridgeMoneyDetected,
   bridgeState,
   fundsSeen,
   isBounced,
-  isBridgeOrder,
   moneyDetected,
+  orderOrigin,
+  shortGuidance,
   unsettledGuidance,
   unsettledPayin,
 } from './order-state';
@@ -744,7 +746,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const id = assertRozoPaymentId(rozoPaymentId);
         const payment = await ctx.api.getPayment(id);
         // A bridge order pays a wallet, not an invoice: the bridge rules decide, and they never ask for a top-up.
-        const bridge = isBridgeOrder(payment) ? bridgeState(payment, now()) : null;
+        const origin = orderOrigin(payment);
+        const bridge = origin === 'bridge' ? bridgeState(payment, now()) : null;
         let router: any = null;
         try {
           if (!bridge) router = await ctx.api.invoiceStatus(id);
@@ -758,7 +761,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const seen = fundsSeen(payment);
         // A refunded order was paid, also when no pay-in is recorded on it.
         const refunded = status === 'payment_refunded';
-        const funded = bounced || refunded || seen || unsettled !== null || moneyDetected(source, status);
+        const funded = bounced || refunded || seen || unsettled !== null || (bridge ? bridgeMoneyDetected(payment) : moneyDetected(source, status));
         const settled = router?.coinbase?.settled === true;
         return ok({
           rozoPaymentId: id,
@@ -781,8 +784,9 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             confirmedAt: str(source.confirmedAt),
             senderAddressMasked: mask(source.senderAddress),
           },
-          // A bounced or refunded order is closed upstream, and funds already seen may cover the rest: never advertise a top-up then.
-          ...(unsettled && !bridge ? { unsettledPayin: bounced || refunded || seen ? { ...unsettled, canTopUp: false } : unsettled } : {}),
+          // A bounced or refunded order is closed upstream, and funds already seen may cover the rest: never advertise a top-up then,
+          // nor on an order that may be a bridge order.
+          ...(unsettled && !bridge ? { unsettledPayin: bounced || refunded || seen || origin === 'unclear' ? { ...unsettled, canTopUp: false } : unsettled } : {}),
           payout: { txHash: str(payment?.destination?.txHash, 200), confirmedAt: str(payment?.destination?.confirmedAt) },
           support: SUPPORT,
           guidance: bridge
@@ -798,7 +802,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             : refunded
               ? REFUNDED_GUIDANCE
             : unsettled
-              ? unsettledGuidance(unsettled)
+              ? (unsettled.canTopUp && origin === 'unclear' ? shortGuidance(unsettled) : unsettledGuidance(unsettled))
             : funded
               ? 'Funds detected. Do NOT pay again; poll again in about 10 seconds.'
               : status === 'payment_expired'

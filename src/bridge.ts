@@ -69,6 +69,12 @@ const BURN = new Set([
 ]);
 const TOKEN_CONTRACTS = new Set(CHAIN_KEYS.flatMap((k) => [chainOf(k).usdc, chainOf(k).usdt ?? '']).filter(Boolean));
 
+/** Money sent here is lost. The same rule for the recipient and for a deposit address. */
+function isBurnOrToken(family: AddressFamily, address: string): boolean {
+  const key = family === 'evm' ? address.toLowerCase() : address;
+  return BURN.has(key) || TOKEN_CONTRACTS.has(key);
+}
+
 /** What the recipient can get, in micro USDC (Scan & Pay SCAN_MIN_MICROS, SCAN_MAX_MICROS): 0.01 to 10,000. */
 export const BRIDGE_MIN_MICROS = 10_000n;
 export const BRIDGE_MAX_MICROS = 10_000_000_000n;
@@ -161,8 +167,7 @@ function planFrom(i: PlanInput): Plan {
       `destinationAddress is not a valid ${to.label} wallet address. Ask the user to copy it again from the recipient; never correct it yourself.`,
     );
   }
-  const key = to.family === 'evm' ? address.toLowerCase() : address;
-  if (BURN.has(key) || TOKEN_CONTRACTS.has(key)) {
+  if (isBurnOrToken(to.family, address)) {
     throw new BridgeError('BAD_DESTINATION_ADDRESS', 'destinationAddress is a burn address or a token contract, not a wallet. Money sent there is lost.');
   }
   const amount = toMicros(i.amount.trim());
@@ -371,6 +376,7 @@ function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: str
     return fail('DEPOSIT_INCOMPLETE', `The order carries no complete and usable deposit instruction. Do not pay it. ${DO_NOT_REPEAT}`, base);
   }
   if (isBlacklisted(address)) return fail('BLACKLIST_HIT', 'The deposit address matches a known compromised address. Do NOT send anything.', base);
+  if (isBurnOrToken(from.family, address)) return fail('BAD_DEPOSIT_ADDRESS', `The deposit address is a burn address or a token contract. Do NOT send anything. ${DO_NOT_REPEAT}`, base);
   const memo = memoOf?.memo ?? null;
   const memoType = memoOf?.type ?? null;
   const amount = fromMicros(send);
@@ -383,6 +389,8 @@ function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: str
     fee: { token: p.token, amount: fromMicros(price.fee), includedInDeposit: true },
     payPage: PAY_PAGE + o.id,
     instructions: [
+      // A payment that was just sent may not be visible upstream yet.
+      ...(replayed ? ['If you already sent this payment, do NOT send again; check bridge_status.'] : []),
       `Pay ONCE, from the user's own wallet, before ${expiresAt}: either on payPage, or by sending EXACTLY ${amount} ${p.token} on ${from.label} to deposit.address${memo ? ` with deposit.memo${memoType ? ` as a memo of type ${memoType}` : ''}` : ''}. Never both.`,
       ...(memo ? ['The memo is required: a payment without it is not matched to this order.'] : []),
       'Another chain, another token or a second payment needs manual handling. This server never holds keys or funds.',
@@ -600,7 +608,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
           ...(refund && refund !== 'none' ? { refund: { status: refund, txHash: str(o.refundTxHash) } } : {}),
           guidance:
             state === 'awaiting_payment'
-              ? `${guidance} To see the deposit instruction again, call bridge_create_order with the same quoteId and values: it returns this same order.`
+              ? `${guidance} If bridge_create_order answered PRICE_CHANGED for it, this order is not payable: do not pay it, request a new quote. Otherwise, to see the deposit instruction again, call bridge_create_order with the same quoteId and values.`
               : guidance,
           support: SUPPORT,
         });
