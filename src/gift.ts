@@ -35,6 +35,7 @@
  * one-time jti, at most 60 s), so an MCP connection cannot hold one.
  */
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 import type { FetchLike } from './api';
 import { SUPPORT } from './support';
@@ -124,9 +125,10 @@ export type GiftCredential = { state: 'ok'; value: string } | { state: 'missing'
  * (Agent Checkout) bearers are left to their own readers and are never read here.
  */
 export function giftCredentialFromRequest(request: Request): GiftCredential {
-  const dedicated = (request.headers.get(GIFT_TOKEN_HEADER) ?? '').trim();
-  if (dedicated) {
-    const v = dedicated.replace(/^Bearer\s+/i, '').trim();
+  const dedicated = request.headers.get(GIFT_TOKEN_HEADER);
+  // Present but empty is malformed too: it must not fall back to another credential.
+  if (dedicated !== null) {
+    const v = dedicated.trim().replace(/^Bearer\s+/i, '');
     return TOKEN_RE.test(v) ? { state: 'ok', value: v } : { state: 'malformed' };
   }
   const m = /^Bearer\s+(\S+)\s*$/i.exec(request.headers.get('authorization') ?? '');
@@ -176,10 +178,11 @@ export function scrub(v: unknown, depth = 0, underClaim = false): unknown {
   return v;
 }
 
-/** Fixed answer for a credential in a tool argument. The value is never repeated and nothing is sent. */
-export const CREDENTIAL_IN_ARGUMENT =
-  'An argument of this call looks like a credential, so nothing was sent. A credential must never be pasted into the chat or a tool argument. ' +
-  'Tell the user to treat it as exposed: revoke it now, create a new one, and set it only as a header on this MCP connector.';
+/** The one answer for refused arguments. It never repeats a name or a value of the call. */
+export const GIFT_ARGUMENTS_REFUSED =
+  'Nothing was sent: the call has an argument this tool does not take, or an argument that looks like a credential. ' +
+  'A credential must never be pasted into the chat or a tool argument; it is set only as a header on this MCP connector. ' +
+  'If one was pasted, tell the user to treat it as exposed: revoke it now and create a new one.';
 
 /**
  * A credential (see CREDENTIAL_ARGUMENT) in a tool argument: any string or key, at any
@@ -191,16 +194,38 @@ export function holdsCredential(v: unknown): boolean {
   return !!v && typeof v === 'object' && Object.entries(v).some(([k, x]) => holdsCredential(k) || holdsCredential(x));
 }
 
-/** Schema error text: an argument the schema refuses never reaches the shared guard, but gets the same answer. */
-const argError = (help?: string) => ({ error: (issue: { input?: unknown }) => (holdsCredential(issue.input) ? CREDENTIAL_IN_ARGUMENT : help) });
-/** A string argument of at most `max` characters. */
-const arg = (max: number, help?: string) => z.string(argError(help)).max(max, argError(help));
+/** The schema parser drops a property named "__proto__" without an error, at any depth. */
+const hasDroppedName = (v: unknown): boolean =>
+  !!v && typeof v === 'object' && (Object.hasOwn(v, '__proto__') || Object.values(v).some(hasDroppedName));
 
-/** An object schema that refuses unknown arguments. The refused name is not repeated: it is text from the caller. */
-const strictInput = (shape: z.ZodRawShape) => {
-  const known = Object.keys(shape).join(', ');
-  return z.strictObject(shape, argError(`Unknown argument, so nothing was sent. This tool takes ${known ? `only: ${known}` : 'no arguments'}.`));
-};
+/** True when the arguments, as sent, are exactly parameters of the tool and hold no credential. */
+function argumentsAllowed(shape: z.ZodRawShape, args: unknown): boolean {
+  if (args === undefined) return true; // the schema names what is missing
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
+  return Object.keys(args).every((k) => Object.hasOwn(shape, k)) && !hasDroppedName(args) && !holdsCredential(args);
+}
+
+/**
+ * Checks every call of the tools in `shapes` (tool name -> its parameters) on
+ * its raw arguments, before the SDK parses them: a parser can drop or rewrite
+ * what it does not know, so nothing after it can tell what the caller sent.
+ * Shared with the x402 tools. Call after server.connect(transport).
+ */
+export function guardArguments(transport: Transport, shapes: ReadonlyMap<string, z.ZodRawShape>, refusal: () => Omit<ToolResult, 'structuredContent'>): void {
+  const next = transport.onmessage;
+  transport.onmessage = (message, extra) => {
+    const call = message as { id?: string | number; method?: string; params?: { name?: unknown; arguments?: unknown } };
+    const shape = call.method === 'tools/call' ? shapes.get(String(call.params?.name)) : undefined;
+    if (shape && call.id !== undefined && !argumentsAllowed(shape, call.params?.arguments)) {
+      void transport.send({ jsonrpc: '2.0', id: call.id, result: refusal() });
+      return;
+    }
+    next?.(message, extra);
+  };
+}
+
+/** A string argument of at most `max` characters. */
+const arg = (max: number, help?: string) => z.string(help).max(max, help);
 
 /** An anchored validation pattern -> its unanchored body, so masking uses exactly the issued shape. */
 const body = (re: RegExp) => re.source.replace(/^\^/, '').replace(/\$$/, '');
@@ -905,6 +930,42 @@ function notForSale(d: any, raw: any): string | null {
   return null;
 }
 
+/** Tool name -> its parameters. The registered schemas and the argument guard both come from here. */
+const CATALOG_SHAPES = {
+  gift_catalog_search: {
+    query: arg(64).optional().describe('Brand or product words, for example "netflix" or "openai".'),
+    country: arg(2).optional().describe('ISO 3166-1 alpha-2 country, for example "US".'),
+    limit: z.number().int().min(1).max(100).optional().describe('Page size, 1 to 100 (default 50).'),
+    cursor: arg(5, CURSOR_HELP).optional().describe('next_cursor of the previous page, with the same query, country and limit.'),
+  },
+  gift_product_detail: {
+    product_id: arg(128).describe('product_id from gift_catalog_search, for example "netflix-usa".'),
+  },
+};
+const ORDER_SHAPES = {
+  gift_quote: {
+    product_id: arg(128).describe('For example "netflix-usa".'),
+    package_id: arg(256).optional().describe('package_id from gift_product_detail, for example "netflix-usa<&>30". Send either this or face_amount, not both.'),
+    face_amount: arg(20, 'face_amount must be a decimal string such as "25" or "25.50", not a number.')
+      .optional()
+      .describe('Custom card value in the card currency, as a decimal string with at most 2 decimals, for example "25" or "25.50". Only when gift_product_detail shows a range (min, max, step). Send instead of package_id.'),
+    chainId: z.union([z.string().refine((v) => NOT_OFFERED.has(v.trim().toLowerCase()) || CHAIN_RE.test(v), CHAIN_HELP), z.number().int()], CHAIN_HELP).describe('Source chain id as listed in purchase_schema, for example "8453" (Base) or "42161" (Arbitrum).'),
+    tokenSymbol: arg(16).regex(SYMBOL_RE, 'tokenSymbol must be 1 to 16 letters and digits, for example "USDC".').describe('Source token, for example "USDC".'),
+  },
+  gift_create_order: {
+    quote_id: arg(64).describe('quote_id of a payable quote from gift_quote.'),
+    idempotency_key: arg(128).describe('One UUID per purchase confirmation (8 to 128 chars of A-Z a-z 0-9 _ -, never containing gb_, ak_ or ac_). Reuse it unchanged on retries.'),
+  },
+  gift_order_status: { order_id: arg(64).describe('order_id from gift_create_order or gift_list_orders.') },
+  gift_list_orders: {},
+};
+
+/** The argument guard of the gift tools that are registered; see guardArguments. */
+export function guardGiftArguments(transport: Transport, orders: boolean): void {
+  const shapes = new Map<string, z.ZodRawShape>(Object.entries({ ...CATALOG_SHAPES, ...(orders ? ORDER_SHAPES : {}) }));
+  guardArguments(transport, shapes, () => fail('GIFT_ARGUMENTS_REFUSED', GIFT_ARGUMENTS_REFUSED));
+}
+
 export interface GiftContext {
   fetchFn: FetchLike;
   credential: GiftCredential;
@@ -932,15 +993,9 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     return ctx.credential.state === 'malformed' ? fail('GIFT_CREDENTIAL_MALFORMED', MALFORMED) : fail('GIFT_CREDENTIAL_REQUIRED', CREDENTIAL_REQUIRED);
   };
 
-  /**
-   * The only way a gift tool is registered. The input schema is strict, because
-   * the SDK otherwise drops unknown arguments before the handler sees them; the
-   * credential guard then runs before every handler, for every argument.
-   */
-  const tool = ((name: string, config: any, handler: (args: any, extra: any) => Promise<ToolResult>) =>
-    (server.registerTool as any).call(server, name, { ...config, inputSchema: strictInput(config.inputSchema) }, async (args: any, extra: any) =>
-      holdsCredential(args) ? fail('CREDENTIAL_IN_ARGUMENT', CREDENTIAL_IN_ARGUMENT) : handler(args, extra),
-    )) as unknown as typeof server.registerTool;
+  /** The only way a gift tool is registered: with a closed schema. guardGiftArguments has checked the raw arguments before. */
+  const tool = ((name: string, config: any, handler: any) =>
+    (server.registerTool as any).call(server, name, { ...config, inputSchema: z.strictObject(config.inputSchema) }, handler)) as unknown as typeof server.registerTool;
 
   /** A read (or quote) call: 2xx JSON object -> summary + the documented server fields. */
   async function read(path: string, cred: string | null, view: (raw: unknown) => Record<string, any> | undefined, summarize: (j: any, raw: any) => string, method: 'GET' | 'POST' = 'GET', body?: unknown): Promise<ToolResult> {
@@ -973,12 +1028,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'Pass country: most products are listed only for a given country. Results come in pages (50 by default): when next_cursor is not null, repeat the same search with it as cursor, or narrow with query. ' +
         'Works anonymously when the catalog is public; otherwise uses the buyer credential set on the MCP connection. ' +
         STATUS_HELP + (orders ? '' : ` ${BUY_ON_WEBSITE}`),
-      inputSchema: {
-        query: arg(64).optional().describe('Brand or product words, for example "netflix" or "openai".'),
-        country: arg(2).optional().describe('ISO 3166-1 alpha-2 country, for example "US".'),
-        limit: z.number(argError()).int().min(1).max(100).optional().describe('Page size, 1 to 100 (default 50).'),
-        cursor: arg(5, CURSOR_HELP).optional().describe('next_cursor of the previous page, with the same query, country and limit.'),
-      },
+      inputSchema: CATALOG_SHAPES.gift_catalog_search,
       annotations: { title: 'Search gift cards', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async ({ query, country, limit, cursor }) => {
@@ -1019,9 +1069,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'Packages (face amounts) as last read from the supplier, the custom amount range when the product has one, and the purchase schema (accepted package_id values and payment sources) of one gift card product. ' +
         `${STATUS_HELP} Without a package or a range there is nothing to buy. ` +
         `Use this${orders ? ', not gift_quote,' : ''} to browse and compare face amounts. Works without a credential when the catalog is public. Read only.${orders ? '' : ` ${BUY_ON_WEBSITE}`}`,
-      inputSchema: {
-        product_id: arg(128).describe('product_id from gift_catalog_search, for example "netflix-usa".'),
-      },
+      inputSchema: CATALOG_SHAPES.gift_product_detail,
       annotations: { title: 'Gift card packages', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async ({ product_id }) => {
@@ -1060,15 +1108,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'Never quote speculatively or to compare prices; browse with gift_product_detail. ' +
         'status "payable" returns a quote_id that can be ordered before expires_at, after the user confirms the amounts. ' +
         'status "indicative" is a price estimate only and cannot be ordered. Nothing is paid by this call.',
-      inputSchema: {
-        product_id: arg(128).describe('For example "netflix-usa".'),
-        package_id: arg(256).optional().describe('package_id from gift_product_detail, for example "netflix-usa<&>30". Send either this or face_amount, not both.'),
-        face_amount: arg(20, 'face_amount must be a decimal string such as "25" or "25.50", not a number.')
-          .optional()
-          .describe('Custom card value in the card currency, as a decimal string with at most 2 decimals, for example "25" or "25.50". Only when gift_product_detail shows a range (min, max, step). Send instead of package_id.'),
-        chainId: z.union([z.string().refine((v) => NOT_OFFERED.has(v.trim().toLowerCase()) || CHAIN_RE.test(v), argError(CHAIN_HELP)), z.number().int()], argError(CHAIN_HELP)).describe('Source chain id as listed in purchase_schema, for example "8453" (Base) or "42161" (Arbitrum).'),
-        tokenSymbol: arg(16).regex(SYMBOL_RE, argError('tokenSymbol must be 1 to 16 letters and digits, for example "USDC".')).describe('Source token, for example "USDC".'),
-      },
+      inputSchema: ORDER_SHAPES.gift_quote,
       annotations: { title: 'Quote a gift card', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     async ({ product_id, package_id, face_amount, chainId, tokenSymbol }) => {
@@ -1108,10 +1148,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'idempotency_key is required: generate one new UUID per purchase confirmation and reuse exactly the same key (and quote_id) on any retry of that confirmation; ' +
         'never retry with a different key. The result holds the payment instruction (next_action.payment); a next_action of type do_not_pay means the order must not be paid. The user pays it once from their own wallet. ' +
         'The card code is never returned here; when ready, only the original buyer claims it on the owner claim page with their Passkey.',
-      inputSchema: {
-        quote_id: arg(64).describe('quote_id of a payable quote from gift_quote.'),
-        idempotency_key: arg(128).describe('One UUID per purchase confirmation (8 to 128 chars of A-Z a-z 0-9 _ -, never containing gb_, ak_ or ac_). Reuse it unchanged on retries.'),
-      },
+      inputSchema: ORDER_SHAPES.gift_create_order,
       annotations: { title: 'Order a gift card', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async ({ quote_id, idempotency_key }) => {
@@ -1154,7 +1191,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       description:
         'Read one gift card order: payment_status, payout, supplier_settlement and fulfillment_status (four separate stages) and next_action. Read only. ' +
         'Needs the buyer credential on the MCP connection. Never returns the card code.',
-      inputSchema: { order_id: arg(64).describe('order_id from gift_create_order or gift_list_orders.') },
+      inputSchema: ORDER_SHAPES.gift_order_status,
       annotations: { title: 'Gift card order status', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async ({ order_id }) => {
@@ -1171,7 +1208,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     {
       title: 'My gift card orders',
       description: 'List this buyer\'s gift card orders, newest first (at most 20), with the four stages and next_action of each. Read only. Never returns card codes.',
-      inputSchema: {},
+      inputSchema: ORDER_SHAPES.gift_list_orders,
       annotations: { title: 'My gift card orders', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async () => {

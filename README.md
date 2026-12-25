@@ -252,9 +252,9 @@ and the server instructions do not mention them. The Router API has its own swit
 - Not covered: ETH, BNB and POL. The Router names these coins by the zero address, which is never accepted here.
 - Not covered: TRON, Arc and Celo. This repo records no token contract for them to check an instruction against.
 - Not covered: ZEC. The Router offers it only on a beta request.
-- Every tool refuses unknown arguments. It also refuses a call whose arguments contain a credential (`gb_live_`, `ac_live_` or `ac_test_` + 43
-  characters, `ak_` + at least 20, all anywhere in a value) before any request
-  (`CREDENTIAL_IN_ARGUMENT`), and asks the user to revoke that credential and create a new one.
+- Every tool checks its arguments as sent, before they are parsed. An argument it does not take, or a credential (`gb_live_`, `ac_live_` or
+  `ac_test_` + 43 characters, `ak_` + at least 20) anywhere in a name or value, gets one fixed answer
+  (`GIFT_ARGUMENTS_REFUSED`) that repeats neither: nothing is sent, and a pasted credential has to be revoked.
 - No tool can claim or reveal a card code. Only documented fields are returned; as a second layer,
   card material keys (`pin`, `card_code`, `claim_code`, `redemption_code`, `ack_token`, `secret`, `delivery`) are
   removed at any depth and the same credential shapes are masked. Ids such as `steak_house_usa` are left as they are.
@@ -272,7 +272,8 @@ and the server instructions do not mention them. The Router API has its own swit
   it is refused without calling the Router (`GIFT_CREDENTIAL_MALFORMED` in `X-Rozo-Gift-Buyer-Token`;
   in `Authorization` it is not read as a gift credential, so buyer tools answer `GIFT_CREDENTIAL_REQUIRED`).
   `Authorization: Bearer gb_live_...` also works; `ak_` (x402) and `ac_` (Agent Checkout) bearers keep going
-  to their own tools. The credential is forwarded only to `https://apiserver.mpprouter.dev` as
+  to their own tools. An empty or malformed `X-Rozo-Gift-Buyer-Token` is refused (`GIFT_CREDENTIAL_MALFORMED`), never
+  replaced by the other header. The credential is forwarded only to `https://apiserver.mpprouter.dev` as
   `Authorization: Bearer`, with redirects refused; it is never stored, logged or echoed. Without it the
   catalog tools try anonymously and the buyer tools return `GIFT_CREDENTIAL_REQUIRED` with these steps.
 - Errors keep the Router's `error` code and fields: `UNAUTHENTICATED`, `NOT_FOUND`, `INPUT_REQUIRED`

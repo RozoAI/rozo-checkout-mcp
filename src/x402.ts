@@ -30,7 +30,7 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 import { UpstreamError, type FetchLike } from './api';
 import { isBlacklisted } from './blacklist';
-import { holdsCredential, maskCredentials } from './gift';
+import { guardArguments, holdsCredential, maskCredentials } from './gift';
 import { SUPPORT } from './support';
 import { CLIENT_LABEL } from './version';
 
@@ -264,33 +264,9 @@ const SIGN_SHAPE = {
 /** Tool name -> its parameters. The registered schema and the argument guard both come from here. */
 const SHAPES = new Map<string, z.ZodRawShape>([['x402_topup', TOPUP_SHAPE], ['x402_sign', SIGN_SHAPE]]);
 
-/** The schema parser drops a property named "__proto__" without an error, at any depth. */
-const hasDroppedName = (v: unknown): boolean =>
-  !!v && typeof v === 'object' && (Object.hasOwn(v, '__proto__') || Object.values(v).some(hasDroppedName));
-
-/** True when the arguments, as sent, are exactly parameters of the tool and hold no credential. */
-function argumentsAllowed(shape: z.ZodRawShape, args: unknown): boolean {
-  if (args === undefined) return true; // the schema names what is missing
-  if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
-  return Object.keys(args).every((k) => Object.hasOwn(shape, k)) && !hasDroppedName(args) && !holdsCredential(args);
-}
-
-/**
- * Checks every call of an x402 tool on its raw arguments, before the SDK
- * parses them: a parser can drop or rewrite what it does not know, so nothing
- * after it can tell what the caller sent. Call after server.connect(transport).
- */
+/** The argument guard of the x402 tools; see guardArguments. */
 export function guardX402Arguments(transport: Transport): void {
-  const next = transport.onmessage;
-  transport.onmessage = (message, extra) => {
-    const call = message as { id?: string | number; method?: string; params?: { name?: unknown; arguments?: unknown } };
-    const shape = call.method === 'tools/call' ? SHAPES.get(String(call.params?.name)) : undefined;
-    if (shape && call.id !== undefined && !argumentsAllowed(shape, call.params?.arguments)) {
-      void transport.send({ jsonrpc: '2.0', id: call.id, result: fail('X402_ARGUMENTS_REFUSED', ARGUMENTS_REFUSED) });
-      return;
-    }
-    next?.(message, extra);
-  };
+  guardArguments(transport, SHAPES, () => fail('X402_ARGUMENTS_REFUSED', ARGUMENTS_REFUSED));
 }
 
 export function registerX402Tools(server: McpServer, ctx: X402Context): void {
