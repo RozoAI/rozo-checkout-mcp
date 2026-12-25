@@ -267,10 +267,15 @@ and the server instructions do not mention them. The Router API has its own swit
 
 ### Bridge (beta, hidden)
 
-Four tools that offer the bridge of the rozo.ai chat (Scan & Pay): the user pays USDC or USDT on one chain and the
+Four tools that offer the bridge of the rozo.ai chat (Scan & Pay): the user pays USDC on one chain and the
 recipient gets an exact amount of USDC on another. They are registered only when the Worker variable
 `EXPOSE_BRIDGE_TOOLS` is `1` or `true`; it is not set in `wrangler.toml`, so `tools/list` does not show them and the
 server instructions do not mention them.
+
+`BRIDGE_MAX_ORDER_USD` is required with that flag: the largest order in USD, as a quoted plain decimal string above 0 and
+at most 10000 (one USDC or USDT counts as one USD). It has no default and is not set in `wrangler.toml`. When it is
+missing or invalid, `bridge_supported`, `bridge_quote` and `bridge_create_order` refuse with `BRIDGE_NOT_CONFIGURED`. It
+bounds the amount to send, fee included, and so the amount received too.
 
 | Tool | Input | What it does |
 | --- | --- | --- |
@@ -279,9 +284,10 @@ server instructions do not mention them.
 | `bridge_create_order` | the same, plus `{ sendAmount, quoteId }` | `POST /payments`, only after the user confirmed the quote: deposit address, exact amount, memo, expiry, `rozoPaymentId` and pay page. |
 | `bridge_status` | `{ rozoPaymentId }` or `{ quoteId }` | Order state and what to do next. `payment_status` gives the same state and advice for a bridge order, also when the flag is off. |
 
-- The recipient gets USDC on Base, Solana, Ethereum, Arbitrum, BNB Chain, Polygon, HyperEVM or Stellar, 0.01 to 10,000
-  per order. No USDT payout. The payer uses USDC on those chains, or USDT on Solana, Ethereum, Arbitrum, BNB Chain or
-  Polygon.
+- Only the routes in `src/bridge-routes.ts` are quoted or ordered: USDC from Base to Stellar and USDC from Stellar to
+  Base. Any other pair is refused with `UNSUPPORTED_ROUTE` before any network call. Each route needs a verified
+  real payment before the flag is turned on. `bridge_status` does not depend on this table or on the order limit.
+- The recipient gets at least 0.01 USDC per order. No USDT payout.
 - Calls run keyless as the Intents app `rozoAgent`, the same as the chat, with the caller IP forwarded like the Stellar
   wallet tools.
 - Address format and checksum, blacklist, amount and route are checked before any network call. A Stellar recipient

@@ -6,10 +6,20 @@ import { readAmount } from '../src/order-state';
 import { sha256Hex } from '../src/sha256';
 import { canonicalAddress, isOnCurve, isStellarAccount, solanaBytes, toChecksumAddress } from '../src/address';
 import { BRIDGE_APP_ID, BRIDGE_CHAINS, HORIZON_BASE, bridgeState, depositMemo, fromMicros, toMicros } from '../src/bridge';
+import { BRIDGE_ROUTES, type BridgeRoute } from '../src/bridge-routes';
 import { CLIENT_IP_HEADER, DIRECT_INTENTS_BASE, PROXY_AUTH_HEADER } from '../src/client-ip';
 import { ACCEPTED_DEPOSIT_TOKENS } from '../src/funding';
 
-const ON: Env = { EXPOSE_BRIDGE_TOOLS: 'true' };
+// These tests cover every chain and token the code knows, so the route table is replaced by all pairs. The real table and
+// the order limit are tested in bridge-limits.test.ts.
+vi.mock('../src/bridge-routes', () => ({ BRIDGE_ROUTES: [] }));
+for (const [from, a] of Object.entries(BRIDGE_CHAINS)) {
+  for (const [to, b] of Object.entries(BRIDGE_CHAINS)) {
+    for (const fromToken of [a.usdc, ...('usdt' in a ? [a.usdt] : [])]) (BRIDGE_ROUTES as BridgeRoute[]).push({ from, fromToken, to, toToken: b.usdc } as BridgeRoute);
+  }
+}
+
+const ON: Env = { EXPOSE_BRIDGE_TOOLS: 'true', BRIDGE_MAX_ORDER_USD: '10000' };
 const BRIDGE_TOOLS = ['bridge_create_order', 'bridge_quote', 'bridge_status', 'bridge_supported'];
 const ORDER_ID = '11111111-2222-4333-8444-555555555555';
 
@@ -323,7 +333,9 @@ describe('bridge_quote', () => {
   });
 
   it('accepts the exact bounds', async () => {
-    for (const amount of ['0.01', '10000', '10000.00']) expect((await call('bridge_quote', { ...PLAN, amount }, backend().fn)).isError).toBe(false);
+    // The limit includes the fee, so 10000 can only be received when there is none.
+    const free = () => backend({ quote: (c) => { const q = priced(c.body); return { status: 200, json: { ...q, source: { ...q.source, amount: c.body.destination.amount, fee: '0' } } }; } });
+    for (const amount of ['0.01', '10000', '10000.00']) expect((await call('bridge_quote', { ...PLAN, amount }, free().fn)).isError).toBe(false);
   });
 
   it('maps refusals to fixed texts and never echoes the upstream message', async () => {
