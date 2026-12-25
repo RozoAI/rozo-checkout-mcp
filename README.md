@@ -200,15 +200,24 @@ and the server instructions do not mention them. The Router API has its own swit
   and every field is valid: amount as an exact decimal string, address and memo complete at any length, no unknown
   field. Otherwise `next_action` is `{ type: "do_not_pay", reason }`. The Router's fees are listed and nothing is added
   up here; the amount to send is only `next_action.payment.amount`.
+- Payment chains offered: Ethereum, BNB Chain, Polygon, Base, Arbitrum, Arc, Celo, Solana and TRON. One list serves both
+  `gift_quote` and the payment gate, so an order opened elsewhere on another chain shows `do_not_pay`
+  (`chain_not_offered_here`) and is paid on the page where it was created. The product's `purchase_schema` says which of
+  them are open.
+- The payment address and token contract must be valid on their chain (EVM with checksum, Solana 32 bytes, TRON
+  base58check), else `bad_destination`; an address on the block list gives `blocked_destination`, and an amount with
+  more decimals than the token gives `amount_precision`.
+- A quote whose product, package or face amount, chain or token is not the requested one is `not_orderable`
+  (`quote_mismatch`).
 - A quote or order amount (face, total, fees, estimate) is shown complete or not at all. A payable quote with an
   amount that is not exact, or with a missing, invalid or past `expires_at`, becomes `status: "not_orderable"`
   without a `quote_id`.
 - Not covered: Stellar and TON. The payment instruction does not say whether its address belongs to one order or is
-  shared and needs a memo, so `gift_quote` refuses both until the Router marks it. An order opened elsewhere whose
-  instruction has no memo shows `do_not_pay` (`memo_missing`).
+  shared and needs a memo, so `gift_quote` refuses both until the Router marks it.
 - An order answer whose `order_id` is not the requested one is refused as a whole (`ORDER_MISMATCH`).
 - Not covered: Lightning. An invoice carries its own amount and expiry, which this server does not decode, so
-  `gift_quote` refuses it and an order opened with it elsewhere shows `do_not_pay` (`lightning_not_shown_here`).
+  `gift_quote` refuses it.
+- Not covered: ZEC. The Router offers it only on a beta request, and its addresses are not checked here.
 - Every tool refuses unknown arguments. It also refuses a call whose arguments contain a credential (`gb_live_`, `ac_live_` or `ac_test_` + 43
   characters anywhere, `ak_` + at least 20 at the start of a word) before any request
   (`CREDENTIAL_IN_ARGUMENT`), and asks the user to revoke that credential and create a new one.

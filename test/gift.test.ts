@@ -3,11 +3,25 @@ import { handleMcp, type Env } from '../src/index';
 import { GIFT_ORIGIN, giftCredentialFromRequest, maskCredentials, result, scrub } from '../src/gift';
 import { X402_BASE } from '../src/x402';
 import { AC_BASE } from '../src/agent-checkout';
+import { isTronAddress } from '../src/address';
+import { ADDRESSES } from '../src/blacklist';
 
 const GB = 'gb_live_' + 'Ab-' + 'c'.repeat(20) + '_' + 'D'.repeat(19); // synthetic, 43 chars after the prefix
 const GB2 = 'gb_live_' + 'Q'.repeat(20) + '_-' + 'z'.repeat(21);
 const AK = 'ak_testkey_' + '1234567890'.repeat(2); // synthetic, 28 chars after the prefix
 const AC = 'ac_test_' + 'A'.repeat(20) + '_-' + 'b'.repeat(21);
+const TRON_USDT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'; // the public USDT contract, an independent test vector
+const SOL_MINT = 'So11111111111111111111111111111111111111112'; // the public wrapped SOL mint
+/** base58check with the platform's SHA-256, so the check under test is not used to build its own vectors. */
+async function base58check(payload: number[]): Promise<string> {
+  const sha = async (b: Uint8Array<ArrayBuffer>) => new Uint8Array(await crypto.subtle.digest('SHA-256', b));
+  const sum = (await sha(await sha(Uint8Array.from(payload)))).slice(0, 4);
+  let n = [...payload, ...sum].reduce((acc, x) => acc * 256n + BigInt(x), 0n);
+  let out = '';
+  for (; n > 0n; n /= 58n) out = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'[Number(n % 58n)] + out;
+  return out;
+}
+const TRON_DEPOSIT = await base58check([0x41, ...Array(20).fill(0xcd)]); // synthetic
 const ON: Env = { EXPOSE_GIFT_TOOLS: 'true' };
 const HDR = { 'x-rozo-gift-buyer-token': GB };
 const GIFT_TOOLS = ['gift_catalog_search', 'gift_create_order', 'gift_list_orders', 'gift_order_status', 'gift_product_detail', 'gift_quote'];
@@ -478,7 +492,7 @@ describe('errors', () => {
   });
 
   it('an indicative quote is shown as not orderable', async () => {
-    const { fn } = fixed({ status: 200, json: quote(BRANDS[1]!, 'indicative') });
+    const { fn } = fixed({ status: 200, json: quote(BRANDS[0]!, 'indicative') });
     const out = await call('gift_quote', QUOTE_ARGS, fn);
     expect(out.isError).toBe(false);
     expect(out.payload.status).toBe('indicative');
@@ -879,26 +893,129 @@ describe('summaries never lead to a wrong payment', () => {
     // A memo that is present but not usable.
     { memo: 0 }, { memo: 12345678 }, { memo: null }, { memo: '' }, { memo: false }, { memo: AK }, { memo: `a${GB}` }, { memo: 'a\u200bb' },
     // Destination, chain and token.
-    { receiverAddress: AK }, { receiverAddress: `UQ${AC}xyz` }, { receiverAddress: '' }, { receiverAddress: undefined }, { receiverAddress: 'x'.repeat(129) }, { tokenAddress: AK }, { tokenAddress: `x${GB}` }, { tokenAddress: undefined },
-    { chainId: 8453 }, { chainId: 'base' }, { tokenSymbol: 'US DC' }, { rozoPaymentId: undefined }, { decimals: '6' },
+    { receiverAddress: AK }, { receiverAddress: `UQ${AC}xyz` }, { receiverAddress: '' }, { receiverAddress: undefined }, { tokenAddress: AK }, { tokenAddress: `x${GB}` }, { tokenAddress: undefined },
+    { chainId: 8453 }, { chainId: undefined }, { tokenSymbol: 'US DC' }, { rozoPaymentId: undefined }, { decimals: '6' },
     // A field this server does not know may matter for the payment.
     { receiverAddressContract: 'C1', receiverMemoContract: 'memo_1' }, { stellarWallet: true }, { comment: 'x' },
   ] as Record<string, unknown>[])('an invalid payment field shows no instruction: %j', async (p) => {
     await refuse(payOrder(p), 'instruction_invalid', /incomplete or cannot be shown exactly/);
   });
 
-  it('a Stellar or TON instruction without a memo is not shown', async () => {
-    for (const p of [{ chainId: '1500' }, { chainId: '1500', tokenSymbol: 'XLM', tokenAddress: '' }, { chainId: '1600', tokenSymbol: 'USDT' }]) {
-      for (const memo of [undefined, null, '']) {
-        await refuse(payOrder({ ...p, memo }), 'memo_missing', /came without one, so a payment might not be credited/);
+  it('an instruction on a chain that is not offered is not shown, with or without a memo', async () => {
+    const ln = { chainId: 'lightning', tokenSymbol: 'BTC', tokenAddress: '', amount: '0.00031', receiverAddress: INVOICE };
+    const G = `G${'A'.repeat(55)}`;
+    for (const p of [
+      ln, { ...ln, chainId: 'Lightning' }, { chainId: '1500', receiverAddress: G }, { chainId: '1500', tokenSymbol: 'XLM', tokenAddress: '', receiverAddress: G },
+      { chainId: '1600', tokenSymbol: 'USDT' }, { chainId: '9133', tokenSymbol: 'ZEC', tokenAddress: '' }, { chainId: '9000' }, { chainId: '2' }, { chainId: 'base' }, { chainId: '' }, { chainId: ' 8453' },
+    ]) {
+      for (const memo of [{}, { memo: '12345678' }, { memo: '' }]) {
+        await refuse(payOrder({ ...p, ...memo }), 'chain_not_offered_here', /pay it on the page where they created the order/);
       }
-      await refuse(payOrder({ ...p, memo: 12345678 }), 'instruction_invalid', /incomplete/);
-      const shown = await status(payOrder({ ...p, memo: '12345678' }));
-      expect(shown.payload.next_action).toMatchObject({ type: 'pay', payment: { memo: '12345678' } });
-      expect(shown.summary).toContain(' with memo 12345678 by ');
+      expect((await status(payOrder(p))).raw).not.toMatch(/lnbc|qpzry9x8|GAAAA/i);
     }
-    // Other chains have an address per order and carry no memo.
-    expect((await status(unpaid(b))).payload.next_action.type).toBe('pay');
+    // The state of the order still comes first.
+    await refuse(payOrder(ln, { payment_detected: true }), 'payment_detected', /Do NOT pay again/);
+  });
+
+  it('gift_quote accepts exactly the chains whose instructions are shown', async () => {
+    const seen: string[] = [];
+    for (const chainId of ['1', '56', '137', '900', '1500', '1600', '5042', '8453', '9000', '9133', '42161', '42220', '728126428', 'lightning']) {
+      const { fn, calls } = fixed({ status: 200, json: {} });
+      await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId, tokenSymbol: 'USDC' }, fn);
+      const asked = calls.length === 1;
+      const shownHere = (await status(payOrder({ chainId }))).payload.next_action.reason !== 'chain_not_offered_here';
+      expect(asked, chainId).toBe(shownHere);
+      if (asked) seen.push(chainId);
+    }
+    expect(seen).toEqual(['1', '56', '137', '900', '5042', '8453', '42161', '42220', '728126428']);
+  });
+
+  const EVM = '0x' + 'cd'.repeat(20);
+  const CHECKSUMMED = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'; // the public USDC contract on Base
+  const evm = { chainId: '1' }, sol = { chainId: '900', receiverAddress: SOL_MINT, tokenAddress: SOL_MINT }, tron = { chainId: '728126428', tokenSymbol: 'USDT', receiverAddress: TRON_DEPOSIT, tokenAddress: TRON_USDT };
+
+  it('shows a valid destination and token on each kind of chain, unchanged', async () => {
+    for (const p of [
+      evm, { ...evm, receiverAddress: CHECKSUMMED }, { ...evm, tokenSymbol: 'ETH', tokenAddress: '' }, { ...evm, tokenSymbol: 'ETH', tokenAddress: `0x${'0'.repeat(40)}` },
+      sol, { ...sol, tokenSymbol: 'SOL', tokenAddress: 'native' }, tron, { ...tron, tokenSymbol: 'TRX', tokenAddress: '' }, { ...tron, tokenSymbol: 'TRX', tokenAddress: 'TRX' },
+    ]) {
+      const order = payOrder(p);
+      const out = await status(order);
+      expect(out.payload.next_action, JSON.stringify(p)).toEqual(order.next_action);
+      expect(out.summary).toContain(` to ${order.next_action.payment.receiverAddress} by `);
+    }
+  });
+
+  it('a destination or token that is not valid on its chain is not shown', async () => {
+    const wrong = {
+      evm: [SOL_MINT, TRON_DEPOSIT, EVM.slice(0, -1), `${EVM}0`, EVM.slice(2), `0x${'zz'.repeat(20)}`, CHECKSUMMED.replace('fCD6', 'FCD6'), INVOICE, 'x'.repeat(129)],
+      sol: [EVM, TRON_DEPOSIT, SOL_MINT.slice(0, -2), `${SOL_MINT}11`, SOL_MINT.replace('S', '0')],
+      tron: [EVM, SOL_MINT, TRON_DEPOSIT.slice(0, -1), `${TRON_DEPOSIT}1`, TRON_USDT.replace(/t$/, 'u')],
+    };
+    for (const [base, values] of [[evm, wrong.evm], [sol, wrong.sol], [tron, wrong.tron]] as const) {
+      for (const v of values) {
+        await refuse(payOrder({ ...base, receiverAddress: v }), 'bad_destination', /not a valid address on its network/);
+        await refuse(payOrder({ ...base, tokenAddress: v }), 'bad_destination', /not a valid address on its network/);
+        expect((await status(payOrder({ ...base, receiverAddress: v }))).raw).not.toContain(v);
+      }
+    }
+    // The zero address burns the payment; a stablecoin is never a native coin.
+    await refuse(payOrder({ receiverAddress: `0x${'0'.repeat(40)}` }), 'bad_destination', /not a valid address/);
+    await refuse(payOrder({ ...sol, receiverAddress: '1'.repeat(32) }), 'bad_destination', /not a valid address/);
+    await refuse(payOrder({ tokenAddress: 'native' }), 'bad_destination', /not a valid address/);
+  });
+
+  it('a destination on the block list is not shown', async () => {
+    const pick = (re: RegExp) => ADDRESSES.find((a) => re.test(a))!;
+    for (const [base, bad] of [[evm, pick(/^0x/)], [evm, pick(/^0x/).toLowerCase()], [sol, pick(/^(?!0x|G|T)/)], [tron, pick(/^T/)]] as const) {
+      const order = payOrder({ ...base, receiverAddress: bad });
+      await refuse(order, 'blocked_destination', /known compromised address\. Do NOT send anything/);
+      expect((await status(order)).raw).not.toContain(bad);
+    }
+  });
+
+  it('isTronAddress: version byte, checksum and length', async () => {
+    for (const ok of [TRON_USDT, TRON_DEPOSIT, await base58check([0x41, ...Array(20).fill(0)]), await base58check([0x41, ...Array(20).fill(0xff)])]) expect(isTronAddress(ok), ok).toBe(true);
+    const flip = (a: string, i: number) => a.slice(0, i) + (a[i] === '2' ? '3' : '2') + a.slice(i + 1);
+    for (let i = 1; i < 34; i++) expect(isTronAddress(flip(TRON_USDT, i)), String(i)).toBe(false); // bad checksum
+    // Correct checksums with another version byte (0x42 also starts with T for some payloads), and other lengths.
+    for (const v of [0x00, 0x05, 0x40, 0x42, 0xa0]) for (const fill of [0, 0xcd, 0xff]) expect(isTronAddress(await base58check([v, ...Array(20).fill(fill)]))).toBe(false);
+    for (const n of [19, 21]) expect(isTronAddress(await base58check([0x41, ...Array(n).fill(0xcd)]))).toBe(false);
+    for (const bad of [TRON_USDT.slice(0, -1), TRON_USDT.slice(1), `${TRON_USDT}t`, ` ${TRON_USDT}`, `${TRON_USDT}\n`, TRON_USDT.toLowerCase(), '']) expect(isTronAddress(bad)).toBe(false);
+  });
+
+  it('an amount with more decimals than the token has is not shown', async () => {
+    for (const [amount, decimals] of [['30.8612345', 6], ['0.0000001', 6], ['1.5', 0]] as const) {
+      await refuse(payOrder({ amount, decimals }), 'amount_precision', /more decimals than the token/);
+    }
+    for (const [amount, decimals] of [['30.861234', 6], ['30.8600000', 6], ['30', 0], ['30.0', 0], ['0.012345678901234567', 18]] as const) {
+      expect((await status(payOrder({ amount, decimals }))).summary).toContain(`pay exactly ${amount} USDC`);
+    }
+  });
+
+  it('a quote for something else than asked is not orderable and shows nothing of it', async () => {
+    const Q = { product_id: b.product_id, chainId: '8453', tokenSymbol: 'USDC' };
+    const ask = (choice: Record<string, unknown>, extra: Record<string, unknown>) => call('gift_quote', { ...Q, ...choice }, mockFetch((c) =>
+      c.method === 'GET' ? { status: 200, json: detail(b) } : { status: 200, json: { ...quote(b), ...extra } }).fn);
+    const face = (amount: unknown) => ({ face: { amount, currency: 'USD' } });
+    const pkg = { package_id: b.pkg }, custom = { face_amount: '30' }, asCustom = { package_id: null, amount_type: 'custom' };
+    for (const [choice, extra] of [
+      [pkg, { product_id: 'steam-usa' }], [pkg, { product_id: null }], [pkg, { package_id: b.packages[1] }], [pkg, { package_id: null }], [pkg, { amount_type: 'custom' }],
+      [pkg, { source: { chainId: '1', tokenSymbol: 'USDC' } }], [pkg, { source: { chainId: '8453', tokenSymbol: 'ETH' } }], [pkg, { status: 'indicative', product_id: 'steam-usa' }],
+      [custom, { ...asCustom, ...face('31') }], [custom, { ...asCustom, ...face('30.01') }], [custom, { ...asCustom, ...face(30) }], [custom, { package_id: b.packages[1], ...face('60') }],
+    ] as const) {
+      const out = await ask(choice, extra);
+      expect(out.payload, JSON.stringify(extra)).toEqual({ status: 'not_orderable', reason: 'quote_mismatch', quote_id: null });
+      expect(out.summary).toMatch(/something other than what was asked.*do not order it/);
+      expect(out.raw).not.toMatch(/steam|explicit confirmation/);
+    }
+    // The same choice, written differently or without the echoed fields.
+    for (const [choice, extra] of [
+      [pkg, {}], [pkg, { product_id: undefined, package_id: undefined }], [{ ...pkg, tokenSymbol: 'usdc' }, {}],
+      [custom, asCustom], [{ face_amount: '30.00' }, { ...asCustom, ...face('30') }], [custom, { ...asCustom, ...face('30.0') }], [custom, {}],
+    ] as const) {
+      expect((await ask(choice, extra)).payload, JSON.stringify([choice, extra])).toMatchObject({ status: 'payable', quote_id: b.quoteId });
+    }
   });
 
   it('a redirect is refused and never followed', async () => {
@@ -940,20 +1057,9 @@ describe('summaries never lead to a wrong payment', () => {
     expect(out.payload).toMatchObject({ status: 'not_orderable', reason: 'amount_not_exact', quote_id: null });
   });
 
-  it('a Lightning order opened elsewhere shows no invoice, on create, status and list', async () => {
-    const ln = { chainId: 'lightning', tokenSymbol: 'BTC', tokenAddress: '', amount: '0.00031', receiverAddress: INVOICE };
-    // Also when only the chain or only the destination says Lightning.
-    for (const p of [ln, { ...ln, chainId: 'Lightning' }, { ...ln, receiverAddress: 'x' }, { receiverAddress: INVOICE }, { receiverAddress: `lightning:${INVOICE.toUpperCase()}` }]) {
-      await refuse(payOrder(p), 'lightning_not_shown_here', /pay it on the page where they created the order/);
-      expect((await status(payOrder(p))).raw).not.toMatch(/lnbc|qpzry9x8/i);
-    }
-    // The state of the order still comes first.
-    await refuse(payOrder(ln, { payment_detected: true }), 'payment_detected', /Do NOT pay again/);
-  });
-
   it('Stellar and TON are refused before any request, for every token, and are not listed as a source', async () => {
     const { fn, calls } = router();
-    for (const [chainId, token, name] of [['1500', 'USDC', 'Stellar'], [1500, 'XLM', 'Stellar'], ['1600', 'USDT', 'TON'], [1600, 'TON', 'TON']] as const) {
+    for (const [chainId, token, name] of [['1500', 'USDC', 'Stellar'], [1500, 'XLM', 'Stellar'], ['1600', 'USDT', 'TON'], [1600, 'TON', 'TON'], ['9133', 'ZEC', 'Zcash']] as const) {
       for (const choice of [{ package_id: b.pkg }, { face_amount: '25' }]) {
         const out = await call('gift_quote', { product_id: b.product_id, ...choice, chainId, tokenSymbol: token }, fn);
         expect(out.payload.error.code).toBe('BAD_VALUE');
@@ -961,9 +1067,9 @@ describe('summaries never lead to a wrong payment', () => {
       }
     }
     expect(calls).toHaveLength(0);
-    expect(JSON.stringify((await list(ON, fn)).filter((t) => String(t.name).startsWith('gift_')))).not.toMatch(/stellar|\bTON\b|1500|1600/i);
+    expect(JSON.stringify((await list(ON, fn)).filter((t) => String(t.name).startsWith('gift_')))).not.toMatch(/stellar|zcash|\bTON\b|1500|1600|9133/i);
     const raw = detail(b) as any;
-    raw.purchase_schema.properties.source.properties.chainId.enum.push('1500', '1600');
+    raw.purchase_schema.properties.source.properties.chainId.enum.push('1500', '1600', '9133', '9000');
     raw.purchase_schema.properties.source['x-allowed-pairs'].push({ chainId: '1500', tokenSymbol: 'USDC' }, { chainId: '1500', tokenSymbol: 'XLM' }, { chainId: '1600', tokenSymbol: 'USDT' });
     expect((await call('gift_product_detail', { product_id: b.product_id }, fixed({ status: 200, json: raw }).fn)).payload).toEqual(detail(b));
     const Q = { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' };
@@ -1085,7 +1191,7 @@ describe('summaries never lead to a wrong payment', () => {
 
   it('a TRON USDT order shows the fee and confirms the exact Router amount', async () => {
     const order = payOrder(
-      { chainId: '728126428', tokenSymbol: 'USDT', tokenAddress: 'T-TOKEN', amount: '30.81', receiverAddress: 'T-SYNTHETIC-ADDRESS' },
+      { chainId: '728126428', tokenSymbol: 'USDT', tokenAddress: TRON_USDT, amount: '30.81', receiverAddress: TRON_DEPOSIT },
       { total: { amount: '30.5', currency: 'USDC' }, network_fee: { amount: '0.305', currency: 'USDC' } },
     );
     const { summary } = await status(order);
@@ -1095,7 +1201,7 @@ describe('summaries never lead to a wrong payment', () => {
   });
 
   it('a native coin quote shows the Router estimate', async () => {
-    const out = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '1', tokenSymbol: 'ETH' }, fixed({ status: 200, json: { ...quote(b), source_estimate: { amount: '0.0123', currency: 'ETH' } } }).fn);
+    const out = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '1', tokenSymbol: 'ETH' }, fixed({ status: 200, json: { ...quote(b), source: { chainId: '1', tokenSymbol: 'ETH' }, source_estimate: { amount: '0.0123', currency: 'ETH' } } }).fn);
     expect(out.summary).toContain('estimated amount to send 0.0123 ETH');
   });
 

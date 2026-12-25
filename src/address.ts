@@ -1,11 +1,13 @@
 /**
- * Recipient address checks for the bridge tools. Pure, no I/O, no dependency.
+ * Address checks for the bridge and gift tools. Pure, no I/O, no dependency.
  *
  * Same rules as the rozo.ai chat's Scan & Pay (rozo-checkout-agent src/lib/manual-pay-address.ts):
  *   evm      0x + 40 hex; mixed case must be a valid EIP-55 checksum
  *   solana   base58 of 32 bytes that is a point on the ed25519 curve (a wallet, not a program derived address)
  *   stellar  G account with a valid CRC16 checksum (no C contracts, no M muxed accounts)
  */
+import { sha256HexOfBytes } from './sha256';
+
 export type AddressFamily = 'evm' | 'solana' | 'stellar';
 
 const MASK64 = (1n << 64n) - 1n;
@@ -90,16 +92,31 @@ function canonicalEvm(address: string): string | null {
 
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
+const hexBytes = (hex: string): Uint8Array => Uint8Array.from(hex.match(/../g) ?? [], (h) => parseInt(h, 16));
+
+/** The bytes of a string of base58 characters (the caller checks the alphabet and length). */
+function base58Bytes(text: string): Uint8Array {
+  let n = 0n;
+  for (const ch of text) n = n * 58n + BigInt(B58.indexOf(ch));
+  const zeros = /^1*/.exec(text)![0].length;
+  const hex = n === 0n ? '' : n.toString(16);
+  return Uint8Array.from([...Array<number>(zeros).fill(0), ...hexBytes(hex.length % 2 ? `0${hex}` : hex)]);
+}
+
 /** The 32 bytes of a base58 Solana address (wallet, token account or program address), or null. */
 export function solanaBytes(address: string): Uint8Array | null {
   if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)) return null;
-  let n = 0n;
-  for (const ch of address) n = n * 58n + BigInt(B58.indexOf(ch));
-  const zeros = /^1*/.exec(address)![0].length;
-  const hex = n === 0n ? '' : n.toString(16);
-  const body = (hex.length % 2 ? `0${hex}` : hex).match(/../g) ?? [];
-  if (zeros + body.length !== 32) return null;
-  return Uint8Array.from([...Array<number>(zeros).fill(0), ...body.map((h) => parseInt(h, 16))]);
+  const bytes = base58Bytes(address);
+  return bytes.length === 32 ? bytes : null;
+}
+
+/** A TRON address: base58check of the version byte 0x41 and 20 bytes, with a double SHA-256 checksum. */
+export function isTronAddress(address: string): boolean {
+  if (!/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(address)) return false;
+  const bytes = base58Bytes(address);
+  if (bytes.length !== 25 || bytes[0] !== 0x41) return false;
+  const once = hexBytes(sha256HexOfBytes(bytes.slice(0, 21)));
+  return hexBytes(sha256HexOfBytes(once)).slice(0, 4).every((b, i) => b === bytes[21 + i]);
 }
 
 const P = 2n ** 255n - 19n;
