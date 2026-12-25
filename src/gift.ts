@@ -1083,7 +1083,7 @@ function summarizeQuote(q: any): string {
   }
   const next =
     q?.reason === 'order_limit_reached'
-      ? ' This buyer has too many open quotes or orders. If a quote the user confirmed in this conversation is still open, order that one; gift_list_orders shows the existing orders, not open quotes. Otherwise try again later; do not ask for more quotes now.'
+      ? ' This buyer has too many open quotes or orders. gift_list_orders shows the existing orders, not open quotes. Try again later; do not ask for more quotes now, and do not order an earlier quote instead unless the user now asks for exactly that one.'
       : ' Do not repeat the quote right away.';
   return `${base} Indicative only (status ${s(q?.status)}${q?.reason ? `, reason ${s(q.reason)}` : ''}): it cannot be ordered.${next}`;
 }

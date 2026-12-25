@@ -268,8 +268,9 @@ describe('tightened before opening', () => {
     }
   });
 
-  it('at the order limit the text does not send the user to a list of quotes', async () => {
+  it('at the order limit the text does not send the user to a list of quotes, nor to an earlier quote', async () => {
     const out = await call(ORDERS, 'gift_quote', QUOTE, ok(quote({ quote_id: null, status: 'indicative', reason: 'order_limit_reached' })));
     expect(out.summary).toMatch(/gift_list_orders shows the existing orders, not open quotes/);
+    expect(out.summary).toMatch(/do not order an earlier quote instead unless the user now asks for exactly that one/);
   });
 });
