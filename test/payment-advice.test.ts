@@ -148,7 +148,7 @@ const ROUTERS: [string, Router, boolean, boolean][] = [
   ['closed', { coinbase: { settled: false, status: 'DEACTIVATED' } }, false, false],
   ['paid through another order', { coinbase: ACTIVE, routerState: { status: 'paid' } }, false, false],
   ['review', { coinbase: ACTIVE, routerState: 'manual_review' }, false, false],
-  ['later: unpaid', later({}), false, true],
+  ['later: unpaid', later({}), true, true],
   ['later: the same short payment', later({ amountMismatch: { ...SHORT, reviewed: false } }), true, false],
   ['later: the rest arrived', later({ status: 'payment_payin_completed', source: { amount: '5.12', confirmedAt: PAST } }), false, false],
   ['later: another amount', later({ amountMismatch: { ...SHORT, receivedAmount: '4', remainingAmount: '1.12' } }), false, false],
@@ -190,8 +190,8 @@ describe('payment_status: what may be sent', () => {
         }
       }
     }
-    // Two times in reach: with and without a price lock. A checkout order: four answers allow a top-up, six a deposit.
-    expect(count).toEqual({ topUp: 2 * 4, deposit: 2 * 2 * (6 + OTHERS.length) });
+    // Two times in reach: with and without a price lock. A checkout order: five answers allow a top-up, six a deposit.
+    expect(count).toEqual({ topUp: 2 * 5, deposit: 2 * 2 * (6 + OTHERS.length) });
     expect([...none].filter((t) => !texts.has(t))).toEqual([]);
     expect([...texts].filter((t) => !none.has(t))).toEqual([short('4') + sent()]);
   }, 120_000);
@@ -202,6 +202,10 @@ describe('payment_status: what may be sent', () => {
     const cases: [string, [Json, Router], string, Json][] = [
       ['open', at({}), DEPOSIT, { moneyDetected: false }],
       ['short', at({ amountMismatch: SHORT }), TOP_UP, { moneyDetected: true }],
+      ['short, the router leaves it out', at({ amountMismatch: SHORT }, later({})), TOP_UP, { unsettledPayin: { canTopUp: true, remaining: '2.12' } }],
+      ['short, the router writes it differently', at({ amountMismatch: SHORT }, later({ amountMismatch: { ...SHORT, receivedAmount: '3.00', remainingAmount: '2.120' } })), TOP_UP, { unsettledPayin: { canTopUp: true } }],
+      ['short, the router has another amount', at({ amountMismatch: SHORT }, later({ amountMismatch: { ...SHORT, receivedAmount: '4', remainingAmount: '1.12' } })), NO_PAYMENT.short, { unsettledPayin: { canTopUp: false, remaining: null } }],
+      ['short, the router does not allow it', at({ amountMismatch: SHORT }, later({ amountMismatch: { ...SHORT, canTopUp: false } })), NO_PAYMENT.short, { unsettledPayin: { canTopUp: false, remaining: null } }],
       ['open, the router saw the payment', at({}, paid), NO_PAYMENT.paid, { moneyDetected: true }],
       ['short, the router saw the payment', at({ amountMismatch: SHORT }, paid), NO_PAYMENT.short, { moneyDetected: true }],
       ['open, the router needs a person', at({}, { coinbase: ACTIVE, routerState: { status: 'failed_provider' } }), NO_PAYMENT.review, { moneyDetected: true }],

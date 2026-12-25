@@ -270,12 +270,15 @@ const invoiceOpen = (s: CheckoutState): boolean => OPEN_INVOICE.has((s.invoiceSt
 function mayTopUp(s: CheckoutState, nowMs: number): boolean {
   const o = s.order;
   if (!o || o.appId !== CHECKOUT_APP_ID || !isOpen(o, nowMs) || !invoiceOpen(s) || s.routerPaid || s.routerReview) return false;
+  const short = o.amountMismatch;
   return s.views.every((v) => {
+    if (v.status !== 'payment_unpaid' || isBridgeOrder(v) || fundsSeen(v) || v.paymentHold || v.source?.confirmedAt) return false;
     const m = v.amountMismatch;
+    // The router may leave the short amount out. When it gives one, it must be the same.
+    if (v !== o && (m === undefined || m === null)) return true;
     return (
-      v.status === 'payment_unpaid' && !isBridgeOrder(v) && !fundsSeen(v) && !v.paymentHold && !v.source?.confirmedAt &&
       m?.direction === 'underpay' && m.canTopUp === true && m.reviewed !== true && readAmount(m.receivedAmount) === 'positive' && readAmount(m.remainingAmount) === 'positive' &&
-      str(m.receivedAmount) === str(o.amountMismatch?.receivedAmount) && str(m.remainingAmount) === str(o.amountMismatch?.remainingAmount)
+      Number(m.receivedAmount) === Number(short?.receivedAmount) && Number(m.remainingAmount) === Number(short?.remainingAmount)
     );
   });
 }
