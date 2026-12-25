@@ -682,6 +682,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const status = str(payment?.status);
         const base = { rozoPaymentId, reused: Boolean(created?.reused), support: SUPPORT };
 
+        if (fundsSeen(payment)) return fail('ORDER_ALREADY_FUNDED', FUNDS_SEEN_GUIDANCE, base);
         if (moneyDetected(source, status) || unsettledPayin(payment)) {
           return fail('ORDER_ALREADY_FUNDED', 'This link already has a funded or in-flight Rozo order. Do NOT pay again; check payment_status.', base);
         }
@@ -825,10 +826,9 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const unsettled = unsettledPayin(payment);
         const bounced = isBounced(status);
         const seen = fundsSeen(payment);
-        const paidIn = bounced || unsettled !== null || moneyDetected(source, status);
         // A refunded order was paid, also when no pay-in is recorded on it.
-        const refundedUnrecorded = status === 'payment_refunded' && !paidIn;
-        const funded = paidIn || seen || refundedUnrecorded;
+        const refunded = status === 'payment_refunded';
+        const funded = bounced || refunded || seen || unsettled !== null || moneyDetected(source, status);
         const settled = router?.coinbase?.settled === true;
         return ok({
           rozoPaymentId: id,
@@ -850,8 +850,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             confirmedAt: str(source.confirmedAt),
             senderAddressMasked: mask(source.senderAddress),
           },
-          // A bounced order is closed upstream, and funds already seen may cover the rest: never advertise a top-up then.
-          ...(unsettled ? { unsettledPayin: bounced || seen ? { ...unsettled, canTopUp: false } : unsettled } : {}),
+          // A bounced or refunded order is closed upstream, and funds already seen may cover the rest: never advertise a top-up then.
+          ...(unsettled ? { unsettledPayin: bounced || refunded || seen ? { ...unsettled, canTopUp: false } : unsettled } : {}),
           payout: { txHash: str(payment?.destination?.txHash, 200), confirmedAt: str(payment?.destination?.confirmedAt) },
           support: SUPPORT,
           guidance: seen
@@ -862,10 +862,10 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
               : 'Done: the Coinbase invoice is settled.'
             : bounced
               ? BOUNCED_GUIDANCE
+            : refunded
+              ? REFUNDED_GUIDANCE
             : unsettled
               ? unsettledGuidance(unsettled)
-            : refundedUnrecorded
-              ? REFUNDED_GUIDANCE
             : funded
               ? 'Funds detected. Do NOT pay again; poll again in about 10 seconds.'
               : status === 'payment_expired'

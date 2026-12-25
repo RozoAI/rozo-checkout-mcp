@@ -901,10 +901,34 @@ describe('payment_status: money the order status does not show', () => {
     }
   });
 
-  it('refunded with no recorded pay-in says refunded, do not pay again', async () => {
-    const p = await status({ status: 'payment_refunded', refundStatus: 'sent', expiresAt: PAST, source });
-    expect(p.moneyDetected).toBe(true);
-    expect(p.guidance).toMatch(/was refunded\. Do NOT pay again/);
-    expect(p.guidance).not.toMatch(invitesPayment);
+  it('refunded, with or without a recorded pay-in: do not pay again, no replacement before the refund arrives', async () => {
+    for (const payin of [{}, { txHash: 'abc123', amountReceived: '5.12' }]) {
+      const p = await status({ status: 'payment_refunded', refundStatus: 'sent', expiresAt: PAST, source: { ...source, ...payin } });
+      expect(p.moneyDetected).toBe(true);
+      expect(p.guidance).toMatch(/was refunded\. Do NOT pay again.*do not create a replacement order until the refund has arrived/);
+      expect(p.guidance).not.toMatch(invitesPayment);
+      expect(p.guidance).not.toMatch(/poll again/i);
+    }
+  });
+
+  it('create_deposit_order: a reused order on which funds were seen gives no deposit instruction', async () => {
+    const create = async (over: object) => {
+      const payment = { status: 'payment_unpaid', expiresAt: FUTURE, source: { ...source, receiverAddress: DEPOSIT }, ...over };
+      const out = await rpc('tools/call', { name: 'create_deposit_order', arguments: { url: LINK, chainId: '900', tokenSymbol: 'USDT' } }, mockFetch({ payment }).fn);
+      return { isError: Boolean(out.result.isError), text: out.result.content[0].text as string };
+    };
+    const plain = await create({});
+    expect(plain.isError).toBe(false);
+    expect(plain.text).toContain(DEPOSIT);
+    for (const over of [{ earlierPayment }, { status: 'payment_expired', earlierPayment }]) {
+      const { isError, text } = await create(over);
+      const p = JSON.parse(text);
+      expect(isError).toBe(true);
+      expect(p.error.code).toBe('ORDER_ALREADY_FUNDED');
+      expect(p.error.message).toMatch(/already seen for this order\. Do NOT pay again and do not create a replacement order\. Contact ROZO support/);
+      expect(p.rozoPaymentId).toBe(ID);
+      expect(p.deposit).toBeUndefined();
+      expect(text).not.toContain(DEPOSIT);
+    }
   });
 });
