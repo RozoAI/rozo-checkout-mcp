@@ -5,7 +5,7 @@ import { buildServer } from './server';
 import { clientForwardFrom } from './client-ip';
 import { agentKeyFromRequest, guardX402Arguments, X402_KEY_HEADER } from './x402';
 import { acCredentialFromRequest } from './agent-checkout';
-import { giftCredentialFromRequest } from './gift';
+import { giftCredentialFromRequest, guardGiftArguments } from './gift';
 import { SERVER_NAME, VERSION } from './version';
 
 const CORS = {
@@ -110,6 +110,7 @@ export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch,
   });
   await server.connect(transport);
   if (x402) guardX402Arguments(transport);
+  if (gift) guardGiftArguments(transport, giftOrderToolsEnabled(env));
   try {
     return withCors(await transport.handleRequest(request));
   } finally {

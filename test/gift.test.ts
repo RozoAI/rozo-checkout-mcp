@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleMcp, type Env } from '../src/index';
-import { GIFT_ORIGIN, giftCredentialFromRequest, maskCredentials, result, scrub } from '../src/gift';
+import { GIFT_ARGUMENTS_REFUSED, GIFT_ORIGIN, giftCredentialFromRequest, maskCredentials, result, scrub } from '../src/gift';
 import { X402_BASE } from '../src/x402';
 import { AC_BASE } from '../src/agent-checkout';
 import { toChecksumAddress } from '../src/address';
@@ -273,6 +273,24 @@ describe('credential parsing', () => {
     expect(giftCredentialFromRequest(req({}))).toEqual({ state: 'missing' });
     expect(giftCredentialFromRequest(req({ authorization: 'Bearer gb_live_short' }))).toEqual({ state: 'malformed' });
     expect(giftCredentialFromRequest(req({ 'x-rozo-gift-buyer-token': 'nope' }))).toEqual({ state: 'malformed' });
+    // A dedicated header that is there never falls back to another credential.
+    for (const bad of ['', '   ', 'Bearer ', 'nope', 'gb_live_short', `${GB}A`, `${GB}, ${GB2}`, AK]) {
+      expect(giftCredentialFromRequest(req({ 'x-rozo-gift-buyer-token': bad, authorization: `Bearer ${GB2}` })), bad).toEqual({ state: 'malformed' });
+    }
+  });
+
+  it('an empty or malformed dedicated header is refused by every tool, without a call', async () => {
+    const { fn, calls } = router();
+    const args: Record<string, unknown> = {
+      gift_product_detail: { product_id: 'netflix-usa' }, gift_quote: { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', chainId: '8453', tokenSymbol: 'USDC' },
+      gift_create_order: { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'key-00000001' }, gift_order_status: { order_id: BRANDS[0]!.orderId },
+    };
+    for (const name of GIFT_TOOLS) for (const bad of ['', 'gb_live_short']) {
+      const out = await call(name, args[name] ?? {}, fn, { 'x-rozo-gift-buyer-token': bad, authorization: `Bearer ${GB2}` });
+      expect(out.payload.error.code, `${name}: ${bad}`).toBe('GIFT_CREDENTIAL_MALFORMED');
+      expect(out.raw).not.toContain(GB2);
+    }
+    expect(calls).toHaveLength(0);
   });
 
   it('CORS allows the gift header', async () => {
@@ -613,7 +631,7 @@ describe('idempotency_key that looks like a credential', () => {
     for (const k of bad) {
       const out = await call('gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: k }, fn);
       expect(out.isError).toBe(true);
-      expect(out.payload.error.code).toBe(k.startsWith('key-') ? 'BAD_VALUE' : 'CREDENTIAL_IN_ARGUMENT');
+      expect(out.payload.error.code).toBe(k.startsWith('key-') ? 'BAD_VALUE' : 'GIFT_ARGUMENTS_REFUSED');
       expect(out.payload.idempotency_key).toBeUndefined();
       expect(out.raw).not.toContain(k);
       expect(out.raw).not.toMatch(/gb_live_[A-Za-z0-9_-]{8}/i);
@@ -1678,7 +1696,7 @@ describe('a credential in any tool argument is refused before any request', () =
           const res = await handleMcp(mcpRequest('tools/call', { name: tool.name, arguments: { ...VALID[tool.name], [arg]: value } }, HDR), fn, ON);
           const raw = await res.text();
           expect(JSON.parse(raw).result.isError, `${tool.name}.${arg}`).toBe(true);
-          expect(raw, `${tool.name}.${arg}`).toMatch(/must never be pasted into the chat .* revoke it now, create a new one/);
+          expect(raw, `${tool.name}.${arg}`).toMatch(/must never be pasted into the chat .* revoke it now and create a new one/);
           for (const x of [GB, GB2, AK20, AC, GB.slice(0, 20), GB.toUpperCase()]) expect(raw).not.toContain(x);
         }
       }
@@ -1729,7 +1747,7 @@ describe('a credential in any tool argument is refused before any request', () =
       const { fn, calls } = router();
       for (const [name, args] of [['gift_catalog_search', { query: id }], ['gift_product_detail', { product_id: id }], ['gift_quote', { product_id: id, face_amount: '25', chainId: '8453', tokenSymbol: 'USDC' }]] as const) {
         const out = await call(name, args, fn);
-        expect(out.payload.error.code).toBe('CREDENTIAL_IN_ARGUMENT');
+        expect(out.payload.error.code).toBe('GIFT_ARGUMENTS_REFUSED');
         expect(out.raw).not.toContain(key);
       }
       expect(calls).toHaveLength(0);
@@ -1767,10 +1785,52 @@ describe('a credential in any tool argument is refused before any request', () =
         for (const x of [GB, AC, AK]) expect(raw).not.toContain(x);
       }
       const plain = await ask({ zz_extra: 'hello' });
-      expect(plain).toMatch(/Unknown argument, so nothing was sent\. This tool takes (?:only: |no arguments)/);
+      expect(JSON.parse(plain).result.structuredContent).toEqual({ error: { code: 'GIFT_ARGUMENTS_REFUSED', message: GIFT_ARGUMENTS_REFUSED } });
       expect(plain).not.toMatch(/zz_extra|hello/);
     }
     expect(calls).toHaveLength(0);
+  });
+
+  /** The arguments as JSON text: an object literal would lose "__proto__" before the request is built. */
+  const rawCall = async (name: string, args: string, fn: typeof fetch, env: Env = ON) => {
+    const body = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"${name}","arguments":${args}}}`;
+    const req = new Request('https://mcp.rozo.ai/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18', ...HDR }, body });
+    return (await handleMcp(req, fn, env)).text();
+  };
+
+  it('every tool refuses, on the raw arguments, any name it does not take, with one fixed text', async () => {
+    const { fn, calls } = router();
+    const expected = { error: { code: 'GIFT_ARGUMENTS_REFUSED', message: GIFT_ARGUMENTS_REFUSED } };
+    const names = ['buyer_token', '', ' query', 'QUERY', '__proto__', 'constructor', 'prototype', 'toString', GB];
+    const values = ['""', '"my-secret-value"', '1', 'null', '{}', `"${GB}"`, `{"a":["${GB}"]}`, `{"__proto__":"${GB}"}`];
+    for (const [name, valid] of Object.entries(VALID)) {
+      const head = Object.entries(valid).map(([k, v]) => `${JSON.stringify(k)}:${JSON.stringify(v)},`).join('');
+      const texts = names.flatMap((n) => values.map((v) => `{${head}${JSON.stringify(n)}:${v}}`));
+      // A name the parser would drop inside a known argument, and arguments that are no object.
+      for (const k of Object.keys(valid)) texts.push(JSON.stringify({ ...valid, [k]: 'X' }).replace('"X"', `{"__proto__":"${GB}"}`), JSON.stringify({ ...valid, [k]: 'X' }).replace('"X"', '[{"__proto__":1}]'));
+      texts.push('null', '5', '"text"', '[]', JSON.stringify([GB]), JSON.stringify(GB));
+      for (const text of texts) {
+        const raw = await rawCall(name, text, fn);
+        expect(JSON.parse(raw).result, `${name} ${text}`).toMatchObject({ isError: true, structuredContent: expected });
+        expect(raw).not.toMatch(/my-secret-value|gb_live_|buyer_token/);
+      }
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('with only EXPOSE_GIFT_TOOLS the order tools do not exist, whatever the arguments, and nothing is created', async () => {
+    const { fn, calls } = router();
+    for (const name of GIFT_TOOLS.filter((n) => !CATALOG_TOOLS.includes(n))) {
+      for (const text of [JSON.stringify(VALID[name]), `{"note":"${GB}"}`]) {
+        const raw = await rawCall(name, text, fn, CATALOG_ONLY);
+        expect(raw).toContain(`Tool ${name} not found`);
+        expect(raw).not.toContain(GB);
+      }
+    }
+    expect(calls).toHaveLength(0);
+    for (const name of CATALOG_TOOLS) await rawCall(name, JSON.stringify(VALID[name]), fn, CATALOG_ONLY);
+    expect(calls.map((c) => c.method)).toEqual(['GET', 'GET']);
+    expect(JSON.parse(await rawCall('gift_catalog_search', `{"__proto__":"${GB}"}`, fn, CATALOG_ONLY)).result.structuredContent.error.code).toBe('GIFT_ARGUMENTS_REFUSED');
   });
 
   it('tools/list and the chainId error do not publish the internal chain ids', async () => {
