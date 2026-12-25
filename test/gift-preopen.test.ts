@@ -268,6 +268,17 @@ describe('tightened before opening', () => {
     }
   });
 
+  it('a payable quote whose total is not in USDC cannot be ordered', async () => {
+    for (const currency of ['CAD', 'USD', 'USDT', 'usdc']) {
+      const out = await call(ORDERS, 'gift_quote', QUOTE, ok(quote({ total: { amount: '30', currency } })));
+      expect(out.payload, currency).toMatchObject({ status: 'not_orderable', reason: 'amount_not_exact', quote_id: null });
+      expect(out.summary).not.toMatch(/Payable quote_id/);
+    }
+    const out = await call(ORDERS, 'gift_quote', QUOTE, ok(quote({ total: { amount: '30', currency: 'USDC' } })));
+    expect(out.payload.status).toBe('payable');
+    expect(out.payload.quote_id).toBeTruthy();
+  });
+
   it('at the order limit the text does not send the user to a list of quotes, nor to an earlier quote', async () => {
     const out = await call(ORDERS, 'gift_quote', QUOTE, ok(quote({ quote_id: null, status: 'indicative', reason: 'order_limit_reached' })));
     expect(out.summary).toMatch(/gift_list_orders shows the existing orders, not open quotes/);

@@ -646,7 +646,8 @@ function quoteView(raw: unknown, nowMs: number, asked: QuoteChoice): Record<stri
   if (!q?.status) return undefined;
   if (differs(raw, asked)) return { status: 'not_orderable', reason: 'quote_mismatch', quote_id: null };
   if (q.status !== 'payable') return { ...q, quote_id: null };
-  const complete = q.quote_id && q.source?.chainId && q.source.tokenSymbol && q.supplier && amountsComplete(q);
+  // gift_create_order gets the confirmed total as a number only, and an order total is in USDC: so is the quote's.
+  const complete = q.quote_id && q.source?.chainId && q.source.tokenSymbol && q.supplier && amountsComplete(q) && q.total?.currency === 'USDC';
   const expires = typeof q.expires_at === 'string' ? Date.parse(q.expires_at) : NaN;
   const reason = !complete ? 'amount_not_exact' : Number.isNaN(expires) ? 'expires_at_invalid' : expires <= nowMs ? 'expired' : null;
   return reason ? { ...q, status: 'not_orderable', reason, quote_id: null } : q;
