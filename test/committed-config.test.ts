@@ -215,6 +215,7 @@ describe('public wording', () => {
     const { EXPOSE_BRIDGE_TOOLS: _bridge, ...noBridge } = COMMITTED;
     expect(await instructionsOf(noBridge)).not.toMatch(/bridge/i);
     for (const file of ['README.md', 'public/llms.txt']) {
+      expect([file, /^(<{7}|={7}|>{7})|not available through this server yet/m.test(read(file))]).toEqual([file, false]);
       for (const part of [...SETUP.slice(0, 2), ...TERMS]) expect([file, read(file).replace(/\s+/g, ' ').includes(part)]).toEqual([file, true]);
     }
   });
