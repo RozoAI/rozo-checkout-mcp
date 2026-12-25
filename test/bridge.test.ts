@@ -611,7 +611,7 @@ describe('bridge_create_order', () => {
       [{ source: { amount: '6' } }, 'ORDER_MISMATCH'],
       [{ source: { receiverAddressContract: 'C' } }, 'ORDER_MISMATCH'],
       [{ source: { receiverAddress: '' } }, 'DEPOSIT_INCOMPLETE'],
-      [{ expiresAt: undefined }, 'DEPOSIT_INCOMPLETE'],
+      [{ expiresAt: undefined }, 'ORDER_NOT_PAYABLE'],
       [{ source: { receiverAddress: BAD_SOL } }, 'BLACKLIST_HIT'],
       [{ status: 'payment_payin_completed' }, 'ORDER_NOT_PAYABLE'],
       [{ source: { amountReceived: '5.05' } }, 'ORDER_NOT_PAYABLE'],
@@ -748,6 +748,17 @@ describe('bridge_status', () => {
     }
   });
 
+  it('without a readable expiry the order is never shown as payable', async () => {
+    for (const expiresAt of [undefined, null, '', 'soon']) {
+      const { p } = await read({ expiresAt });
+      expect(p.state).toBe('unknown');
+      expect(p.guidance).toMatch(/expiry of this order could not be read, so do not pay it.*do NOT pay again.*Contact hi@rozo\.ai/);
+      expect(p.guidance).not.toMatch(/bridge_create_order/);
+      expect((await read({ expiresAt, status: 'payment_expired' })).p.state).toBe('expired');
+      expect((await read({ expiresAt, status: 'payment_payin_completed' })).p.state).toBe('processing');
+    }
+  });
+
   it('a refunded order asks to wait for the refund before a replacement', async () => {
     expect((await read({ status: 'payment_refunded', refundStatus: 'sent' })).p.guidance).toMatch(/do not create a replacement order until the refund has arrived/);
   });
@@ -778,5 +789,70 @@ describe('bridge_status', () => {
     expect(await code({ rozoPaymentId: ORDER_ID }, { status: 429 })).toBe('RATE_LIMITED');
     expect(await code({ rozoPaymentId: ORDER_ID }, { status: 500 })).toBe('STATUS_UNAVAILABLE');
     expect(await code({ rozoPaymentId: ORDER_ID }, 'throw')).toBe('STATUS_UNAVAILABLE');
+  });
+});
+
+describe('payment_status on a bridge order', () => {
+  const BODY = { appId: 'rozoAgent', orderId: 'mcp_b_' + 'a'.repeat(40), type: 'exactOut', source: { chainId: 900, tokenSymbol: 'USDT' }, destination: { chainId: 8453, receiverAddress: EVM, amount: '5' } };
+  const short = { direction: 'underpay', expectedAmount: '5.05', receivedAmount: '3', remainingAmount: '2.05', excessAmount: '0', currency: 'USDT', canTopUp: true };
+  const both = async (over: Record<string, unknown>, env: Env) => {
+    // The backend double throws on any other call, so no invoice status is read.
+    const b = backend({ byId: () => ({ status: 200, json: order(BODY, over) }) });
+    const status = await call('payment_status', { rozoPaymentId: ORDER_ID }, b.fn, undefined, env);
+    expect(b.calls).toHaveLength(1);
+    return { status, bridge: await call('bridge_status', { rozoPaymentId: ORDER_ID }, b.fn) };
+  };
+
+  it('underpaid with canTopUp: never a top-up, with the flag on or off', async () => {
+    for (const env of [ON, {}]) {
+      for (const status of ['payment_unpaid', 'payment_started', 'payment_expired']) {
+        const { status: out } = await both({ status, amountMismatch: short }, env);
+        expect(out.p).toMatchObject({ status, state: 'needs_review', moneyDetected: true, coinbaseSettled: null });
+        expect(out.p.guidance).toMatch(/was short: 3 of 5\.05 USDT\. Do NOT send more, do NOT pay again.*Contact hi@rozo\.ai with the rozoPaymentId/);
+        expect(JSON.stringify({ ...out.p, expiresAt: null })).not.toMatch(/canTopUp|unsettledPayin|2\.05|completes it|same address/);
+        expect(out.text).not.toContain(SOL_OFF_CURVE);
+      }
+    }
+  });
+
+  it('has the state and advice of bridge_status in every state', async () => {
+    const paid = { source: { txHash: 'tx', amountReceived: '5.05' } };
+    const cases: [Record<string, unknown>, boolean][] = [
+      [{}, false],
+      [{ expiresAt: undefined }, false],
+      [{ expiresAt: new Date(Date.now() - 1000).toISOString() }, false],
+      [{ status: 'payment_expired' }, false],
+      [paid, true],
+      [{ status: 'payment_payin_completed' }, true],
+      [{ status: 'payment_payout_review' }, true],
+      [{ status: 'payment_payout_completed' }, true],
+      [{ status: 'payment_bounced' }, true],
+      [{ status: 'payment_refunded' }, true],
+      [{ status: 'payment_expired', paymentHold: { kind: 'late_payin' } }, true],
+      [{ earlierPayment: { detected: true, chainId: '56', chainName: 'BNB Chain' }, amountMismatch: short }, true],
+    ];
+    for (const [over, money] of cases) {
+      const { status, bridge } = await both(over, {});
+      expect([over, status.p.state, status.p.moneyDetected]).toEqual([over, bridge.p.state, money]);
+      // bridge_status adds one sentence about its own create tool while payment is awaited.
+      expect(bridge.p.guidance.startsWith(status.p.guidance)).toBe(true);
+      if (bridge.p.state !== 'awaiting_payment') expect(bridge.p.guidance).toBe(status.p.guidance);
+    }
+  });
+
+  it('an order that is not clearly a bridge order keeps the general answer', async () => {
+    const read = async (over: Record<string, unknown>) => {
+      const b = backend({ byId: () => ({ status: 200, json: order(BODY, { amountMismatch: short, ...over }) }) });
+      const router = (async (url: string, init?: RequestInit) =>
+        url.includes('/invoice-status') ? new Response(JSON.stringify({ coinbase: { settled: false, status: 'ACTIVE' } }), { status: 200 }) : b.fn(url, init)) as unknown as typeof fetch;
+      return (await call('payment_status', { rozoPaymentId: ORDER_ID }, router)).text;
+    };
+    const plain = await read({ appId: 'merchant_x', orderId: 'order-1' });
+    expect(JSON.parse(plain)).toMatchObject({ coinbaseSettled: false, coinbaseStatus: 'ACTIVE', unsettledPayin: { canTopUp: true } });
+    expect(plain).toContain('sending exactly the missing amount');
+    expect(plain).not.toContain('"state"');
+    const unclear = [{ appId: undefined }, { orderId: undefined }, { orderId: null }, { appId: 'merchant_x' }, { orderId: 'scan_1' }, { orderId: 'x_mcp_b_1' }, { orderId: 1 }];
+    const noTime = (s: string) => s.replace(/"expiresAt": "[^"]*"/, '');
+    for (const over of unclear) expect(noTime(await read(over))).toBe(noTime(plain));
   });
 });

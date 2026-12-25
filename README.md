@@ -231,7 +231,7 @@ server instructions do not mention them.
 | `bridge_supported` | none | `GET /payments/supported`, limited to the routes below, plus the amount limits. |
 | `bridge_quote` | `{ destinationChain, destinationAddress, amount, sourceChain, sourceToken, destinationToken? }` | `POST /payments?dryrun=true` (stores nothing): the amount to send, the fee and a `quoteId` valid for 5 minutes. |
 | `bridge_create_order` | the same, plus `{ sendAmount, quoteId }` | `POST /payments`, only after the user confirmed the quote: deposit address, exact amount, memo, expiry, `rozoPaymentId` and pay page. |
-| `bridge_status` | `{ rozoPaymentId }` or `{ quoteId }` | Order state and what to do next. |
+| `bridge_status` | `{ rozoPaymentId }` or `{ quoteId }` | Order state and what to do next. `payment_status` gives the same state and advice for a bridge order, also when the flag is off. |
 
 - The recipient gets USDC on Base, Solana, Ethereum, Arbitrum, BNB Chain, Polygon, HyperEVM or Stellar, 0.01 to 10,000
   per order. No USDT payout. The payer uses USDC on those chains, or USDT on Solana, Ethereum, Arbitrum, BNB Chain or
