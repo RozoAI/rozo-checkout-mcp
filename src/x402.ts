@@ -210,15 +210,28 @@ export interface X402Context {
  * Checkout) bearers are left to their own readers and are never read here.
  */
 export function agentKeyFromRequest(request: Request): AgentKey {
-  const dedicated = (request.headers.get(X402_KEY_HEADER) ?? '').trim();
-  if (dedicated) {
-    const v = dedicated.replace(/^Bearer\s+/i, '').trim();
+  const dedicated = request.headers.get(X402_KEY_HEADER);
+  // Present but empty is malformed too: it must not fall back to another key.
+  if (dedicated !== null) {
+    const v = dedicated.trim().replace(/^Bearer\s+/i, '');
     return KEY_RE.test(v) ? { state: 'ok', value: v } : { state: 'malformed' };
   }
   const m = /^Bearer\s+(\S+)\s*$/i.exec(request.headers.get('authorization') ?? '');
   const token = m?.[1] ?? '';
   if (!token.startsWith('ak_')) return { state: 'missing' };
   return KEY_RE.test(token) ? { state: 'ok', value: token } : { state: 'malformed' };
+}
+
+/** A payment header value is base64 JSON, which the output mask cannot read: look for a credential inside it. */
+function signatureHoldsCredential(value: string): boolean {
+  if (holdsCredential(value)) return true;
+  try {
+    const decoded = atob(value.trim().replace(/-/g, '+').replace(/_/g, '/'));
+    if (holdsCredential(decoded)) return true;
+    return holdsCredential(JSON.parse(decoded));
+  } catch {
+    return false; // not base64, or not JSON: what could be read was checked above
+  }
 }
 
 function fromError(err: unknown): ToolResult {
@@ -389,6 +402,7 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
           pick(resp, 'paymentSignature', 'PAYMENT-SIGNATURE', 'signature', 'headerValue', 'header.value') ??
           (resp?.paymentPayload && typeof resp.paymentPayload === 'object' ? btoa(JSON.stringify(resp.paymentPayload)) : null);
         if (typeof signature !== 'string' || !signature) return fail('X402_BAD_SIGNATURE', 'Rozo answered without a PAYMENT-SIGNATURE value.', { idempotencyKey });
+        if (signatureHoldsCredential(signature)) return fail('X402_BAD_SIGNATURE', 'The PAYMENT-SIGNATURE value from Rozo contains a credential, so it is withheld.', { idempotencyKey });
         const headerName =
           [resp?.headerName, resp?.header].find((h) => typeof h === 'string' && /^[A-Za-z-]+$/.test(h)) ??
           ((x402Version ?? 2) >= 2 ? 'PAYMENT-SIGNATURE' : 'X-PAYMENT');

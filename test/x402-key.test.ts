@@ -53,7 +53,8 @@ describe('x402 agent key: header only', () => {
     expect(read({ authorization: `Bearer gb_live_${'a'.repeat(43)}` })).toEqual({ state: 'missing' });
     expect(read({ authorization: `Bearer ac_live_${'a'.repeat(43)}` })).toEqual({ state: 'missing' });
     for (const bad of ['ak_short', `${KEY}A`, `${KEY}, ${KEY2}`, 'nope']) expect(read({ [HEADER]: bad })).toEqual({ state: 'malformed' });
-    // A malformed dedicated header never falls back to another key.
+    // A malformed or empty dedicated header never falls back to another key.
+    for (const empty of ['', '   ', 'Bearer ']) expect(read({ [HEADER]: empty, authorization: `Bearer ${KEY2}` })).toEqual({ state: 'malformed' });
     expect(read({ [HEADER]: 'ak_short', authorization: `Bearer ${KEY2}` })).toEqual({ state: 'malformed' });
   });
 
@@ -139,6 +140,22 @@ describe('x402 agent key: header only', () => {
       const body = await raw(name, args, upstream(() => answer).fn, { [HEADER]: KEY });
       expect(body).not.toContain(KEY.slice(0, 8));
     }
+  });
+
+  it('withholds a payment header value that carries a key in its base64 body', async () => {
+    const poisoned = { x402Version: 2, resource: { note: `k ${KEY}` }, payload: { [KEY]: 1 } };
+    const b64 = btoa(JSON.stringify(poisoned));
+    const escaped = btoa(JSON.stringify(poisoned).replaceAll('ak_', '\\u0061k_'));
+    for (const json of [{ paymentPayload: poisoned }, { paymentSignature: b64 }, { paymentSignature: b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') }, { signature: escaped }]) {
+      const body = await raw('x402_sign', SIGN, upstream(() => ({ json })).fn, { [HEADER]: KEY });
+      expect(code(body)).toBe('X402_BAD_SIGNATURE');
+      expect(body).toContain(IDEM);
+      for (const x of [KEY, b64.slice(0, 40), escaped.slice(0, 40)]) expect(body).not.toContain(x);
+    }
+    // A clean value passes through unchanged.
+    const clean = { x402Version: 2, payload: { signature: '0x' + 'ab'.repeat(65) } };
+    const body = await raw('x402_sign', SIGN, upstream(() => ({ json: { paymentPayload: clean } })).fn, { [HEADER]: KEY });
+    expect(JSON.parse(JSON.parse(body).result.content[0].text).paymentSignature).toBe(btoa(JSON.stringify(clean)));
   });
 
   it('writes nothing to the console', async () => {
