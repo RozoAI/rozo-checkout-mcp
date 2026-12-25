@@ -22,3 +22,5 @@ BRIDGE_MAX_ORDER_USD = "10000" # per order, on the amount the user pays, fee inc
 # order tools: remove the second line and deploy. The Router has its own switch, which is what stops purchases.
 EXPOSE_GIFT_TOOLS = "true"
 EXPOSE_GIFT_ORDER_TOOLS = "true"
+# Gift cards paid with USDC on Stellar. To close it (the other coins stay): remove the line and deploy.
+EXPOSE_GIFT_STELLAR = "true"

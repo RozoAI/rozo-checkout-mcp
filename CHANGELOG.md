@@ -10,6 +10,19 @@ text change the patch version. "Hidden" tools are not registered on the public s
 
 - Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
 
+## [0.11.0] - 2026-12-25
+
+### Added
+
+- Gift cards can be paid with USDC on Stellar (`EXPOSE_GIFT_STELLAR`, now set in `wrangler.toml`): the user sends the exact
+  amount once, from their own G account, to the returned G address with the returned text memo of 8 digits. XLM, contract
+  wallets and exchanges are not supported. No new tool and no schema change; `gift_stellar` in `GET /version` is true.
+
+### Changed
+
+- Gift cards: an order without a payment instruction shows its network fee as an amount only, because the order does not
+  say on which chain it is paid. A Stellar quote whose answer leaves out its source has no text about a fee on top.
+
 ## [0.10.2] - 2026-12-25
 
 ### Changed

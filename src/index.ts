@@ -45,7 +45,7 @@ export interface Env {
    *  EXPOSE_GIFT_TOOLS is on. Unset = hidden. On in wrangler.toml since 0.10.0. */
   EXPOSE_GIFT_ORDER_TOOLS?: string;
   /** "1" / "true" also lets a gift card be paid with USDC on Stellar (shared address plus a text memo). Has no
-   *  effect unless the gift order tools are on. Unset = Stellar is refused. Not set in wrangler.toml. */
+   *  effect unless the gift order tools are on. Unset = Stellar is refused. On in wrangler.toml since 0.11.0. */
   EXPOSE_GIFT_STELLAR?: string;
   /** "1" / "true" registers the four bridge tools (bridge_supported, bridge_quote, bridge_create_order,
    *  bridge_status). Unset = hidden. On in wrangler.toml since 0.8.0. */
