@@ -15,8 +15,12 @@
  *
  * One quote, one order. bridge_quote issues a quoteId that carries its expiry and a digest of the quoted values; the
  * upstream orderId is derived from it, and Intents allows one order per orderId. bridge_create_order looks that order
- * up first, so a repeated call returns the same order. The digest catches a changed address, chain or amount; it is
- * not a signature (this server keeps no state), so the price is always read again before an order is created.
+ * up first, so a repeated call returns the same order. The digest is unkeyed: it catches an accidental change between
+ * quote and create, not a malicious caller, who could quote any address anyway. The user is protected by seeing the
+ * destination, chain and amount and by paying from their own wallet.
+ *
+ * Intents has no field that binds the source amount of an exactOut order (source.amount is ignored), so the price can
+ * still move between the last quote and the create. Such an order is never shown for payment and expires unpaid.
  */
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -76,6 +80,8 @@ const QUOTE_ID_RE = /^bq1_([0-9a-z]{8,9})_([0-9a-f]{32})_([0-9a-f]{32})$/;
 const ORDER_PREFIX = 'mcp_b_';
 
 const NO_MEMO = 'No memo is sent to the recipient. If the recipient is an exchange that needs a memo, do not continue.';
+const DESTINATION_LIMIT =
+  'The server refuses malformed, known compromised and burn addresses and the USDC and USDT contracts it uses, nothing more: the user must double check the destination; a wrong address cannot be recovered.';
 const DO_NOT_REPEAT = 'Do NOT pay and do not create another order for this request.';
 
 type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
@@ -288,16 +294,26 @@ async function readOrder(f: FetchLike, by: { id: string } | { orderId: string })
   return o;
 }
 
-/** Can this Stellar account receive USDC? Same check as Scan & Pay; unknown is not a yes. */
-async function requireTrustline(f: FetchLike, account: string): Promise<void> {
+/** Stroops of a Horizon balance field (always 7 decimals), or null. */
+function stroops(v: unknown): bigint | null {
+  return typeof v === 'string' && /^\d{1,12}\.\d{7}$/.test(v) ? BigInt(v.replace('.', '')) : null;
+}
+
+/** Can this Stellar account receive this much USDC now? Unknown is not a yes. */
+async function requireTrustline(f: FetchLike, account: string, micros: bigint): Promise<void> {
   const res = await callOrNull(f, 'GET', `${HORIZON_BASE}/accounts/${account}`);
   const balances: Record<string, any>[] | null =
     res?.status === 200 && res.json?.account_id === account && Array.isArray(res.json.balances) ? res.json.balances.map(obj) : null;
-  if (res?.status !== 404 && !balances) {
-    throw new BridgeError('TRUSTLINE_UNKNOWN', 'It could not be checked whether this Stellar account can receive USDC. Try again in a minute.');
+  const unknown = () => new BridgeError('TRUSTLINE_UNKNOWN', 'It could not be checked whether this Stellar account can receive USDC. No order was created. Try again in a minute.');
+  if (res?.status !== 404 && !balances) throw unknown();
+  const line = balances?.find((b) => b.asset_code === 'USDC' && b.asset_issuer === BRIDGE_CHAINS.stellar.usdc);
+  if (!line || line.is_authorized !== true) {
+    throw new BridgeError('NO_USDC_TRUSTLINE', 'This Stellar account cannot receive USDC yet: it needs an authorized USDC trustline. The recipient must add one first. No order was created.');
   }
-  if (!balances?.some((b) => b.asset_code === 'USDC' && b.asset_issuer === BRIDGE_CHAINS.stellar.usdc && b.is_authorized !== false)) {
-    throw new BridgeError('NO_USDC_TRUSTLINE', 'This Stellar account cannot receive USDC yet. The recipient must add a USDC trustline first.');
+  const [limit, balance, buying] = [stroops(line.limit), stroops(line.balance), stroops(line.buying_liabilities)];
+  if (limit === null || balance === null || buying === null) throw unknown();
+  if (limit - balance - buying < micros * 10n) {
+    throw new BridgeError('TRUSTLINE_LIMIT', 'The USDC trustline of this Stellar account has no room for this amount. The recipient must raise its limit first. No order was created.');
   }
 }
 
@@ -314,7 +330,7 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
   if (status === 'payment_payout_completed' || status === 'payment_completed') return { state: 'completed', guidance: 'Done: the recipient has been paid. Nothing more to send.' };
   if (status === 'payment_bounced') return { state: 'bounced', guidance: BOUNCED_GUIDANCE };
   if (status === 'payment_refunded') {
-    return { state: 'refunded', guidance: `This order was not completed and its payment was refunded. Do NOT pay again to its deposit address. If the refund does not arrive: ${CONTACT}` };
+    return { state: 'refunded', guidance: `This order was not completed and its payment was refunded. Do NOT pay again to its deposit address, and do not create a replacement order until the refund has arrived. If it does not arrive: ${CONTACT}` };
   }
   const unsettled = unsettledPayin(o);
   if (unsettled) return { state: 'needs_review', guidance: unsettledGuidance(unsettled) };
@@ -324,6 +340,10 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
   if (PROCESSING.has(status)) return { state: 'processing', guidance: 'Payment received; paying the recipient. Do NOT pay again; poll again in about 15 seconds.' };
   if (status === 'payment_unpaid' || status === 'payment_started' || status === 'payment_expired') {
     if (moneyDetected(obj(o.source), status)) return { state: 'processing', guidance: 'Funds detected. Do NOT pay again; poll again in about 15 seconds.' };
+    // Money was seen on an address of this order (still confirming, or on another chain or token) while the status is unpaid.
+    if (obj(o.earlierPayment).detected === true) {
+      return { state: 'processing', guidance: `Funds seen for this order, not credited yet. Do NOT pay again and do not create a new order. Poll again in about a minute. If it stays like this: ${CONTACT}` };
+    }
     if (status === 'payment_expired' || Date.parse(String(o.expiresAt)) <= nowMs) {
       return { state: 'expired', guidance: `Expired, no payment seen. Do not pay this order. If nothing was sent, get a new bridge_quote. If a payment was sent, do NOT pay again. ${CONTACT}` };
     }
@@ -337,11 +357,18 @@ function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: str
   const base = { rozoPaymentId: o.id as string, quoteId, replayed, support: SUPPORT };
   const price = priceOf(o, p);
   const src = obj(o.source);
-  if (!price || price.send !== send || src.receiverAddressContract) {
+  if (!price || src.receiverAddressContract) {
     return fail('ORDER_MISMATCH', `The order does not match what the user confirmed. ${DO_NOT_REPEAT}`, base);
   }
   const { state, guidance } = bridgeState(o, nowMs);
   if (state !== 'awaiting_payment') return fail('ORDER_NOT_PAYABLE', `This quote already has an order and it cannot be paid now. ${guidance}`, { ...base, state });
+  if (price.send !== send) {
+    return fail(
+      'PRICE_CHANGED',
+      'The price changed while the order was being created, so it is not what the user confirmed. Do NOT pay it. That unpaid order is left to expire and costs nothing. Quote again and ask the user to confirm the new quote.',
+      base,
+    );
+  }
   const from = chainOf(p.from);
   const to = chainOf(p.to);
   const address = str(src.receiverAddress);
@@ -426,14 +453,15 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
       description:
         'What do I have to send so that this address gets exactly this much USDC on that chain? Returns the amount to send, the fee inside it, and a quoteId valid for 5 minutes. ' +
         `Pay with USDC on ${chainList(CHAIN_KEYS)}, or USDT on ${chainList(CHAIN_KEYS.filter((k) => chainOf(k).usdt))}; the recipient always gets USDC. ` +
-        'Read-only: no order, no deposit address. Show the whole quote to the user before bridge_create_order.',
+        'Read-only: no order, no deposit address. Show the whole quote to the user before bridge_create_order. ' +
+        DESTINATION_LIMIT,
       inputSchema: planSchema,
       annotations: { title: 'Quote a bridge payment', readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     async (input) => {
       try {
         const p = planFrom(input);
-        if (p.to === 'stellar') await requireTrustline(f, p.address);
+        if (p.to === 'stellar') await requireTrustline(f, p.address, p.amount);
         const price = await readQuote(f, p);
         const expiresMs = now() + BRIDGE_QUOTE_TTL_MS;
         return ok({
@@ -462,7 +490,9 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         'Turn a confirmed bridge_quote into one payable order. Call this ONLY after showing the quote to the user and getting their explicit confirmation of the destination address, chain and amount. ' +
         'Create only one order per user request. Returns the deposit address, the exact amount, the memo if any, the expiry, rozoPaymentId and a hosted pay page. ' +
         'The user pays once from their own wallet; this server never holds keys or funds, and an unpaid order expires at no cost. ' +
-        'Never retry on a timeout or an unknown outcome, and never take a new quote then, without first checking bridge_status with the same quoteId. One quoteId can only ever make one order.',
+        'Never retry on a timeout or an unknown outcome, and never take a new quote then, without first checking bridge_status with the same quoteId. One quoteId can only ever make one order. ' +
+        'quoteId only catches accidental changes since the quote; it does not prove that the user confirmed anything. ' +
+        DESTINATION_LIMIT,
       inputSchema: {
         ...planSchema,
         sendAmount: z.string().max(24).describe('send.amount of the quote the user confirmed.'),
@@ -485,10 +515,24 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         // The order of this quote may exist already (repeated call, lost answer): it is returned, also past the quote time.
         const existing = await readOrder(f, { orderId });
         if (existing === null) return fail('BRIDGE_UNAVAILABLE', `${UNAVAILABLE} This call created nothing. Keep the same quoteId and check bridge_status with it first.`, { quoteId });
-        if (existing !== 'none') return orderResult(existing, p, send, quoteId, true, now());
+        if (existing !== 'none') {
+          const shown = orderResult(existing, p, send, quoteId, true, now());
+          if (shown.isError || p.to !== 'stellar') return shown;
+          try {
+            await requireTrustline(f, p.address, p.amount);
+          } catch (err) {
+            if (!(err instanceof BridgeError)) throw err;
+            return fail(err.code, 'This quote already has an unpaid order, but the recipient cannot be confirmed as able to receive this USDC now. Do NOT pay it. Check the USDC trustline and its limit, then call this again with the same quoteId.', { rozoPaymentId: existing.id, quoteId });
+          }
+          return shown;
+        }
 
-        if (parseInt(parts[1]!, 36) <= now()) return fail('QUOTE_EXPIRED', 'This quote has expired and has no order. Nothing was created. Quote again and ask the user to confirm the new quote.');
-        const fresh = await readQuote(f, p);
+        const expired = () => parseInt(parts[1]!, 36) <= now();
+        const refuseExpired = () => fail('QUOTE_EXPIRED', 'This quote has expired and has no order. Nothing was created. Quote again and ask the user to confirm the new quote.');
+        if (expired()) return refuseExpired();
+        const [fresh] = await Promise.all([readQuote(f, p), p.to === 'stellar' ? requireTrustline(f, p.address, p.amount) : null]);
+        // Again: a slow answer must not carry an expired quote through.
+        if (expired()) return refuseExpired();
         if (fresh.send !== send) return fail('PRICE_CHANGED', 'The price has changed since this quote. Nothing was created. Quote again and ask the user to confirm the new quote.');
 
         const res = await callOrNull(f, 'POST', `${INTENTS_BASE}/payments`, requestBody(p, orderId));

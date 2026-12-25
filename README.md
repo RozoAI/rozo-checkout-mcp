@@ -239,9 +239,12 @@ server instructions do not mention them.
 - Calls run keyless as the Intents app `rozoAgent`, the same as the chat, with the caller IP forwarded like the Stellar
   wallet tools.
 - Address format and checksum, blacklist, amount and route are checked before any network call. A Stellar recipient
-  must have a USDC trustline (read from Horizon).
-- One `quoteId` makes at most one order: it fixes the confirmed values, the order is looked up before it is created,
-  and the price is read again. After an unknown outcome, call `bridge_status` with the same `quoteId`.
+  must have an authorized USDC trustline with room for the amount (read from Horizon at quote and at create).
+- One `quoteId` makes at most one order: the order is looked up before it is created. After an unknown outcome, call
+  `bridge_status` with the same `quoteId`. It is an unkeyed digest that catches accidental changes, not a security token:
+  the user is protected by checking destination, chain and amount and by paying from their own wallet.
+- The price is read again before the create. The API cannot bind it, so if it still moves in between, the order is not
+  shown for payment and expires unpaid.
 - No recipient memo is supported, so do not use it for exchange deposits that need one.
 
 ### Stellar wallet tools

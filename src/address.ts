@@ -131,7 +131,7 @@ export function isOnCurve(bytes: Uint8Array): boolean {
 
 const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
-/** A Stellar account (G...) with a valid StrKey checksum. */
+/** A Stellar account (G...): account version byte and a valid StrKey checksum. */
 export function isStellarAccount(address: string): boolean {
   if (!/^G[A-Z2-7]{55}$/.test(address)) return false;
   const bytes: number[] = [];
@@ -151,7 +151,8 @@ export function isStellarAccount(address: string): boolean {
     crc ^= b << 8;
     for (let i = 0; i < 8; i++) crc = (crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1) & 0xffff;
   }
-  return bytes[33] === (crc & 0xff) && bytes[34] === crc >> 8;
+  // 6 << 3 is the account version byte. The leading G fixes only its first five bits.
+  return bytes[0] === 6 << 3 && bytes[33] === (crc & 0xff) && bytes[34] === crc >> 8;
 }
 
 /** The address in canonical form for its family, or null when it is not a valid wallet address of that family. */

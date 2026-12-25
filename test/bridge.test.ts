@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { handleMcp, type Env } from '../src/index';
 import { INTENTS_BASE } from '../src/api';
-import { ADDRESSES } from '../src/blacklist';
+import { ADDRESSES, isBlacklisted } from '../src/blacklist';
 import { canonicalAddress, isOnCurve, isStellarAccount, solanaBytes, toChecksumAddress } from '../src/address';
 import { BRIDGE_APP_ID, BRIDGE_CHAINS, HORIZON_BASE, bridgeState, fromMicros, toMicros } from '../src/bridge';
 import { CLIENT_IP_HEADER, DIRECT_INTENTS_BASE, PROXY_AUTH_HEADER } from '../src/client-ip';
@@ -28,9 +28,9 @@ const range = Array.from({ length: 100 }, (_, i) => i + 10);
 const SOL = base58(filled(range.find((b) => isOnCurve(filled(b)))!));
 const SOL_OFF_CURVE = base58(filled(range.find((b) => !isOnCurve(filled(b)))!));
 
-function stellar(fill: number): string {
+function stellar(fill: number, version = 6 << 3): string {
   const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-  const body = [6 << 3, ...filled(fill)];
+  const body = [version, ...filled(fill)];
   let crc = 0;
   for (const b of body) {
     crc ^= b << 8;
@@ -45,6 +45,12 @@ const G_DEPOSIT = stellar(9);
 // Entries of the existing blacklist, one per family.
 const BAD_EVM = ADDRESSES.find((a) => a.startsWith('0x'))!;
 const BAD_SOL = ADDRESSES.find((a) => a.length === 44)!;
+
+/** Horizon's answer for G with one USDC trustline. */
+const account = (over: Record<string, unknown> = {}): Reply => ({
+  status: 200,
+  json: { account_id: G, balances: [{ asset_code: 'USDC', asset_issuer: BRIDGE_CHAINS.stellar.usdc, is_authorized: true, limit: '1000.0000000', balance: '10.0000000', buying_liabilities: '0.0000000', ...over }] },
+});
 
 // ---- Harness: real JSON-RPC through handleMcp with an injected fetch ----
 
@@ -84,7 +90,7 @@ function backend(h: Backend = {}) {
   const reply = (c: Call): Reply => {
     const path = c.url.replace(DIRECT_INTENTS_BASE, INTENTS_BASE).replace(INTENTS_BASE, '');
     if (c.url.startsWith(HORIZON_BASE)) {
-      return h.horizon?.(c) ?? { status: 200, json: { account_id: G, balances: [{ asset_code: 'USDC', asset_issuer: BRIDGE_CHAINS.stellar.usdc, is_authorized: true }] } };
+      return h.horizon?.(c) ?? account();
     }
     if (path === '/payments?dryrun=true') return h.quote?.(c) ?? { status: 200, json: priced(c.body) };
     if (path === '/payments' && c.method === 'POST') {
@@ -165,6 +171,25 @@ describe('address checks', () => {
     expect(isStellarAccount(BRIDGE_CHAINS.stellar.usdc)).toBe(true);
     expect(isStellarAccount(G.slice(0, 30) + (G[30] === 'A' ? 'B' : 'A') + G.slice(31))).toBe(false);
     expect(isStellarAccount('C' + G.slice(1))).toBe(false);
+    // Valid checksum, wrong version byte: 0x31 to 0x37 also start with G; then C, M, S, T, X, P.
+    for (let v = 0x31; v <= 0x37; v++) {
+      expect(stellar(7, v)).toMatch(/^G/);
+      expect(isStellarAccount(stellar(7, v))).toBe(false);
+    }
+    for (const v of [2, 12, 18, 19, 23, 15]) expect(isStellarAccount(stellar(7, v << 3))).toBe(false);
+  });
+});
+
+describe('blacklist', () => {
+  it('has every entry once and ignores case for EVM only', () => {
+    expect(ADDRESSES).toHaveLength(113);
+    expect(new Set(ADDRESSES.map((a) => (a.startsWith('0x') ? a.toLowerCase() : a))).size).toBe(113);
+    for (const a of ADDRESSES) {
+      expect(isBlacklisted(a)).toBe(true);
+      const evm = a.startsWith('0x');
+      expect(isBlacklisted(evm ? '0x' + a.slice(2).toUpperCase() : a.toLowerCase())).toBe(evm);
+      expect(isBlacklisted(evm ? a.toLowerCase() : a.toUpperCase() === a ? a.toLowerCase() : a.toUpperCase())).toBe(evm);
+    }
   });
 });
 
@@ -189,7 +214,10 @@ describe('EXPOSE_BRIDGE_TOOLS', () => {
       expect(t.annotations).toMatchObject({ readOnlyHint: n !== 'bridge_create_order', destructiveHint: false, idempotentHint: n !== 'bridge_quote', openWorldHint: true });
     }
     const create = tools.find((t) => t.name === 'bridge_create_order').description as string;
-    for (const rule of [/explicit confirmation/, /only one order per user request/i, /own wallet/, /never holds keys or funds/, /first checking bridge_status/]) expect(create).toMatch(rule);
+    for (const rule of [/explicit confirmation/, /only one order per user request/i, /own wallet/, /never holds keys or funds/, /first checking bridge_status/, /does not prove that the user confirmed/]) expect(create).toMatch(rule);
+    for (const n of ['bridge_quote', 'bridge_create_order']) {
+      expect(tools.find((t) => t.name === n).description).toMatch(/the user must double check the destination; a wrong address cannot be recovered/);
+    }
   });
 });
 
@@ -297,8 +325,12 @@ describe('bridge_quote', () => {
     expect(p.next).toMatch(/No memo is sent/);
     const cases: [Reply, string][] = [
       [{ status: 404, json: {} }, 'NO_USDC_TRUSTLINE'],
-      [{ status: 200, json: { account_id: G, balances: [{ asset_code: 'USDC', asset_issuer: G_DEPOSIT }] } }, 'NO_USDC_TRUSTLINE'],
-      [{ status: 200, json: { account_id: G, balances: [{ asset_code: 'USDC', asset_issuer: BRIDGE_CHAINS.stellar.usdc, is_authorized: false }] } }, 'NO_USDC_TRUSTLINE'],
+      [account({ asset_issuer: G_DEPOSIT }), 'NO_USDC_TRUSTLINE'],
+      [account({ is_authorized: false }), 'NO_USDC_TRUSTLINE'],
+      [account({ is_authorized: undefined }), 'NO_USDC_TRUSTLINE'],
+      [account({ limit: '14.9999999' }), 'TRUSTLINE_LIMIT'],
+      [account({ limit: '15.0000000', buying_liabilities: '0.0000001' }), 'TRUSTLINE_LIMIT'],
+      [account({ buying_liabilities: undefined }), 'TRUSTLINE_UNKNOWN'],
       [{ status: 503 }, 'TRUSTLINE_UNKNOWN'],
       ['throw', 'TRUSTLINE_UNKNOWN'],
     ];
@@ -307,6 +339,11 @@ describe('bridge_quote', () => {
       expect((await call('bridge_quote', plan, b.fn)).p.error.code).toBe(code);
       expect(b.calls).toHaveLength(1);
     }
+  });
+
+  it('Stellar recipient: exactly enough room is enough', async () => {
+    const b = backend({ horizon: () => account({ limit: '16.0000000', buying_liabilities: '1.0000000' }) });
+    expect((await call('bridge_quote', { ...PLAN, destinationChain: 'stellar', destinationAddress: G }, b.fn)).isError).toBe(false);
   });
 
   it('forwards the caller IP to payment-api, never to Horizon', async () => {
@@ -380,6 +417,76 @@ describe('bridge_create_order', () => {
     const down = backend({ byOrder: () => ({ status: 500 }) });
     expect((await call('bridge_create_order', await confirmed(down.fn), down.fn)).p.error.code).toBe('BRIDGE_UNAVAILABLE');
     expect(down.creates()).toHaveLength(0);
+  });
+
+  it('a slow re-quote does not carry an expired quote through', async () => {
+    const start = Date.now();
+    vi.useFakeTimers({ now: start, toFake: ['Date'] });
+    try {
+      let n = 0;
+      const b = backend({ quote: (c) => { if (n++) vi.setSystemTime(start + 5 * 60_000); return { status: 200, json: priced(c.body) }; } });
+      const args = await confirmed(b.fn);
+      vi.setSystemTime(start + 5 * 60_000 - 1000);
+      expect((await call('bridge_create_order', args, b.fn)).p.error.code).toBe('QUOTE_EXPIRED');
+      expect(n).toBe(2);
+      expect(b.creates()).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('price moved between the re-quote and the create: no instructions, also when asked again', async () => {
+    let made: any = null;
+    const b = backend({
+      create: (c) => ({ status: 201, json: (made = order(c.body, { source: { amount: '5.06', fee: '0.06' } })) }),
+      byOrder: () => (made ? { status: 200, json: made } : NOT_FOUND),
+    });
+    const args = await confirmed(b.fn);
+    for (let i = 0; i < 2; i++) {
+      const out = await call('bridge_create_order', args, b.fn);
+      expect(out.p.error.code).toBe('PRICE_CHANGED');
+      expect(out.p.error.message).toMatch(/price changed.*Do NOT pay it.*unpaid order is left to expire.*Quote again/);
+      expect(out.p.deposit).toBeUndefined();
+      expect(out.p.payPage).toBeUndefined();
+      expect(out.text).not.toContain(SOL_OFF_CURVE);
+    }
+    expect(b.creates()).toHaveLength(1);
+  });
+
+  it('Stellar recipient: the trustline is read again before the create, and before an existing order is shown', async () => {
+    const plan = { ...PLAN, destinationChain: 'stellar', destinationAddress: G };
+    const cases: [Reply, string][] = [['throw', 'TRUSTLINE_UNKNOWN'], [{ status: 404, json: {} }, 'NO_USDC_TRUSTLINE'], [account({ balance: '999.0000000' }), 'TRUSTLINE_LIMIT']];
+    for (const [r, code] of cases) {
+      let now: Reply = account();
+      const b = backend({ horizon: () => now });
+      const args = await confirmed(b.fn, plan);
+      now = r;
+      const refused = await call('bridge_create_order', args, b.fn);
+      expect(refused.p.error.code).toBe(code);
+      expect(refused.p.error.message).toMatch(/No order was created/);
+      expect(b.creates()).toHaveLength(0);
+
+      now = account();
+      expect((await call('bridge_create_order', args, b.fn)).isError).toBe(false);
+      now = r;
+      const again = await call('bridge_create_order', args, b.fn);
+      expect(again.p.error.code).toBe(code);
+      expect(again.p.error.message).toMatch(/already has an unpaid order.*Do NOT pay it/);
+      expect(again.text).not.toContain(SOL_OFF_CURVE);
+      expect(b.creates()).toHaveLength(1);
+    }
+  });
+
+  it('funds seen on an unpaid-looking order: instructions are not shown again', async () => {
+    let made: any = null;
+    const b = backend({ create: (c) => ({ status: 201, json: (made = order(c.body)) }), byOrder: () => (made ? { status: 200, json: made } : NOT_FOUND) });
+    const args = await confirmed(b.fn);
+    expect((await call('bridge_create_order', args, b.fn)).isError).toBe(false);
+    made = { ...made, earlierPayment: { detected: true, chainId: '56', chainName: 'BNB Chain' } };
+    const out = await call('bridge_create_order', args, b.fn);
+    expect(out.p).toMatchObject({ error: { code: 'ORDER_NOT_PAYABLE' }, state: 'processing' });
+    expect(out.p.error.message).toMatch(/Funds seen.*Do NOT pay again/);
+    expect(out.text).not.toContain(SOL_OFF_CURVE);
   });
 
   it('a lost answer is settled by one read, never by a second create', async () => {
@@ -457,6 +564,8 @@ describe('bridge_status', () => {
       [{ status: 'payment_bounced' }, 'bounced', true],
       [{ status: 'payment_refunded' }, 'refunded', true],
       [{ status: 'payment_expired', ...paid }, 'processing', true],
+      [{ earlierPayment: { detected: true, chainId: '56', chainName: 'BNB Chain' } }, 'processing', true],
+      [{ status: 'payment_expired', earlierPayment: { detected: true, chainId: null, chainName: null, confirming: true } }, 'processing', true],
       [{ status: 'something_new' }, 'unknown', true],
       [{ status: 'payment_payout_completed' }, 'completed', false],
       [{ status: 'payment_expired' }, 'expired', true],
@@ -475,6 +584,10 @@ describe('bridge_status', () => {
     expect(p.refund).toEqual({ status: 'pending', txHash: null });
     expect(JSON.stringify(p)).not.toContain('internal text');
     expect(bridgeState({ status: 'payment_bounced' }, 0).guidance).toBe(p.guidance);
+  });
+
+  it('a refunded order asks to wait for the refund before a replacement', async () => {
+    expect((await read({ status: 'payment_refunded', refundStatus: 'sent' })).p.guidance).toMatch(/do not create a replacement order until the refund has arrived/);
   });
 
   it('shows nothing of an order these tools did not make', async () => {
