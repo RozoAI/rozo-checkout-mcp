@@ -335,6 +335,11 @@ const PRODUCT_MISMATCH =
   'The answer is not for the requested product, so nothing from it is shown. Check the product_id with gift_catalog_search and try again later.';
 /** The Router answered with a product other than the requested one. */
 class ProductMismatch extends Error {}
+const PRODUCT_INCOMPLETE =
+  'The gift catalog answered without complete purchase details for this product (amounts, currency or payment sources), so nothing from it is shown. ' +
+  'Do not tell the user that it can be bought or is in stock. Check again later.';
+/** The Router's product detail lacks a part a purchase needs (see hasPurchaseDetails). */
+class ProductIncomplete extends Error {}
 const UNKNOWN_READ = 'The gift purchase API could not be reached or gave an answer that could not be read. Check again later.';
 
 interface GiftResponse {
@@ -544,6 +549,35 @@ function requestedProduct(raw: any, id: string): Record<string, any> | undefined
     d && itemComplete(d) && Object.keys(d.purchase_schema ?? {}).length > 0 &&
     d.packages?.length === raw.packages?.length && d.packages?.every((p: any) => p.package_id?.trim() && p.face_amount);
   return complete ? d : undefined;
+}
+/** A range with exact positive min, max and step, min not above max. */
+function rangeUsable(r: any): boolean {
+  const min = hundredths(r?.min), max = hundredths(r?.max);
+  return !!min && !!max && !!hundredths(r.step) && min <= max;
+}
+/**
+ * Whether a detail that requestedProduct accepted also says how to buy, as the Router's catalogDetail always does:
+ * the schema names this product, exactly the listed packages, the range when there is one (never one without the
+ * other) and the payment sources. Empty lists are valid answers (sold out, unknown stock): see notForSale.
+ * Sources are read from `raw`, because the view drops the ones not offered here.
+ */
+function hasPurchaseDetails(raw: any, d: Record<string, any>): boolean {
+  const props = d.purchase_schema.properties, rawProps = raw.purchase_schema.properties;
+  if (props?.product_id?.const !== d.product_id) return false;
+  const ids: string[] = d.packages.map((p: any) => p.package_id);
+  const listed = props.package_id?.enum;
+  if (listed?.length !== ids.length || rawProps.package_id.enum.length !== ids.length) return false;
+  if (!ids.every((id) => listed.includes(id)) || !d.packages.every((p: any) => hundredths(p.face_amount))) return false;
+  const r = d.range, f = props.face_amount;
+  const rangeMatches =
+    raw.range === undefined ? rawProps.face_amount === undefined
+    : rangeUsable(r) && r.currency === d.face_currency && f?.['x-minimum'] === r.min && f['x-maximum'] === r.max && f['x-step'] === r.step;
+  if (!rangeMatches) return false;
+  const chains = rawProps.source?.properties?.chainId?.enum, pairs = rawProps.source?.['x-allowed-pairs'];
+  return (
+    Array.isArray(chains) && Array.isArray(pairs) &&
+    pairs.every((p) => typeof p?.chainId === 'string' && p.chainId !== '' && chains.includes(p.chainId) && symbol(p.tokenSymbol) !== undefined)
+  );
 }
 const quoteFields = fields({
   quote_id: orNull(uuid), status: oneOf('payable', 'indicative'), reason: reasonCode, product_id: productId, package_id: orNull(packageId), amount_type: oneOf('custom'),
@@ -843,8 +877,32 @@ function summarizeQuote(q: any): string {
   return `${base} Indicative only (status ${s(q?.status)}${q?.reason ? `, reason ${s(q.reason)}` : ''}): it cannot be ordered.`;
 }
 
+/**
+ * What the Router says about stock, and no more: inventory_status is a reading taken at observed_at (it can be hours
+ * old), while purchase_status only says whether the Router sells the product at all, also when it is sold out.
+ */
+function stockText(i: any): string {
+  const at = i.observed_at ? ` at ${s(i.observed_at)}` : ' (time not given)';
+  return i.inventory_status === 'available' ? `in stock when last checked${at}` : i.inventory_status === 'sold_out' ? `sold out when last checked${at}` : 'stock unknown';
+}
+
 function catalogLine(i: any): string {
-  return `${s(i?.brand)} (${s(i?.product_id)}, ${s(i?.country)}, ${s(i?.face_currency)}, ${s(i?.purchase_status)}, inventory ${s(i?.inventory_status)})`;
+  const status =
+    i.purchase_status !== 'buyable' ? `browse_only, not purchasable now, ${stockText(i)}`
+    : i.inventory_status === 'available' ? `buyable, ${stockText(i)}`
+    : i.inventory_status === 'sold_out' ? `${stockText(i)}, cannot be bought now`
+    : `${stockText(i)}, not confirmed as available`;
+  return `${s(i.brand)} (${s(i.product_id)}, ${s(i.country)}, ${s(i.face_currency)}, ${status})`;
+}
+
+/** Why a product (from requestedProduct, with hasPurchaseDetails) must not be offered to the user now, or null. */
+function notForSale(d: any, raw: any): string | null {
+  if (d.purchase_status !== 'buyable') return 'Not purchasable now: the Router only lists this product.';
+  if (d.inventory_status === 'sold_out') return 'Not purchasable now: it is sold out. Do not offer it; check again later.';
+  if (d.inventory_status !== 'available') return 'Its stock is unknown: do not say that it is available or sold out, and do not offer it; check again later.';
+  if (!d.packages.length && !d.range) return 'Not purchasable now: no package or amount can be chosen. Do not offer it; check again later.';
+  if (!raw.purchase_schema.properties.source['x-allowed-pairs'].length) return 'Not purchasable now: no payment source is open. Do not offer it; check again later.';
+  return null;
 }
 
 export interface GiftContext {
@@ -860,6 +918,11 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
   const orders = ctx.orders === true;
   /** Said by the catalog tools when nothing can be bought here. */
   const BUY_ON_WEBSITE = 'Buying is not available through this connector; to buy, the user can continue on the Rozo website.';
+  /** Said by both catalog tools: what the two status fields mean. */
+  const STATUS_HELP =
+    'inventory_status is the stock when last checked (observed_at) and can change: "available", "sold_out", or "unknown" (not known: never call such an item available). ' +
+    'purchase_status is not stock: "buyable" only means the product is open for sale, even while sold out or unknown; "browse_only" means not purchasable now. ' +
+    'Tell the user an item can be bought only when it is "buyable" and "available".';
   const optionalCred = (): { cred: string | null } | ToolResult => {
     if (ctx.credential.state === 'malformed') return fail('GIFT_CREDENTIAL_MALFORMED', MALFORMED);
     return { cred: ctx.credential.state === 'ok' ? ctx.credential.value : null };
@@ -895,6 +958,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (!payload) return fail('OUTCOME_UNKNOWN', UNKNOWN_READ, { httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
       return result(summarize(payload, res.json), payload);
     } catch (e) {
+      if (e instanceof ProductIncomplete) return fail('PRODUCT_INCOMPLETE', PRODUCT_INCOMPLETE);
       if (e instanceof ProductMismatch) return fail('PRODUCT_MISMATCH', PRODUCT_MISMATCH);
       return e instanceof OrderMismatch ? fail('ORDER_MISMATCH', ORDER_MISMATCH) : fromThrown('read');
     }
@@ -908,9 +972,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'Search gift cards from the catalog, for example Netflix or OpenAI/ChatGPT in the US. Availability comes only from this result; do not assume a brand is sold. Read only. ' +
         'Pass country: most products are listed only for a given country. Results come in pages (50 by default): when next_cursor is not null, repeat the same search with it as cursor, or narrow with query. ' +
         'Works anonymously when the catalog is public; otherwise uses the buyer credential set on the MCP connection. ' +
-        (orders
-          ? 'purchase_status "buyable" means it can be quoted and ordered; "browse_only" means not purchasable now.'
-          : `purchase_status "buyable" means it is on sale; "browse_only" means not purchasable now. ${BUY_ON_WEBSITE}`),
+        STATUS_HELP + (orders ? '' : ` ${BUY_ON_WEBSITE}`),
       inputSchema: {
         query: arg(64).optional().describe('Brand or product words, for example "netflix" or "openai".'),
         country: arg(2).optional().describe('ISO 3166-1 alpha-2 country, for example "US".'),
@@ -954,7 +1016,8 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     {
       title: 'Gift card packages',
       description:
-        'Live packages (face amounts), the custom amount range when the product has one, and the purchase schema (accepted package_id values and payment sources) of one gift card product. ' +
+        'Packages (face amounts) as last read from the supplier, the custom amount range when the product has one, and the purchase schema (accepted package_id values and payment sources) of one gift card product. ' +
+        `${STATUS_HELP} Without a package or a range there is nothing to buy. ` +
         `Use this${orders ? ', not gift_quote,' : ''} to browse and compare face amounts. Works without a credential when the catalog is public. Read only.${orders ? '' : ` ${BUY_ON_WEBSITE}`}`,
       inputSchema: {
         product_id: arg(128).describe('product_id from gift_catalog_search, for example "netflix-usa".'),
@@ -966,12 +1029,20 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if ('content' in gate) return gate;
       const id = product_id.trim();
       if (!PRODUCT_RE.test(id)) return fail('BAD_VALUE', PRODUCT_ID_HELP);
-      return read(`/v1/catalog/${encodeURIComponent(id)}`, gate.cred, (raw) => requestedProduct(raw, id), (j) => {
+      return read(`/v1/catalog/${encodeURIComponent(id)}`, gate.cred, (raw) => {
+        const d = requestedProduct(raw, id);
+        if (d && !hasPurchaseDetails(raw, d)) throw new ProductIncomplete();
+        return d;
+      }, (j, raw) => {
         const pk: any[] = j.packages;
+        const payableHere = j.purchase_schema.properties.source['x-allowed-pairs'].length > 0;
         return (
           `${catalogLine(j)}. Packages: ${pk.map((p: any) => `${s(p?.package_id)} (face ${s(p?.face_amount)} ${s(j.face_currency)})`).join(', ') || 'none'}. ` +
           (j.range?.min && j.range.max && j.range.step ? `Custom face_amount ${rangeText(j.range)}. ` : '') +
-          (orders ? 'Use purchase_schema for accepted payment sources, then gift_quote.' : BUY_ON_WEBSITE)
+          (notForSale(j, raw) ??
+            (!orders ? BUY_ON_WEBSITE
+            : payableHere ? 'Use purchase_schema for accepted payment sources, then gift_quote.'
+            : 'None of its payment sources is offered through this connector; the user can buy on the Rozo website.'))
         );
       });
     },
