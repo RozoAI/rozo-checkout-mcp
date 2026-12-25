@@ -402,6 +402,7 @@ describe('bridge_create_order', () => {
     expect(body).toEqual(b.calls[0]!.body);
     expect(body.appId).toBe('rozoAgent');
     expect(orderId).toMatch(/^mcp_b_[0-9a-f]{40}$/);
+    expect(body.appId).toBe('rozoAgent');
     expect(b.creates()[0]!.headers['x-api-key']).toBeUndefined();
     expect(p).toMatchObject({
       rozoPaymentId: ORDER_ID, replayed: false, state: 'awaiting_payment',
@@ -797,7 +798,7 @@ describe('bridge_status', () => {
   // The API's answer for a started order: no pay-in recorded, and never an earlierPayment.
   const NO_PAYIN = { senderAddress: null, txHash: null, amountReceived: null, confirmedAt: null };
   const started = (over: Record<string, any> = {}) => ({ status: 'payment_started', refundStatus: 'none', ...over, source: { ...NO_PAYIN, ...(over.source ?? {}) } });
-  const STARTED = 'A payment was started for this order. If you already sent it, do NOT send again; check status again shortly. If you have not sent anything, do not pay this order: request a new quote.';
+  const STARTED = 'A payment was started for this order. If you sent it, do NOT send again; check status again shortly. If you did not send anything, wait until this order expires before requesting a new quote.';
 
   it('payment_started without a recorded pay-in is neither payable nor received, in every tool', async () => {
     const hidden = (text: string) => {
@@ -873,14 +874,25 @@ describe('bridge_status', () => {
     expect((await read({ status: 'payment_refunded', refundStatus: 'sent' })).p.guidance).toMatch(/do not create a replacement order until the refund has arrived/);
   });
 
-  it('applies the bridge rules to any order, whatever its appId and orderId', async () => {
+  it('keeps the strict bridge rules when the appId or orderId is missing', async () => {
     const short = { direction: 'underpay', expectedAmount: '5.05', receivedAmount: '3', remainingAmount: '2.05', excessAmount: '0', currency: 'USDT', canTopUp: true };
-    for (const over of [{ appId: undefined }, { orderId: undefined }, { orderId: '' }, { appId: 'merchant_x' }, { orderId: 'scan_1' }]) {
+    for (const over of [{ appId: undefined }, { appId: null }, { appId: '' }, { appId: 1 }, { orderId: undefined }, { orderId: null }, { orderId: '' }, { orderId: 1 }, { appId: undefined, orderId: 'scan_1' }]) {
       const { p, text } = await read({ ...over, amountMismatch: short });
       expect(p.state).toBe('needs_review');
       expect(p.guidance).toMatch(/was short: 3 of 5\.05 USDT\. Do NOT send more/);
       expect(text).not.toContain(EVM);
       expect(text).not.toContain(SOL_OFF_CURVE);
+    }
+  });
+
+  it('gives one fixed answer, and nothing of the order, for an order that is positively another one', async () => {
+    const short = { direction: 'underpay', expectedAmount: '5.05', receivedAmount: '3', remainingAmount: '2.05', excessAmount: '0', currency: 'USDT', canTopUp: true };
+    const others = [{ appId: 'merchant_x' }, { appId: 'merchant_x', orderId: null }, { appId: 'merchant_x', orderId: 'scan_1' }, { orderId: 'scan_1' }, { orderId: 'x_mcp_b_1' }];
+    const details = [{}, { amountMismatch: short }, { status: 'payment_started' }, { status: 'payment_expired' }, { status: 'payment_refunded', refundTxHash: 'refundhash' }, { status: 'payment_payout_completed', source: { txHash: 'payinhash', amountReceived: '5.05' } }];
+    for (const other of others) for (const detail of details) {
+      const out = await read({ ...detail, ...other });
+      expect(out.isError).toBe(true);
+      expect(out.p).toEqual({ error: { code: 'NOT_A_BRIDGE_ORDER', message: 'This is not a bridge order created here. Use payment_status.' } });
     }
   });
 

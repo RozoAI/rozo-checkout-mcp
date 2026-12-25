@@ -234,8 +234,8 @@ async function acCall(fetchFn: FetchLike, method: 'GET' | 'POST', url: string, c
   if (u.origin !== AC_ORIGIN || !u.pathname.startsWith(AC_PATH_PREFIX) || u.username || u.password) {
     throw new Error('agent checkout url not on the pinned origin');
   }
-  const res = await rawRequest(fetchFn, method, url, body, { ...authHeaders(credential), ...headers }, { redirect: 'error' });
-  // Defence in depth for fetch implementations that ignore redirect: 'error'.
+  const res = await rawRequest(fetchFn, method, url, body, { ...authHeaders(credential), ...headers }, { redirect: 'manual' });
+  // workerd rejects redirect: 'error', which would fail every call; 'manual' returns the 3xx, refused here.
   if (res.status >= 300 && res.status < 400) throw new UpstreamError('HTTP_REDIRECT_REFUSED', 'redirect refused', res.status);
   return res;
 }

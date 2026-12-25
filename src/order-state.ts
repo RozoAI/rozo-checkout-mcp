@@ -104,6 +104,16 @@ export function isBridgeOrder(o: any): boolean {
   return o?.appId === BRIDGE_APP_ID && typeof o.orderId === 'string' && o.orderId.startsWith(BRIDGE_ORDER_PREFIX);
 }
 
+/**
+ * Is this order positively not one of bridge_create_order: another app's, or one of the shared app with another kind of
+ * orderId? An appId or orderId that is missing, empty or not a string proves nothing, so it is not enough.
+ */
+export function isOtherOrder(o: any): boolean {
+  if (typeof o?.appId !== 'string' || !o.appId) return false;
+  if (o.appId !== BRIDGE_APP_ID) return true;
+  return typeof o.orderId === 'string' && o.orderId !== '' && !o.orderId.startsWith(BRIDGE_ORDER_PREFIX);
+}
+
 type State = 'awaiting_payment' | 'started_unconfirmed' | 'processing' | 'completed' | 'expired' | 'bounced' | 'refunded' | 'needs_review' | 'unknown';
 
 const PROCESSING = new Set(['payment_payin_completed', 'payment_bridging', 'payment_payout_started']);
@@ -181,7 +191,7 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
     if (status === 'payment_started') {
       return {
         state: 'started_unconfirmed',
-        guidance: 'A payment was started for this order. If you already sent it, do NOT send again; check status again shortly. If you have not sent anything, do not pay this order: request a new quote.',
+        guidance: 'A payment was started for this order. If you sent it, do NOT send again; check status again shortly. If you did not send anything, wait until this order expires before requesting a new quote.',
       };
     }
     return { state: 'awaiting_payment', guidance: 'No payment seen yet. If it was already sent, wait and poll again in about 15 seconds; do not send it twice.' };

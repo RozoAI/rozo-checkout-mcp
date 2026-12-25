@@ -287,14 +287,18 @@ describe('review fixes', () => {
     await call('agent_checkout_request_status', { spendRequestId: SR_ID }, fn);
     expect(calls).toHaveLength(2);
     for (const c of calls) {
-      expect(c.redirect).toBe('error');
+      expect(c.redirect).toBe('manual');
       expect(new URL(c.url).origin).toBe('https://apiserver.mpprouter.dev');
     }
-    // A fetch that still hands back a 3xx is treated as an unknown outcome, never followed.
-    const r = mockFetch(() => ({ status: 302, json: {} }));
-    const out = await call('agent_checkout_request_status', { spendRequestId: SR_ID }, r.fn);
-    expect(out.payload.error.code).toBe('OUTCOME_UNKNOWN');
-    expect(r.calls).toHaveLength(1);
+    // A 3xx is an unknown outcome, never followed, also when its body looks like a good answer.
+    for (const status of [301, 302, 303, 307, 308]) {
+      for (const [tool, args] of [['agent_checkout_request_status', { spendRequestId: SR_ID }], ['agent_checkout_request_payment', { invoice: LINK, context: 'why' }]] as const) {
+        const r = mockFetch(() => ({ status, json: { request: agentView() } }));
+        const out = await call(tool, args, r.fn);
+        expect(out.payload.error.code).toBe('OUTCOME_UNKNOWN');
+        expect(r.calls).toHaveLength(1);
+      }
+    }
   });
 
   it('network failure or timeout is OUTCOME_UNKNOWN, never "nothing was paid"', async () => {
