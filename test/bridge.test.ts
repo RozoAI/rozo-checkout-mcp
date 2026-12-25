@@ -617,6 +617,18 @@ describe('bridge_status', () => {
     expect(bridgeState({ status: 'payment_bounced' }, 0).guidance).toBe(p.guidance);
   });
 
+  it('an underpaid order never asks for a top-up, also when the API allows one', async () => {
+    for (const status of ['payment_unpaid', 'payment_expired']) {
+      for (const canTopUp of [true, false]) {
+        const { p } = await read({ status, amountMismatch: { direction: 'underpay', expectedAmount: '5.05', receivedAmount: '3', remainingAmount: '2.05', excessAmount: '0', currency: 'USDT', canTopUp } });
+        expect(p.state).toBe('needs_review');
+        expect(p.guidance).toMatch(/was short: 3 of 5\.05 USDT\. Do NOT send more.*Contact hi@rozo\.ai with the rozoPaymentId/);
+        expect(p.guidance).not.toMatch(/sending|completes it|same address|missing/i);
+        expect(JSON.stringify(p)).not.toMatch(/canTopUp|2\.05/);
+      }
+    }
+  });
+
   it('a refunded order asks to wait for the refund before a replacement', async () => {
     expect((await read({ status: 'payment_refunded', refundStatus: 'sent' })).p.guidance).toMatch(/do not create a replacement order until the refund has arrived/);
   });

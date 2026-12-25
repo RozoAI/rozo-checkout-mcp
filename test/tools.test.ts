@@ -894,6 +894,26 @@ describe('payment_status: money the order status does not show', () => {
     }
   });
 
+  it('a settled invoice wins over earlierPayment and keeps its text', async () => {
+    const settledStatus = async (payment: any) => {
+      const { fn } = mockFetch({ payment });
+      const router = (async (url: string, init?: RequestInit) =>
+        url.startsWith(`${MPP_BASE}/invoice-status`)
+          ? new Response(JSON.stringify({ coinbase: { settled: true, status: 'COMPLETED' } }), { status: 200 })
+          : fn(url, init)) as unknown as typeof fetch;
+      return JSON.parse((await rpc('tools/call', { name: 'payment_status', arguments: { rozoPaymentId: ID } }, router)).result.content[0].text);
+    };
+    const DONE = 'Done: the Coinbase invoice is settled.';
+    for (const over of [{ status: 'payment_unpaid', expiresAt: FUTURE }, { status: 'payment_expired', expiresAt: PAST }]) {
+      expect((await settledStatus({ ...over, source })).guidance).toBe(DONE);
+      const p = await settledStatus({ ...over, source, earlierPayment });
+      expect(p).toMatchObject({ coinbaseSettled: true, moneyDetected: true, guidance: `${DONE} Do NOT pay again.` });
+      expect((await settledStatus({ ...over, source, earlierPayment, amountMismatch: short })).guidance).toBe(
+        `${DONE} Nothing more to send, although this order itself received a different amount. Do NOT pay again.`,
+      );
+    }
+  });
+
   it('without a detected earlierPayment nothing changes', async () => {
     for (const e of [undefined, null, {}, { detected: false }]) {
       expect((await status({ status: 'payment_unpaid', expiresAt: FUTURE, source, earlierPayment: e })).guidance).toBe('Awaiting deposit. Poll again in about 10 seconds.');

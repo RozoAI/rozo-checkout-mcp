@@ -332,6 +332,10 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
   if (status === 'payment_refunded') return { state: 'refunded', guidance: REFUNDED_GUIDANCE };
   if (fundsSeen(o)) return { state: 'processing', guidance: FUNDS_SEEN_GUIDANCE };
   const unsettled = unsettledPayin(o);
+  // Never a top-up, also when the API allows one: the deposit address is not validated again here.
+  if (unsettled?.kind === 'underpaid') {
+    return { state: 'needs_review', guidance: `The amount received was short: ${unsettled.received} of ${unsettled.expected} ${unsettled.currency ?? ''}. Do NOT send more, do NOT pay again and do not create a new order. ${CONTACT}` };
+  }
   if (unsettled) return { state: 'needs_review', guidance: unsettledGuidance(unsettled) };
   if (status === 'payment_payout_review') {
     return { state: 'needs_review', guidance: `The payment arrived and the payout waits for a check by the ROZO team. The money is safe. Do NOT pay again. ${CONTACT}` };

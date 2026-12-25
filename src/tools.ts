@@ -854,12 +854,12 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           ...(unsettled ? { unsettledPayin: bounced || refunded || seen ? { ...unsettled, canTopUp: false } : unsettled } : {}),
           payout: { txHash: str(payment?.destination?.txHash, 200), confirmedAt: str(payment?.destination?.confirmedAt) },
           support: SUPPORT,
-          guidance: seen
-            ? FUNDS_SEEN_GUIDANCE
-            : settled
-            ? unsettled
+          guidance: settled
+            ? (unsettled
               ? 'Done: the Coinbase invoice is settled. Nothing more to send, although this order itself received a different amount.'
-              : 'Done: the Coinbase invoice is settled.'
+              : 'Done: the Coinbase invoice is settled.') + (seen ? ' Do NOT pay again.' : '')
+            : seen
+              ? FUNDS_SEEN_GUIDANCE
             : bounced
               ? BOUNCED_GUIDANCE
             : refunded
