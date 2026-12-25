@@ -862,7 +862,7 @@ describe('current purchase API: ids, custom amounts, quota errors, descriptions'
   });
 
   it('explains the Router reason when it refuses the amount', async () => {
-    for (const [reason, text] of [['no_range', /does not take a custom amount/], ['below_min', /below the minimum/], ['above_max', /above the maximum/], ['off_grid', /min \+ n \* step/], ['format', /plain positive decimal/]] as const) {
+    for (const [reason, text] of [['no_range', /does not take a custom amount/], ['below_min', /below the minimum/], ['above_max', /above the maximum/], ['off_grid', /counted from x-step-origin.*or from min when it names none.*gift_product_detail again/], ['format', /plain positive decimal/]] as const) {
       const { fn } = shop({ status: 200, json: openai() }, { status: 422, json: { error: 'INPUT_REQUIRED', fields: ['face_amount'], reason, allowed: { face_amount: ['10', '20'] } } });
       const out = await call('gift_quote', ARGS, fn);
       expect(out.payload.error.message).toMatch(text);
@@ -995,10 +995,10 @@ describe('summaries never lead to a wrong payment', () => {
     ];
     for (const out of outs) {
       const o = out.payload.orders ? out.payload.orders[0] : out.payload;
-      if (out.payload.orders && ['expired', 'window_closing', 'not_awaiting_payment'].includes(reason)) {
+      if (out.payload.orders && ['expired', 'window_closing', 'not_awaiting_payment', 'chain_not_offered_here'].includes(reason)) {
         // A stored state may be out of date, so the list only sends the caller to gift_order_status.
         expect(o).toMatchObject({ payment_status: 'not_refreshed', next_action: { type: 'read_order_status' } });
-        expect(out.raw).not.toMatch(/pay exactly|receiverAddress|expired|awaiting_funds|gift_quote/);
+        expect(out.raw).not.toMatch(/pay exactly|receiverAddress|expired|awaiting_funds|gift_quote|on the page where/);
         continue;
       }
       expect(o.next_action).toEqual({ type: 'do_not_pay', reason });
@@ -1084,7 +1084,10 @@ describe('summaries never lead to a wrong payment', () => {
         const orders = addresses.map((tokenAddress) => rowOrder([chainId, token, tokenAddress]));
         const listed = await call('gift_list_orders', {}, fixed({ status: 200, json: { orders } }).fn);
         expect(listed.payload.orders).toHaveLength(addresses.length);
-        if (listed.payload.orders.some((o: any) => o.next_action.type === 'read_order_status')) shownPairs.push(`${chainId} ${token}`);
+        expect(listed.raw).not.toMatch(/pay exactly|receiverAddress/);
+        let shown = false;
+        for (const order of orders) shown = (await status(order)).payload.next_action.type === 'pay' || shown;
+        if (shown) shownPairs.push(`${chainId} ${token}`);
       }
     }
     expect(quotable.sort()).toEqual(TABLE.map(([c, t]) => `${c} ${t}`).sort());

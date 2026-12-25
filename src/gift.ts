@@ -329,7 +329,7 @@ const INPUT_REASONS: Record<string, string> = {
   format: 'face_amount must be a plain positive decimal with at most 2 decimals (whole numbers for currencies without decimals).',
   below_min: 'face_amount is below the minimum for this product; see allowed.',
   above_max: 'face_amount is above the maximum for this product; see allowed.',
-  off_grid: 'face_amount is not on this product\'s step (min + n * step); see allowed.',
+  off_grid: 'face_amount is not on this product\'s step, counted from x-step-origin of its purchase schema, or from min when it names none. Read gift_product_detail again; see allowed.',
   no_range: 'This product does not take a custom amount; choose one of the allowed face amounts or a package_id from gift_product_detail.',
   send_exactly_one: 'Send exactly one of package_id and face_amount.',
 };
@@ -641,7 +641,9 @@ function differs(raw: any, asked: QuoteChoice): boolean {
 function quoteView(raw: unknown, nowMs: number, asked: QuoteChoice): Record<string, any> | undefined {
   const q = quoteFields(raw);
   if (q && differs(raw, asked)) return { status: 'not_orderable', reason: 'quote_mismatch', quote_id: null };
-  if (!q || q.status !== 'payable') return q;
+  // Neither payable nor indicative: an unreadable answer, and an invoice may have been reserved.
+  if (!q?.status) return undefined;
+  if (q.status !== 'payable') return { ...q, quote_id: null };
   const complete = q.quote_id && q.source?.chainId && q.source.tokenSymbol && q.supplier && amountsComplete(q);
   const expires = typeof q.expires_at === 'string' ? Date.parse(q.expires_at) : NaN;
   const reason = !complete ? 'amount_not_exact' : Number.isNaN(expires) ? 'expires_at_invalid' : expires <= nowMs ? 'expired' : null;
@@ -820,8 +822,8 @@ function orderView(raw: unknown, nowMs: number): Record<string, any> | undefined
   const next = nextActionView(raw, nowMs);
   return next ? { ...out, next_action: next } : out;
 }
-/** Reasons that only say how the stored order stood in time or state, not that something is wrong with its instruction. */
-const STATE_REASONS: ReadonlySet<unknown> = new Set(['expired', 'window_closing', 'not_awaiting_payment']);
+/** Reasons that rest on the stored state, or whose text lets the user pay elsewhere: a stored order may be paid already. */
+const STATE_REASONS: ReadonlySet<unknown> = new Set(['expired', 'window_closing', 'not_awaiting_payment', 'chain_not_offered_here']);
 /**
  * An order as the Router stored it (a list, a repeated create), without a new look for a payment: it may have been
  * paid since. So it is never shown as unpaid or expired, nor with a payment instruction or the advice to quote again:

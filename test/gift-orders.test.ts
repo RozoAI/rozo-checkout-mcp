@@ -132,6 +132,17 @@ describe('gift_quote', () => {
     }
   });
 
+  it('a quote with an unknown status is an unknown outcome, and an indicative one never has a quote_id', async () => {
+    for (const status of [undefined, null, '', 'PAYABLE', 'frozen', 1]) {
+      const out = await call('gift_quote', QUOTE, api({ status: 200, json: quoteBody({ status }) }).fn);
+      expect(out.payload.error, String(status)).toMatchObject({ code: 'OUTCOME_UNKNOWN', message: expect.stringMatching(/invoice may have been reserved/) });
+      expect(out.raw).not.toContain(QUOTE_ID);
+    }
+    const out = await call('gift_quote', QUOTE, api({ status: 200, json: { ...indicativeBody('purchase_paused'), quote_id: QUOTE_ID } }).fn);
+    expect(out.payload).toMatchObject({ status: 'indicative', quote_id: null });
+    expect(out.raw).not.toContain(QUOTE_ID);
+  });
+
   it('an unknown outcome says that an invoice may be reserved and that nothing may be paid', async () => {
     for (const r of ['throw', { status: 502, text: 'bad gateway' }, { status: 200, text: 'x' }] as Reply[]) {
       const { fn, calls } = api(r);
@@ -294,6 +305,47 @@ describe('gift_create_order', () => {
     const out = await call('gift_create_order', CREATE, api({ status: 401, json: { error: 'UNAUTHENTICATED' } }).fn);
     expect(out.payload.error).toMatchObject({ code: 'UNAUTHENTICATED', message: expect.stringMatching(/the order may exist all the same: do not pay anything/) });
     expect((await call('gift_order_status', { order_id: ORDER_ID }, api({ status: 401, json: { error: 'UNAUTHENTICATED' } }).fn)).summary).not.toMatch(/may exist/);
+  });
+});
+
+describe('recovery after a lost answer', () => {
+  it('one order and one payment, through create, repeats, list and status', async () => {
+    // A backend with state: one order per quote; only a read of the order looks for a payment.
+    const orders = new Map<string, Record<string, unknown>>();
+    let paid = false, lose = true;
+    const fn = (async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      const answer = (status: number, json: unknown) => new Response(JSON.stringify(json), { status });
+      if (init?.method === 'POST') {
+        const { quote_id } = JSON.parse(String(init.body));
+        const known = orders.get(quote_id);
+        if (known) return answer(200, known);
+        orders.set(quote_id, orderBody());
+        if (lose) { lose = false; throw new TypeError('timeout'); }
+        return answer(201, orders.get(quote_id));
+      }
+      if (path === '/v1/orders') return answer(200, { orders: [...orders.values()] });
+      if (paid) orders.set(QUOTE_ID, orderBody({ ...PAID, fulfillment_status: 'processing', next_action: WAIT }));
+      return answer(200, orders.get(QUOTE_ID));
+    }) as unknown as typeof fetch;
+
+    expect((await call('gift_create_order', CREATE, fn)).payload).toMatchObject({ error: { code: 'OUTCOME_UNKNOWN' }, idempotency_key: KEY });
+    const again = await call('gift_create_order', CREATE, fn);
+    const otherKey = await call('gift_create_order', { ...CREATE, idempotency_key: 'another-key-0001' }, fn);
+    for (const out of [again, otherKey]) {
+      expect(out.payload).toMatchObject({ order_id: ORDER_ID, payment_status: 'not_refreshed', next_action: { type: 'read_order_status' } });
+      expect(out.raw).not.toMatch(NO_INSTRUCTION);
+    }
+    expect((await call('gift_order_status', { order_id: ORDER_ID }, fn)).payload.next_action.type).toBe('pay');
+    paid = true;
+    const listed = await call('gift_list_orders', {}, fn);
+    expect(listed.payload.orders).toMatchObject([{ order_id: ORDER_ID, payment_status: 'not_refreshed', next_action: { type: 'read_order_status' } }]);
+    expect(listed.raw).not.toMatch(NO_INSTRUCTION);
+    const read = await call('gift_order_status', { order_id: ORDER_ID }, fn);
+    expect(read.payload).toMatchObject({ payment_status: 'received', next_action: { type: 'wait' } });
+    expect(read.raw).not.toMatch(NO_INSTRUCTION);
+    expect((await call('gift_create_order', CREATE, fn)).payload).toMatchObject({ payment_status: 'received', next_action: { type: 'wait' } });
+    expect(orders.size).toBe(1);
   });
 });
 

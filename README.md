@@ -250,14 +250,15 @@ and the server instructions do not mention them. The Router API has its own swit
 - Payment sources offered: USDC and USDT on Ethereum, BNB Chain, Polygon and Arbitrum; USDC on Base; USDC, USDT and SOL
   on Solana. One table (`OFFERED` in `src/gift.ts`) serves both `gift_quote` and the payment gate and holds the one
   accepted contract and the decimals per token. The product's `purchase_schema` says which are open.
-- An order opened elsewhere on another chain shows `do_not_pay` (`chain_not_offered_here`) and is paid on the page where
-  it was created; a token or contract that matches no row gives `token_not_recognised`.
+- An order opened elsewhere on another chain shows `do_not_pay` (`chain_not_offered_here`) in `gift_order_status` and is
+  paid on the page where it was created; a token or contract that matches no row gives `token_not_recognised`.
 - The payment address must be valid on its chain (EVM with checksum, Solana 32 bytes) and must not be a burn address or a
   known token contract, else `bad_destination`; an address on the block list gives `blocked_destination`. Stated decimals
   other than the token's give `decimals_mismatch`, an amount written with more decimals than the token has gives
   `amount_precision` (also when the instruction states none). SOL is accepted only with the token address `native`.
 - A quote whose product, package or face amount, chain or token is not the requested one is `not_orderable`
   (`quote_mismatch`), and so is one that does not repeat the product id or the chosen package id.
+- A quote whose status is neither `payable` nor `indicative` is `OUTCOME_UNKNOWN`; an indicative one never has a `quote_id`.
 - A quote or order amount (face, total, fees, estimate) is shown complete or not at all. A payable quote with an
   amount that is not exact, or with a missing, invalid or past `expires_at`, becomes `status: "not_orderable"`
   without a `quote_id`.
