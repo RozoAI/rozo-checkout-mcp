@@ -128,7 +128,8 @@ export const HASHED = [
 
 function norm(a: string): string {
   const t = a.trim();
-  return /^0x[0-9a-fA-F]{40}$/.test(t) ? t.toLowerCase() : t;
+  // The prefix is matched in either case too: "0X…" is the same EVM address.
+  return /^0x[0-9a-f]{40}$/i.test(t) ? t.toLowerCase() : t;
 }
 
 /** Matches an address against a plaintext list and a list of hashes. */

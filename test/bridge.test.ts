@@ -206,6 +206,9 @@ describe('blacklist', () => {
     for (const a of [EVM, upper(EVM), toChecksumAddress(EVM), ` ${EVM} `, SOL, G, `${G}\n`]) expect(match(a)).toBe(true);
     for (const a of [EVM_DEPOSIT, SOL_OFF_CURVE, G_DEPOSIT, SOL.toLowerCase(), G.toLowerCase(), '', ' ', null, undefined, 1, sha256Hex(EVM)]) expect(match(a)).toBe(false);
     for (const a of [EVM, SOL, G]) expect(isBlacklisted(a)).toBe(false);
+    // An uppercase 0X prefix is the same EVM address, in the plaintext list and in the hashed one.
+    expect(match('0X' + EVM.slice(2).toUpperCase())).toBe(true);
+    expect(blacklistMatcher([EVM], [])('0X' + EVM.slice(2))).toBe(true);
     const both = blacklistMatcher([EVM], [sha256Hex(SOL)]);
     expect([EVM, SOL, G].map(both)).toEqual([true, true, false]);
   });
@@ -685,6 +688,9 @@ describe('bridge_create_order', () => {
     for (const family of ['evm', 'solana'] as const) expect(depositMemo(family, { receiverMemo: null })).toBeNull();
     expect(depositMemo('solana', { receiverMemo: 'm'.repeat(200) })).toEqual({ memo: 'm'.repeat(200), type: null });
     expect(depositMemo('evm', { receiverMemo: '1' })).toBe('unusable');
+    // A memo type that is not a string is refused, not coerced into a valid one.
+    expect(depositMemo('stellar', { receiverMemo: '1', receiverMemoType: ['id'] })).toBe('unusable');
+    expect(depositMemo('stellar', { receiverMemo: '1', receiverMemoType: 7 })).toBe('unusable');
   });
 });
 

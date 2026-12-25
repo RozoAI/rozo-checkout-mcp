@@ -363,7 +363,10 @@ export function depositMemo(family: AddressFamily, src: Record<string, any>): { 
   // An EVM token transfer cannot carry a memo. Invisible characters and outer spaces get lost when copied.
   if (family === 'evm' || typeof memo !== 'string' || memo !== memo.trim() || /(?! )[\p{C}\p{Z}]/u.test(memo)) return 'unusable';
   if (family !== 'stellar') return { memo, type: null };
-  const type = String(src.receiverMemoType ?? 'text').toLowerCase().replace(/^memo_/, '');
+  // A type field that is present must be a string: String(['id']) would read as a valid type.
+  const rawType: unknown = src.receiverMemoType;
+  if (rawType !== undefined && rawType !== null && typeof rawType !== 'string') return 'unusable';
+  const type = (rawType ?? 'text').toLowerCase().replace(/^memo_/, '');
   const usable =
     type === 'text' ? new TextEncoder().encode(memo).length <= 28
     : type === 'id' ? /^(0|[1-9]\d{0,19})$/.test(memo) && BigInt(memo) < 2n ** 64n
