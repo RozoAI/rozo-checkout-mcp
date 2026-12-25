@@ -133,11 +133,11 @@ export const CREDENTIAL_IN_ARGUMENT =
   'Tell the user to treat it as exposed: revoke it now, create a new one, and set it only as a header on this MCP connector.';
 
 /**
- * A credential shape anywhere in a tool argument: any string or key, at any
+ * A credential (see CREDENTIAL_ARGUMENT) in a tool argument: any string or key, at any
  * depth and in any letter case, also when split by spaces or invisible characters.
  */
 export function holdsCredential(v: unknown): boolean {
-  if (typeof v === 'string') return CREDENTIAL_IN_TEXT.test(v) || CREDENTIAL_IN_TEXT.test(v.replace(/[\p{Cc}\p{Cf}\s]/gu, ''));
+  if (typeof v === 'string') return CREDENTIAL_ARGUMENT.test(v);
   if (Array.isArray(v)) return v.some(holdsCredential);
   return !!v && typeof v === 'object' && Object.entries(v).some(([k, x]) => holdsCredential(k) || holdsCredential(x));
 }
@@ -159,7 +159,22 @@ const body = (re: RegExp) => re.source.replace(/^\^/, '').replace(/\$$/, '');
  * the bare "gb_live_..." in help text are left untouched.
  */
 const CREDENTIAL_SHAPES = new RegExp(`${body(TOKEN_RE)}|${body(AC_CREDENTIAL_RE)}|${body(AK_KEY_RE)}`, 'g');
-const CREDENTIAL_IN_TEXT = new RegExp(CREDENTIAL_SHAPES.source, 'i');
+
+/**
+ * Stricter than CREDENTIAL_SHAPES, for arguments only: a legitimate id such as
+ * steak_house_usa must pass. The prefix starts a token, and the body has its
+ * issued length: gb_live_ and ac_live_ / ac_test_ + 43 (TOKEN_RE here,
+ * CREDENTIAL_RE in agent-checkout). x402 KEY_RE has a loose minimum of 8, so
+ * ak_ needs 20 here. `gap` characters may split the credential; for ak_ that
+ * excludes spaces, or ordinary words after "ak_" would count as its body.
+ */
+const split = (prefix: string, length: number, gap: string) => `${[...prefix].join(gap)}(?:${gap}[A-Za-z0-9_-]){${length}}`;
+const INVISIBLE = '[\\p{Cc}\\p{Cf}]*';
+const GAP = '[\\p{Cc}\\p{Cf}\\s]*';
+const CREDENTIAL_ARGUMENT = new RegExp(
+  `(?<![A-Za-z0-9_-])(?:${['gb_live_', 'ac_live_', 'ac_test_'].map((p) => split(p, 43, GAP)).join('|')}|${split('ak_', 20, INVISIBLE)})`,
+  'iu',
+);
 
 /** Mask credential-shaped substrings without truncating (summaries can be long). */
 export function maskCredentials(text: string): string {

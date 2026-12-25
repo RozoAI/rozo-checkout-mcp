@@ -538,7 +538,7 @@ describe('idempotency_key that looks like a credential', () => {
     for (const k of bad) {
       const out = await call('gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: k }, fn);
       expect(out.isError).toBe(true);
-      expect(out.payload.error.code).toBe(k.startsWith('key-ac_') ? 'BAD_VALUE' : 'CREDENTIAL_IN_ARGUMENT');
+      expect(out.payload.error.code).toBe([GB, GB2, AC, GB.toUpperCase()].includes(k) ? 'CREDENTIAL_IN_ARGUMENT' : 'BAD_VALUE');
       expect(out.payload.idempotency_key).toBeUndefined();
       expect(out.raw).not.toContain(k);
       expect(out.raw).not.toMatch(/gb_live_[A-Za-z0-9_-]{8}/i);
@@ -1066,22 +1066,46 @@ describe('a credential in any tool argument is refused before any request', () =
     const { fn, calls } = router();
     const tools = (await list(ON, fn)).filter((t) => String(t.name).startsWith('gift_'));
     expect(tools.map((t) => t.name).sort()).toEqual(GIFT_TOOLS);
-    const split = `${GB.slice(0, 20)}\u200b ${GB.slice(20)}`;
+    const AK20 = `ak_${'k'.repeat(19)}9`; // the shortest ak_ body the guard refuses
+    const cut = (c: string, gap: string) => `${c.slice(0, 6)}${gap}${c.slice(6, 20)}${gap}${c.slice(20)}`;
+    const values = [
+      GB, GB2, AC, AK20, `see ${GB} please`, `token:${AC}`, `(${AK20})`, GB.toUpperCase(), AC.replace('test', 'live'),
+      cut(GB, '\u200b '), cut(GB, ' '), cut(AC, '\n'), `see ${cut(GB, ' ')}`, cut(AK20, '\u200b'), cut(AK20, '\n'),
+    ];
     for (const tool of tools) {
       const args = Object.keys(tool.inputSchema.properties ?? {});
       // A new argument has to be added here, and is then checked like the others.
       expect(args.sort()).toEqual(Object.keys(VALID[tool.name]!).sort());
       for (const arg of args) {
-        for (const value of [GB, GB2, AK, AC, `x${GB}`, `see ${GB} please`, GB.toUpperCase(), split]) {
+        for (const value of values) {
           const res = await handleMcp(mcpRequest('tools/call', { name: tool.name, arguments: { ...VALID[tool.name], [arg]: value } }, HDR), fn, ON);
           const raw = await res.text();
           expect(JSON.parse(raw).result.isError, `${tool.name}.${arg}`).toBe(true);
           expect(raw, `${tool.name}.${arg}`).toMatch(/must never be pasted into the chat .* revoke it now, create a new one/);
-          for (const x of [GB, GB2, AK, AC, GB.slice(0, 20), GB.toUpperCase()]) expect(raw).not.toContain(x);
+          for (const x of [GB, GB2, AK20, AC, GB.slice(0, 20), GB.toUpperCase()]) expect(raw).not.toContain(x);
         }
       }
     }
     expect(calls).toHaveLength(0);
+  });
+
+  it('ordinary ids and words that contain ak_, ac_ or gb_ are not credentials', async () => {
+    const ids = ['steak_house_usa', 'black_friday', 'mac_os', 'snack_pack_us', 'big_steak_house_restaurants_and_grill_usa', 'mac_live_wallpapers', 'ak_47_skins', 'gb_live_music'];
+    for (const id of ids) {
+      const { fn, calls } = fixed({ status: 200, json: {} });
+      await call('gift_catalog_search', { query: id }, fn);
+      await call('gift_catalog_search', { query: `${id.slice(0, 20)} gift card for a friend in us` }, fn);
+      await call('gift_product_detail', { product_id: id }, fn);
+      await call('gift_quote', { product_id: id, package_id: `${id}<&>20`, chainId: '8453', tokenSymbol: 'USDC' }, fn);
+      expect(calls, id).toHaveLength(4);
+      expect(calls[0]!.url).toBe(`${GIFT_ORIGIN}/v1/catalog?query=${id}`);
+      expect(calls[2]!.url).toBe(`${GIFT_ORIGIN}/v1/catalog/${id}`);
+      expect(calls[3]!.body).toMatchObject({ product_id: id, package_id: `${id}<&>20` });
+      // The other tools take only UUIDs and keys: refused for their format, not as a credential.
+      for (const [name, args] of [['gift_order_status', { order_id: id }], ['gift_create_order', { quote_id: id, idempotency_key: 'key-00000001' }]] as const) {
+        expect((await call(name, args, fn)).payload.error.code).toBe('BAD_VALUE');
+      }
+    }
   });
 
   it('an argument no tool has is never sent', async () => {
