@@ -624,7 +624,7 @@ describe('bridge_status', () => {
         expect(p.state).toBe('needs_review');
         expect(p.guidance).toMatch(/was short: 3 of 5\.05 USDT\. Do NOT send more.*Contact hi@rozo\.ai with the rozoPaymentId/);
         expect(p.guidance).not.toMatch(/sending|completes it|same address|missing/i);
-        expect(JSON.stringify(p)).not.toMatch(/canTopUp|2\.05/);
+        expect(JSON.stringify({ ...p, expiresAt: null })).not.toMatch(/canTopUp|2\.05/);
       }
     }
   });
