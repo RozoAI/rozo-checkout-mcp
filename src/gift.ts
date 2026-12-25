@@ -146,6 +146,12 @@ const argError = (help?: string) => ({ error: (issue: { input?: unknown }) => (h
 /** A string argument of at most `max` characters. */
 const arg = (max: number, help?: string) => z.string(argError(help)).max(max, argError(help));
 
+/** An object schema that refuses unknown arguments. The refused name is not repeated: it is text from the caller. */
+const strictInput = (shape: z.ZodRawShape) => {
+  const known = Object.keys(shape).join(', ');
+  return z.strictObject(shape, argError(`Unknown argument, so nothing was sent. This tool takes ${known ? `only: ${known}` : 'no arguments'}.`));
+};
+
 /** An anchored validation pattern -> its unanchored body, so masking uses exactly the issued shape. */
 const body = (re: RegExp) => re.source.replace(/^\^/, '').replace(/\$$/, '');
 
@@ -447,12 +453,18 @@ const quoteFields = fields({
   quote_id: orNull(uuid), status: oneOf('payable', 'indicative'), reason: reasonCode, product_id: productId, package_id: orNull(packageId), amount_type: oneOf('custom'),
   face: amountOf, supplier: amountOf, service_fee: amountOf, network_fee: amountOf, total: amountOf, source: sourceOf, source_estimate: amountOf, expires_at: orNull(time),
 });
-/** A payable quote whose id, source or any amount is not exact cannot be confirmed: it loses its quote_id. */
-function quoteView(raw: unknown): Record<string, any> | undefined {
+/**
+ * A payable quote loses its quote_id when it cannot be confirmed: its id,
+ * source or any amount is not exact, or expires_at is missing, invalid or not
+ * ahead of nowMs.
+ */
+function quoteView(raw: unknown, nowMs: number): Record<string, any> | undefined {
   const q = quoteFields(raw);
   if (!q || q.status !== 'payable') return q;
   const complete = q.quote_id && q.source?.chainId && q.source.tokenSymbol && amountsComplete(q);
-  return complete ? q : { ...q, status: 'not_orderable', reason: 'amount_not_exact', quote_id: null };
+  const expires = typeof q.expires_at === 'string' ? Date.parse(q.expires_at) : NaN;
+  const reason = !complete ? 'amount_not_exact' : Number.isNaN(expires) ? 'expires_at_invalid' : expires <= nowMs ? 'expired' : null;
+  return reason ? { ...q, status: 'not_orderable', reason, quote_id: null } : q;
 }
 /** Every order field except next_action, which has its own rules (see orderView). */
 const orderFields = fields({
@@ -579,6 +591,11 @@ const DO_NOT_PAY: Record<string, string> = {
   instruction_invalid: `Next: do NOT pay. The payment instruction is incomplete or cannot be shown exactly here. Check gift_order_status again; ${ASK_SUPPORT}`,
 };
 
+/** The invoice expiry is not decoded here: the wallet reads it and refuses an expired invoice. */
+const LIGHTNING_EXPIRY =
+  'This Lightning invoice has its own expiry, which the wallet enforces and which may be earlier than the time above: an expired invoice cannot be paid. ' +
+  'If the wallet refuses it as expired, check gift_order_status first; do not simply request a new order.';
+
 function nextActionText(na: any): string {
   const type = na?.type;
   if (type === 'do_not_pay') return DO_NOT_PAY[na.reason] ?? DO_NOT_PAY.instruction_invalid!;
@@ -588,7 +605,8 @@ function nextActionText(na: any): string {
       `Next: pay exactly ${p.amount} ${p.tokenSymbol} on ${chainLabel(p.chainId)}${p.tokenAddress ? ` (token ${p.tokenAddress})` : ''} ` +
       `to ${p.receiverAddress}${p.memo !== undefined ? ` with memo ${p.memo}` : ''} by ${na.pay_by}, once, from the user's own wallet. ` +
       `${p.amount} ${p.tokenSymbol} is the full amount to send (fees included; total above is only what the order settles): get the user's confirmation of this amount before they pay. ` +
-      'Use only this server-returned instruction.'
+      'Use only this server-returned instruction.' +
+      (p.chainId === 'lightning' ? ` ${LIGHTNING_EXPIRY}` : '')
     );
   }
   if (type === 'open_owner_claim_page') {
@@ -639,6 +657,9 @@ function rangeText(r: any): string {
 
 function summarizeQuote(q: any): string {
   const base = `Quote for ${s(q?.product_id)} ${choiceText(q)}: face ${money(q?.face)}, total ${money(q?.total)}${feeText(q)}${q?.source_estimate ? `; estimated amount to send ${money(q.source_estimate)}` : ''}; source ${s(q?.source?.tokenSymbol)} on ${chainLabel(q?.source?.chainId)}.`;
+  if (q?.status === 'not_orderable' && q.reason === 'expired') {
+    return `Quote for ${s(q.product_id)}: it has already expired, so do NOT ask the user to confirm it and do not order it. Request one new quote with gift_quote only if the user still wants to buy.`;
+  }
   if (q?.status === 'not_orderable') {
     return `Quote for ${s(q.product_id)}: it cannot be shown exactly here, so do NOT ask the user to confirm it and do not order it. Try gift_quote again later, or the user can buy on the Rozo website.`;
   }
@@ -673,9 +694,13 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     return ctx.credential.state === 'malformed' ? fail('GIFT_CREDENTIAL_MALFORMED', MALFORMED) : fail('GIFT_CREDENTIAL_REQUIRED', CREDENTIAL_REQUIRED);
   };
 
-  /** The only way a gift tool is registered: the credential guard runs before every handler, for every argument. */
+  /**
+   * The only way a gift tool is registered. The input schema is strict, because
+   * the SDK otherwise drops unknown arguments before the handler sees them; the
+   * credential guard then runs before every handler, for every argument.
+   */
   const tool = ((name: string, config: any, handler: (args: any, extra: any) => Promise<ToolResult>) =>
-    (server.registerTool as any).call(server, name, config, async (args: any, extra: any) =>
+    (server.registerTool as any).call(server, name, { ...config, inputSchema: strictInput(config.inputSchema) }, async (args: any, extra: any) =>
       holdsCredential(args) ? fail('CREDENTIAL_IN_ARGUMENT', CREDENTIAL_IN_ARGUMENT) : handler(args, extra),
     )) as unknown as typeof server.registerTool;
 
@@ -815,7 +840,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         if (refused) return refused;
       }
       const body = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId), tokenSymbol } };
-      return read('/v1/quotes', cred, quoteView, summarizeQuote, 'POST', body);
+      return read('/v1/quotes', cred, (raw) => quoteView(raw, now()), summarizeQuote, 'POST', body);
     },
   );
 

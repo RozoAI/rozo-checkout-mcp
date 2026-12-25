@@ -842,7 +842,11 @@ describe('summaries never lead to a wrong payment', () => {
       await call('gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }, fixed({ status: 201, json: order }).fn),
       await call('gift_list_orders', {}, fixed({ status: 200, json: { orders: [order] } }).fn),
     ];
-    for (const out of outs) expect(out.summary).toContain(`pay exactly 0.00031 BTC on Lightning (chainId lightning) to ${INVOICE} by `);
+    for (const out of outs) {
+      expect(out.summary).toContain(`pay exactly 0.00031 BTC on Lightning (chainId lightning) to ${INVOICE} by `);
+      expect(out.summary).toMatch(/invoice has its own expiry, which the wallet enforces.*cannot be paid.*check gift_order_status first; do not simply request a new order/);
+    }
+    expect((await status(unpaid(b))).summary).not.toContain('Lightning invoice');
     expect(outs[0]!.payload.next_action.payment.receiverAddress).toBe(INVOICE);
   });
 
@@ -921,6 +925,28 @@ describe('summaries never lead to a wrong payment', () => {
     for (const at of [payBy, payBy + 1]) {
       vi.setSystemTime(at);
       await refuse(unpaid(b), 'expired', /payment window of this order has passed.*get a new quote/);
+    }
+  });
+
+  it('a quote is payable only before a valid expires_at', async () => {
+    const ask = (extra: Record<string, unknown>) =>
+      call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' }, fixed({ status: 200, json: { ...quote(b), ...extra } }).fn);
+    const refused = async (extra: Record<string, unknown>, reason: string, text: RegExp) => {
+      const out = await ask(extra);
+      expect(out.payload).toMatchObject({ status: 'not_orderable', reason, quote_id: null });
+      expect(out.summary).toMatch(text);
+      expect(out.raw).not.toContain(b.quoteId);
+      expect(out.raw).not.toContain('explicit confirmation');
+    };
+    const expires = Date.parse('2026-12-08T10:15:00.000Z');
+    vi.setSystemTime(expires - 1);
+    expect((await ask({})).payload).toMatchObject({ status: 'payable', quote_id: b.quoteId });
+    for (const expires_at of [undefined, null, '', 'soon', 1796724900, '2026-13-45T10:15:00.000Z', '2026-12-08 10:15']) {
+      await refused({ expires_at }, 'expires_at_invalid', /cannot be shown exactly here.*do not order it/);
+    }
+    for (const at of [expires, expires + 1]) {
+      vi.setSystemTime(at);
+      await refused({}, 'expired', /already expired.*do not order it/);
     }
   });
 
@@ -1132,6 +1158,29 @@ describe('a credential in any tool argument is refused before any request', () =
     const { fn, calls } = router();
     await handleMcp(mcpRequest('tools/call', { name: 'gift_list_orders', arguments: { note: GB2, [GB2]: 1 } }, HDR), fn, ON);
     expect(JSON.stringify(calls)).not.toContain(GB2);
+  });
+
+  it('an unknown argument is refused by every tool, without a request and without repeating it', async () => {
+    const { fn, calls } = router();
+    const tools = (await list(ON, fn)).filter((t) => String(t.name).startsWith('gift_'));
+    for (const tool of tools) {
+      expect(tool.inputSchema.additionalProperties, tool.name).toBe(false);
+      const ask = async (extra: Record<string, unknown>) => {
+        const res = await handleMcp(mcpRequest('tools/call', { name: tool.name, arguments: { ...VALID[tool.name], ...(tool.name === 'gift_quote' ? { face_amount: undefined } : {}), ...extra } }, HDR), fn, ON);
+        const raw = await res.text();
+        expect(JSON.parse(raw).result.isError, tool.name).toBe(true);
+        return raw;
+      };
+      for (const extra of [{ note: GB }, { [GB]: 1 }, { note: { deep: [`x${AC}`] } }, { note: AK }]) {
+        const raw = await ask(extra);
+        expect(raw).toMatch(/must never be pasted into the chat/);
+        for (const x of [GB, AC, AK]) expect(raw).not.toContain(x);
+      }
+      const plain = await ask({ zz_extra: 'hello' });
+      expect(plain).toMatch(/Unknown argument, so nothing was sent\. This tool takes (?:only: |no arguments)/);
+      expect(plain).not.toMatch(/zz_extra|hello/);
+    }
+    expect(calls).toHaveLength(0);
   });
 
   it('tools/list and the chainId error do not publish the internal chain ids', async () => {
