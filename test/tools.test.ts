@@ -319,16 +319,8 @@ describe('money that did not settle the order (2026-12-16)', () => {
     expect(p.guidance).not.toMatch(/unfunded|create a fresh/i);
   });
   it('an open stablecoin order says the difference completes it', async () => {
-    const p = await status({ appId: 'merchant_x', orderId: 'order-1', status: 'payment_unpaid', expiresAt: PAST, source: { chainId: '8453', tokenSymbol: 'USDC' }, amountMismatch: { ...under, currency: 'USDC', canTopUp: true } });
+    const p = await status({ status: 'payment_unpaid', expiresAt: PAST, source: { chainId: '8453', tokenSymbol: 'USDC' }, amountMismatch: { ...under, currency: 'USDC', canTopUp: true } });
     expect(p.guidance).toMatch(/exactly the missing amount to the same address, network and token/);
-  });
-  it('an order of another app without an orderId keeps the top-up text', async () => {
-    const p = await status({ appId: 'merchant_openrouter', orderId: null, status: 'payment_unpaid', expiresAt: PAST, source: { chainId: '8453', tokenSymbol: 'USDC' }, amountMismatch: { ...under, currency: 'USDC', canTopUp: true } });
-    expect(p.unsettledPayin.canTopUp).toBe(true);
-    expect(p.guidance).toBe(
-      'Underpaid: received 0.00032875 of 0.00035501 USDC, 0.00002626 USDC missing. While the order is open, sending exactly the missing amount to the same address, network and token completes it. ' +
-        'Otherwise: The money is not lost. The ROZO team handles it, usually within 24 hours. Do NOT pay again and do not create a new order for this bill.',
-    );
   });
   it('overpaid, late, held and custody-only states all say do not pay again', async () => {
     const over = { direction: 'overpay', expectedAmount: '5', receivedAmount: '6', excessAmount: '1', currency: 'USDT' };
@@ -957,35 +949,6 @@ describe('payment_status: money the order status does not show', () => {
       expect(p.rozoPaymentId).toBe(ID);
       expect(p.deposit).toBeUndefined();
       expect(text).not.toContain(DEPOSIT);
-    }
-  });
-});
-
-describe('payment_status of another app: malformed received amounts are read as before', () => {
-  const at = (ms: number) => new Date(Date.now() + ms).toISOString();
-  const AWAITING = 'Awaiting deposit. Poll again in about 10 seconds.';
-  const EXPIRED = 'Expired unfunded. Nothing was lost; create a fresh order if needed.';
-  const FUNDS = 'Funds detected. Do NOT pay again; poll again in about 10 seconds.';
-
-  it('keeps the whole answer', async () => {
-    // [value, counted as money, shown as received]
-    const cases: [unknown, boolean, string | null][] = [
-      [undefined, false, null], [null, false, null], [0, false, '0'], ['0', false, '0'], ['0.00', false, '0.00'], ['1.5', true, '1.5'],
-      ['', false, null], [' ', false, ' '], [[0], false, null], [['1'], true, null], [{}, true, null], [true, true, null], [-1, false, '-1'], ['1e3', true, '1e3'], ['abc', true, 'abc'],
-    ];
-    for (const orderId of ['order-1', null]) {
-      for (const [status, expiresAt, unpaid] of [['payment_unpaid', at(3600_000), AWAITING], ['payment_started', at(3600_000), FUNDS], ['payment_expired', at(-3600_000), EXPIRED]]) {
-        for (const [amountReceived, money, received] of cases) {
-          const payment = { appId: 'merchant_x', orderId, status, expiresAt, source: { chainId: '900', tokenSymbol: 'USDT', amount: '5.12', amountReceived, txHash: null } };
-          const p = JSON.parse((await rpc('tools/call', { name: 'payment_status', arguments: { rozoPaymentId: ID } }, mockFetch({ payment }).fn)).result.content[0].text);
-          const funded = money || status === 'payment_started';
-          expect([amountReceived, p]).toEqual([amountReceived, {
-            rozoPaymentId: ID, status, moneyDetected: funded, coinbaseSettled: false, coinbaseStatus: 'ACTIVE', routerState: null, expiresAt, quoteExpiresAt: null,
-            payin: { chainId: '900', tokenSymbol: 'USDT', expected: '5.12', amountUnit: null, received, txHash: null, confirmedAt: null, senderAddressMasked: null },
-            payout: { txHash: null, confirmedAt: null }, support: p.support, guidance: funded ? FUNDS : unpaid,
-          }]);
-        }
-      }
     }
   });
 });

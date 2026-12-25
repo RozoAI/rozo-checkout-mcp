@@ -28,7 +28,7 @@ import { canonicalAddress, sameAddress, solanaBytes, type AddressFamily } from '
 import { INTENTS_BASE, UpstreamError, rawRequest, type FetchLike, type RawResponse } from './api';
 import { isBlacklisted } from './blacklist';
 import { withClientIp, type ClientForward } from './client-ip';
-import { BRIDGE_APP_ID, BRIDGE_ORDER_PREFIX, bridgeState, isBridgeOrder, parseExpiry } from './order-state';
+import { BRIDGE_APP_ID, BRIDGE_ORDER_PREFIX, bridgeState, parseExpiry } from './order-state';
 import { SUPPORT } from './support';
 
 export { BRIDGE_APP_ID, bridgeState };
@@ -209,6 +209,9 @@ interface Price {
 const statedToken = (c: Chain, stated: unknown, address: string, symbol: string): boolean =>
   stated === null || stated === undefined || sameAddress(c.family, stated, address) || (c.family === 'stellar' && stated === tokenRef(c, address, symbol));
 
+/** The API gives a chain id as a string or a number. */
+const chainIdOf = (v: Record<string, any>): string | null => (typeof v.chainId === 'string' || typeof v.chainId === 'number' ? String(v.chainId) : null);
+
 /** Reads the price of a quote or order that is exactly the plan; null on any difference. */
 function priceOf(body: unknown, p: Plan): Price | null {
   const d = obj(body);
@@ -217,8 +220,8 @@ function priceOf(body: unknown, p: Plan): Price | null {
   const from = chainOf(p.from);
   const to = chainOf(p.to);
   if (d.type !== 'exactOut' || d.appId !== BRIDGE_APP_ID) return null;
-  if (String(src.chainId) !== from.id || src.tokenSymbol !== p.token || !statedToken(from, src.tokenAddress, sourceContract(p), p.token)) return null;
-  if (String(dst.chainId) !== to.id || dst.tokenSymbol !== 'USDC' || !statedToken(to, dst.tokenAddress, to.usdc, 'USDC')) return null;
+  if (chainIdOf(src) !== from.id || src.tokenSymbol !== p.token || !statedToken(from, src.tokenAddress, sourceContract(p), p.token)) return null;
+  if (chainIdOf(dst) !== to.id || dst.tokenSymbol !== 'USDC' || !statedToken(to, dst.tokenAddress, to.usdc, 'USDC')) return null;
   if (!sameAddress(to.family, dst.receiverAddress, p.address) || (dst.receiverMemo ?? null) !== null) return null;
   const send = toMicros(src.amount);
   const fee = toMicros(src.fee);
@@ -433,7 +436,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         if (!Array.isArray(res.json?.data)) throw new BridgeError('BRIDGE_UNAVAILABLE', UNAVAILABLE);
         const rows: Record<string, any>[] = res.json.data.map(obj);
         const live = (k: BridgeChain, token: string, field: 'providers' | 'destinationProviders') =>
-          rows.some((r) => String(r.chainId) === chainOf(k).id && r.tokenSymbol === token && Array.isArray(r[field]) && r[field].length > 0);
+          rows.some((r) => chainIdOf(r) === chainOf(k).id && r.tokenSymbol === token && Array.isArray(r[field]) && r[field].length > 0);
         const row = (k: BridgeChain) => ({ chain: k, name: chainOf(k).label, chainId: chainOf(k).id });
         return ok({
           sources: CHAIN_KEYS.map((k) => ({ ...row(k), tokens: (['USDC', 'USDT'] as const).filter((t) => (t === 'USDC' || chainOf(k).usdt) && live(k, t, 'providers')) })).filter((r) => r.tokens.length > 0),
@@ -591,9 +594,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
             ? fail('NO_ORDER', 'This quote has no order. If bridge_create_order was called less than 30 seconds ago, check once more. After that it is safe to call it again with the SAME quoteId and values: one quoteId can only make one order.')
             : fail('ORDER_NOT_FOUND', 'No order has this rozoPaymentId. Check the id. Do not pay again.');
         }
-        if (!isBridgeOrder(o)) {
-          return fail('NOT_A_BRIDGE_ORDER', 'This order was not made with bridge_create_order. Use payment_status.');
-        }
+        // The bridge rules apply to whatever order this is, also when the answer lost its appId or orderId.
         const src = obj(o.source);
         const dst = obj(o.destination);
         const { state, guidance } = bridgeState(o, now());

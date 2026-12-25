@@ -8,7 +8,6 @@ function str(v: unknown, max = 200): string | null {
   return typeof v === 'string' && v ? v.slice(0, max) : typeof v === 'number' ? String(v) : null;
 }
 
-/** For orders of other apps only: its loose reading of amounts is kept as it is. Bridge orders use bridgeMoneyDetected. */
 export function moneyDetected(source: any, status: unknown): boolean {
   const received = Number(source?.amountReceived ?? 0);
   return Boolean(
@@ -100,21 +99,9 @@ export const BRIDGE_APP_ID = 'rozoAgent';
 /** Start of the orderId that bridge_create_order gives every order. */
 export const BRIDGE_ORDER_PREFIX = 'mcp_b_';
 
-/**
- * Was this order made by bridge_create_order? The API returns the appId and orderId it was created with. Another
- * appId is always another order; orderId is optional there. 'unclear' when the appId, or the orderId of an order of the
- * bridge's own app, is not there to read: it may be a bridge order, so it is never told to top up.
- */
-export function orderOrigin(o: any): 'bridge' | 'other' | 'unclear' {
-  const [appId, orderId] = [o?.appId, o?.orderId];
-  if (typeof appId !== 'string' || !appId) return 'unclear';
-  if (appId !== BRIDGE_APP_ID) return 'other';
-  if (typeof orderId !== 'string' || !orderId) return 'unclear';
-  return orderId.startsWith(BRIDGE_ORDER_PREFIX) ? 'bridge' : 'other';
-}
-
+/** Was this order made by bridge_create_order? The API returns the appId and orderId it was created with. Unclear is no. */
 export function isBridgeOrder(o: any): boolean {
-  return orderOrigin(o) === 'bridge';
+  return o?.appId === BRIDGE_APP_ID && typeof o.orderId === 'string' && o.orderId.startsWith(BRIDGE_ORDER_PREFIX);
 }
 
 type State = 'awaiting_payment' | 'started_unconfirmed' | 'processing' | 'completed' | 'expired' | 'bounced' | 'refunded' | 'needs_review' | 'unknown';
@@ -122,55 +109,40 @@ type State = 'awaiting_payment' | 'started_unconfirmed' | 'processing' | 'comple
 const PROCESSING = new Set(['payment_payin_completed', 'payment_bridging', 'payment_payout_started']);
 const CONTACT = `Contact ${SUPPORT.email} with the rozoPaymentId.`;
 
-/** Advice for a short payment that must not be topped up. */
-export function shortGuidance(u: NonNullable<ReturnType<typeof unsettledPayin>>): string {
-  return `The amount received was short: ${u.received} of ${u.expected} ${u.currency ?? ''}. Do NOT send more, do NOT pay again and do not create a new order. ${CONTACT}`;
-}
-
-type Amount = { kind: 'absent' } | { kind: 'value'; n: number } | { kind: 'unreadable' };
-
-/** The one reader of amounts of a bridge order, or of an order that may be one. Nothing is coerced: [0] is not 0. */
-export function readAmount(v: unknown): Amount {
-  if (v === undefined || v === null) return { kind: 'absent' };
-  if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return { kind: 'value', n: v };
-  if (typeof v === 'string' && /^\d+(\.\d+)?$/.test(v)) return { kind: 'value', n: Number(v) };
-  return { kind: 'unreadable' };
+/**
+ * The one reader of received amounts of a bridge order. Nothing is coerced: [0] is not 0. Zero is decided on the digits,
+ * not on a float, so no positive amount is too small to count.
+ */
+export function readAmount(v: unknown): 'absent' | 'zero' | 'positive' | 'unreadable' {
+  if (v === undefined || v === null) return 'absent';
+  if (typeof v === 'number') return !Number.isFinite(v) || v < 0 ? 'unreadable' : v === 0 ? 'zero' : 'positive';
+  if (typeof v !== 'string' || !/^\d+(\.\d+)?$/.test(v)) return 'unreadable';
+  return /[1-9]/.test(v) ? 'positive' : 'zero';
 }
 
 /** Every field that says how much arrived. A mismatch without a received amount is unreadable too. */
-function receivedAmounts(o: any): Amount[] {
-  const { source, amountMismatch } = o ?? {};
+function receivedAmounts(o: Record<string, any>) {
+  const { source, amountMismatch } = o;
   const list = [source?.amountReceived, source?.btc?.receivedSat, source?.btc?.receivedZat, source?.zec?.receivedSat, source?.zec?.receivedZat].map(readAmount);
   if (amountMismatch !== undefined && amountMismatch !== null) {
-    const m = readAmount(amountMismatch.receivedAmount);
-    list.push(m.kind === 'absent' ? { kind: 'unreadable' } : m);
+    const received = readAmount(amountMismatch.receivedAmount);
+    list.push(received === 'absent' ? 'unreadable' : received);
   }
   return list;
 }
 
-const COMPLETED = new Set<unknown>(['payment_payout_completed', 'payment_completed']);
-const CLOSED = new Set<unknown>([...COMPLETED, 'payment_bounced', 'payment_refunded']);
+const UNREADABLE_RECEIVED_GUIDANCE = `The amount received for this order could not be read. Do not pay this order, do NOT pay again and do not create a new order. ${CONTACT}`;
 
-/** It cannot be told what arrived on this open order. Decided before anything else that is not a final state. */
-export function receivedNeedsReview(o: any): boolean {
-  return !CLOSED.has(o?.status) && receivedAmounts(o).some((a) => a.kind === 'unreadable');
+/** A pay-in is recorded on the order. payment_started is no record: the API looks for early or wrong-chain money on
+ * unpaid and expired orders only, so a started order can hold money that no field shows. */
+function payinRecorded(o: Record<string, any>): boolean {
+  return Boolean(o.source?.txHash || o.source?.confirmedAt) || receivedAmounts(o).includes('positive');
 }
 
-export const UNREADABLE_RECEIVED_GUIDANCE = `The amount received for this order could not be read. Do not pay this order, do NOT pay again and do not create a new order. ${CONTACT}`;
-
-/** Statuses that say nothing about money by themselves. */
-const NO_MONEY_BY_STATUS = new Set<unknown>(['payment_unpaid', 'payment_started', 'payment_expired', 'payment_bounced', 'payment_refunded']);
-
-/**
- * Did money arrive for this bridge order? payment_started alone does not tell: the API looks for early or wrong-chain
- * money on unpaid and expired orders only, so a started order can hold money that no field shows.
- */
+/** Did, or may, money have arrived for this bridge order? The amounts are checked before the general helpers run. */
 export function bridgeMoneyDetected(o: Record<string, any>): boolean {
-  return (
-    Boolean(o.source?.txHash || o.source?.confirmedAt) ||
-    receivedAmounts(o).some((a) => a.kind === 'unreadable' || (a.kind === 'value' && a.n > 0)) ||
-    !NO_MONEY_BY_STATUS.has(o.status)
-  );
+  if (!['payment_unpaid', 'payment_started', 'payment_expired'].includes(o.status)) return true;
+  return receivedAmounts(o).includes('unreadable') || payinRecorded(o) || fundsSeen(o) || unsettledPayin(o) !== null;
 }
 
 /** Time of an expiry, NaN when it is not a readable string. */
@@ -181,21 +153,24 @@ export function parseExpiry(v: unknown): number {
 /** State and advice of an order. Money that arrived is read the same way as in payment_status. */
 export function bridgeState(o: Record<string, any>, nowMs: number): { state: State; guidance: string } {
   const status = o.status;
-  if (COMPLETED.has(status)) return { state: 'completed', guidance: 'Done: the recipient has been paid. Nothing more to send.' };
+  if (status === 'payment_payout_completed' || status === 'payment_completed') return { state: 'completed', guidance: 'Done: the recipient has been paid. Nothing more to send.' };
   if (status === 'payment_bounced') return { state: 'bounced', guidance: BOUNCED_GUIDANCE };
   if (status === 'payment_refunded') return { state: 'refunded', guidance: REFUNDED_GUIDANCE };
-  if (receivedNeedsReview(o)) return { state: 'needs_review', guidance: UNREADABLE_RECEIVED_GUIDANCE };
+  // Before every other reading: what arrived is not known.
+  if (receivedAmounts(o).includes('unreadable')) return { state: 'needs_review', guidance: UNREADABLE_RECEIVED_GUIDANCE };
   if (fundsSeen(o)) return { state: 'processing', guidance: FUNDS_SEEN_GUIDANCE };
   const unsettled = unsettledPayin(o);
   // Never a top-up, also when the API allows one: the deposit address is not validated again here.
-  if (unsettled?.kind === 'underpaid') return { state: 'needs_review', guidance: shortGuidance(unsettled) };
+  if (unsettled?.kind === 'underpaid') {
+    return { state: 'needs_review', guidance: `The amount received was short: ${unsettled.received} of ${unsettled.expected} ${unsettled.currency ?? ''}. Do NOT send more, do NOT pay again and do not create a new order. ${CONTACT}` };
+  }
   if (unsettled) return { state: 'needs_review', guidance: unsettledGuidance(unsettled) };
   if (status === 'payment_payout_review') {
     return { state: 'needs_review', guidance: `The payment arrived and the payout waits for a check by the ROZO team. The money is safe. Do NOT pay again. ${CONTACT}` };
   }
   if (PROCESSING.has(status)) return { state: 'processing', guidance: 'Payment received; paying the recipient. Do NOT pay again; poll again in about 15 seconds.' };
   if (status === 'payment_unpaid' || status === 'payment_started' || status === 'payment_expired') {
-    if (bridgeMoneyDetected(o)) return { state: 'processing', guidance: 'Funds detected. Do NOT pay again; poll again in about 15 seconds.' };
+    if (payinRecorded(o)) return { state: 'processing', guidance: 'Funds detected. Do NOT pay again; poll again in about 15 seconds.' };
     const expiresMs = parseExpiry(o.expiresAt);
     if (status !== 'payment_expired' && !Number.isFinite(expiresMs)) {
       return { state: 'unknown', guidance: `The expiry of this order could not be read, so do not pay it. If a payment was sent, do NOT pay again. ${CONTACT}` };
