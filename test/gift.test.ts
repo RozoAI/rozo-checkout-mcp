@@ -1094,7 +1094,7 @@ describe('summaries never lead to a wrong payment', () => {
     expect(shownPairs.sort()).toEqual(quotable);
     const eth = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '1', tokenSymbol: 'ETH' }, router().fn);
     expect(eth.summary).toContain('with ETH on Ethereum is not available through this connector yet; choose another supported coin or buy on the Rozo website');
-  });
+  }, 60_000); // Every chain, token and address through the whole server: thousands of calls.
 
   it('shows an instruction for each row unchanged, EVM token addresses in any letter case', async () => {
     for (const row of TABLE) {
