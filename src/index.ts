@@ -44,6 +44,9 @@ export interface Env {
    *  gift_create_order, gift_order_status and gift_list_orders. Has no effect unless
    *  EXPOSE_GIFT_TOOLS is on. Unset = hidden. On in wrangler.toml since 0.10.0. */
   EXPOSE_GIFT_ORDER_TOOLS?: string;
+  /** "1" / "true" also lets a gift card be paid with USDC on Stellar (shared address plus a text memo). Has no
+   *  effect unless the gift order tools are on. Unset = Stellar is refused. Not set in wrangler.toml. */
+  EXPOSE_GIFT_STELLAR?: string;
   /** "1" / "true" registers the four bridge tools (bridge_supported, bridge_quote, bridge_create_order,
    *  bridge_status). Unset = hidden. On in wrangler.toml since 0.8.0. */
   EXPOSE_BRIDGE_TOOLS?: string;
@@ -71,6 +74,10 @@ export function giftToolsEnabled(env: Env): boolean {
 
 export function giftOrderToolsEnabled(env: Env): boolean {
   return giftToolsEnabled(env) && flagOn(env.EXPOSE_GIFT_ORDER_TOOLS);
+}
+
+export function giftStellarEnabled(env: Env): boolean {
+  return giftOrderToolsEnabled(env) && flagOn(env.EXPOSE_GIFT_STELLAR);
 }
 
 export function bridgeToolsEnabled(env: Env): boolean {
@@ -101,6 +108,7 @@ export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch,
     acCredential: agentCheckout ? acCredentialFromRequest(request) : { state: 'missing' },
     gift,
     giftOrders: giftOrderToolsEnabled(env),
+    giftStellar: giftStellarEnabled(env),
     giftCredential: gift ? giftCredentialFromRequest(request) : { state: 'missing' },
     bridge: bridgeToolsEnabled(env),
     bridgeMaxOrderUsd: env.BRIDGE_MAX_ORDER_USD,
@@ -141,6 +149,7 @@ export async function versionInfo(env: Env) {
       bridge: bridgeToolsEnabled(env),
       gift_catalog: giftToolsEnabled(env),
       gift_orders: giftOrderToolsEnabled(env),
+      gift_stellar: giftStellarEnabled(env),
       x402: x402ToolsEnabled(env),
       agent_checkout: agentCheckoutToolsEnabled(env),
     },

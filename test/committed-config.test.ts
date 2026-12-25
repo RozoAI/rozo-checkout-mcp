@@ -93,7 +93,7 @@ describe('the committed configuration', () => {
 
     const v = await version(COMMITTED);
     expect(v.tools.map((t: any) => t.name)).toEqual(names);
-    expect(v.flags).toEqual({ bridge: true, gift_catalog: true, gift_orders: true, x402: false, agent_checkout: false });
+    expect(v.flags).toEqual({ bridge: true, gift_catalog: true, gift_orders: true, gift_stellar: false, x402: false, agent_checkout: false });
     const old = v.tools.filter((t: any) => !ORDER_TOOLS.includes(t.name));
     expect(Object.fromEntries(old.map((t: any) => [t.name, t.inputSchemaSha256]))).toEqual(schemas);
   });

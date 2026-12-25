@@ -10,6 +10,14 @@ text change the patch version. "Hidden" tools are not registered on the public s
 
 - Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
 
+## [0.10.1] - 2026-12-25
+
+### Added
+
+- `GET /version`: `flags` has one more entry, `gift_stellar`, which is false on the public server. It shows the new
+  variable `EXPOSE_GIFT_STELLAR` (off, not set in `wrangler.toml`): paying for a gift card with USDC on Stellar. While it is
+  off, Stellar is refused as before, and no tool, schema, description or server instruction changes.
+
 ## [0.10.0] - 2026-12-25
 
 ### Added

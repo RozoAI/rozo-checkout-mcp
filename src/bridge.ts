@@ -279,7 +279,8 @@ function planFrom(i: PlanInput, cap: bigint): Plan {
   return p;
 }
 
-const tokenRef = (c: Chain, address: string, symbol: string): string => (c.family === 'stellar' ? `${symbol}:${address}` : address);
+/** A token as the API names it: on Stellar "SYMBOL:issuer". */
+export const tokenRef = (c: Chain, address: string, symbol: string): string => (c.family === 'stellar' ? `${symbol}:${address}` : address);
 const sourceContract = (p: Plan): string => (p.token === 'USDC' ? chainOf(p.from).usdc : chainOf(p.from).usdt!);
 
 /** The request body. Quote and create send the same fields; the create adds orderId. */
