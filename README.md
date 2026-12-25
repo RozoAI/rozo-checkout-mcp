@@ -187,8 +187,8 @@ and the server instructions do not mention them. The Router API has its own swit
 
 | Tool | Input | What it does |
 | --- | --- | --- |
-| `gift_catalog_search` | `{ query?, country?, limit?, cursor? }` | `GET /v1/catalog`: catalog products with `purchase_status` (`buyable` or `browse_only`). Most products are listed only with `country`. Pages of `limit` (1 to 100, default 50); pass `next_cursor` as `cursor` for the next one. Anonymous when the catalog is public. |
-| `gift_product_detail` | `{ product_id }` | `GET /v1/catalog/{product_id}`: live packages, the custom amount `range` when there is one, and the purchase schema (accepted `package_id` values and payment sources). `product_id` is 1 to 128 of `a-z 0-9 _ -`. Anonymous when the catalog is public. |
+| `gift_catalog_search` | `{ query?, country?, limit?, cursor? }` | `GET /v1/catalog`: catalog products with `inventory_status` (`available`, `sold_out` or `unknown`: the stock at `observed_at`) and `purchase_status` (`buyable` or `browse_only`: whether the product is open for sale, not whether it is in stock). Most products are listed only with `country`. Pages of `limit` (1 to 100, default 50); pass `next_cursor` as `cursor` for the next one. Anonymous when the catalog is public. |
+| `gift_product_detail` | `{ product_id }` | `GET /v1/catalog/{product_id}`: packages as last read from the supplier, the custom amount `range` when there is one, and the purchase schema (accepted `package_id` values and payment sources). `product_id` is 1 to 128 of `a-z 0-9 _ -`. Anonymous when the catalog is public. |
 | `gift_quote` | `{ product_id, package_id or face_amount, chainId, tokenSymbol }` | `POST /v1/quotes`, exactly one of `package_id` and `face_amount`: `payable` (has a `quote_id` to order before `expires_at`) or `indicative` (estimate only, cannot be ordered). Pays nothing, but each payable quote reserves a real supplier invoice: one quote per confirmed user choice, never to browse prices. The Router has no quote request that reserves nothing. |
 | `gift_create_order` | `{ quote_id, idempotency_key }` | `POST /v1/orders` with `payment_method: "wallet"`, `delivery: { channel: "chat" }` and the `Idempotency-Key` header. Only after the user has seen and confirmed the payable quote. `idempotency_key` is required: one new UUID per purchase confirmation, reused unchanged on any retry. Returns the payment instruction in `next_action.payment`; the user pays it once from their own wallet. |
 | `gift_order_status` | `{ order_id }` | `GET /v1/orders/{order_id}`: the four separate stages `payment_status`, `payout`, `supplier_settlement`, `fulfillment_status`, and `next_action`. |
@@ -201,6 +201,11 @@ and the server instructions do not mention them. The Router API has its own swit
 - A search answer without `items` or with any incomplete item, or a product detail without a field the Router always
   sends, is an error (`OUTCOME_UNKNOWN`), never an empty or partial result. A detail of another product is refused (`PRODUCT_MISMATCH`). A
   `next_cursor` that is not ahead of the page asked for is not offered.
+- Availability is only what the Router says. A summary calls an item `buyable` only when it is `buyable` and
+  `available`, with the time of the check; `sold_out` is shown as not to be bought now and `unknown` as unknown.
+- `gift_product_detail` answers `PRODUCT_INCOMPLETE` when the purchase schema does not name the product, exactly the
+  listed packages, the range (when there is one) and the payment sources. A complete detail that is `browse_only`, sold
+  out, of unknown stock, or without an amount or payment source to choose says so and does not lead to a purchase.
 - Custom amounts: `face_amount` is the card value in the card currency, a decimal string (never a number), for products whose detail has a `range`.
   `gift_quote` reads the detail first and refuses an amount outside min and max without asking for a quote
   (an amount equal to a package is fine). When the detail cannot be read, is for another product or has neither a usable
