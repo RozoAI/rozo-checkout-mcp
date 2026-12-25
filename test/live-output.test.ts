@@ -4,9 +4,9 @@ import { INTENTS_BASE, MPP_BASE } from '../src/api';
 import main from './fixtures/live-output.json';
 
 /**
- * payment_status and create_deposit_order on every order that is not positively a bridge order. The fixture holds the
- * answers of the source at 6461b5f, before the bridge rules were hardened: bridge work must not change a byte of them.
- * A deliberate change of these tools needs a new fixture.
+ * payment_status and create_deposit_order on many shapes of an order. The fixture holds the answers for a checkout order:
+ * create_deposit_order as of 6461b5f, payment_status since every answer goes through checkoutAdvice. A deliberate change
+ * of these tools needs a new fixture: collect answer() for CASES again and store the distinct ones.
  */
 const NOW = Date.parse('2026-12-25T00:00:00.000Z');
 const FUTURE = '2026-12-25T01:00:00.000Z';
@@ -31,8 +31,12 @@ const CASES: Record<string, any>[] = [
   { status: 'payment_refunded', expiresAt: PAST, source: SOURCE },
 ];
 const BRIDGE_ID = 'mcp_b_' + 'a'.repeat(40);
-const ORIGINS: Record<string, unknown>[] = [
-  {}, { appId: 'merchant_x' }, { appId: 'merchant_x', orderId: null }, { appId: 'merchant_x', orderId: BRIDGE_ID }, { appId: null, orderId: BRIDGE_ID }, { appId: '', orderId: BRIDGE_ID }, { appId: ['rozoAgent'], orderId: BRIDGE_ID },
+const CHECKOUT: Record<string, unknown>[] = [{ appId: 'merchant_openrouter' }, { appId: 'merchant_openrouter', orderId: 'pl_01TEST' }, { appId: 'merchant_openrouter', orderId: 'x' + BRIDGE_ID }];
+/** Not a checkout order and no mark of a bridge order: the same answers, except that a top-up is never offered. */
+const UNCLEAR: Record<string, unknown>[] = [{}, { appId: null }, { appId: '' }, { appId: 'merchant_x' }, { appId: ['rozoAgent'], orderId: [BRIDGE_ID] }, { orderId: 'order-1' }];
+/** One or both marks: payment_status follows the bridge rules (bridge.test.ts). */
+const MARKED: Record<string, unknown>[] = [
+  { appId: 'merchant_x', orderId: BRIDGE_ID }, { appId: null, orderId: BRIDGE_ID }, { appId: '', orderId: BRIDGE_ID }, { appId: ['rozoAgent'], orderId: BRIDGE_ID },
   { appId: 'rozoAgent' }, { appId: 'rozoAgent', orderId: null }, { appId: 'rozoAgent', orderId: '' }, { appId: 'rozoAgent', orderId: 1 }, { appId: 'rozoAgent', orderId: [BRIDGE_ID] }, { appId: 'rozoAgent', orderId: 'scan_1' }, { appId: 'rozoAgent', orderId: 'x' + BRIDGE_ID },
 ];
 const TOOLS: [string, Record<string, unknown>][] = [
@@ -59,7 +63,7 @@ async function answer(tool: string, args: unknown, payment: unknown): Promise<st
   return ((await (await handleMcp(req, fn, {})).json()) as any).result.content[0].text;
 }
 
-describe('live tools answer as before on orders that are not bridge orders', () => {
+describe('recorded answers of the live tools', () => {
   beforeEach(() => void vi.useFakeTimers({ now: NOW, toFake: ['Date'] }));
   afterEach(() => void vi.useRealTimers());
 
@@ -67,13 +71,28 @@ describe('live tools answer as before on orders that are not bridge orders', () 
     const want = (main as Record<string, { answers: unknown[]; cases: number[] }>)[tool]!;
     const expected = (i: number) => JSON.stringify(want.answers[want.cases[i]!], null, 2);
 
-    it(`${tool}: every case, without an appId and orderId`, async () => {
+    it(`${tool}: every case, on a checkout order`, async () => {
       expect(want.cases).toHaveLength(CASES.length);
-      for (const [i, c] of CASES.entries()) expect([i, await answer(tool, args, c)]).toEqual([i, expected(i)]);
+      for (const origin of CHECKOUT) for (const [i, c] of CASES.entries()) expect([origin, i, await answer(tool, args, { ...c, ...origin })]).toEqual([origin, i, expected(i)]);
     }, 30_000);
 
-    it(`${tool}: every appId and orderId that is not positively a bridge order`, async () => {
-      for (const origin of ORIGINS) for (const [i, c] of CASES.entries()) if (i % 4 === 0 || c.amountMismatch) expect([origin, i, await answer(tool, args, { ...c, ...origin })]).toEqual([origin, i, expected(i)]);
+    it(`${tool}: every case, on an order that cannot be told or is marked`, async () => {
+      let refused = 0;
+      for (const origin of tool === 'payment_status' ? UNCLEAR : [...UNCLEAR, ...MARKED]) {
+        for (const [i, c] of CASES.entries()) {
+          const got = await answer(tool, args, { ...c, ...origin });
+          const old = JSON.parse(expected(i));
+          if (tool !== 'payment_status' || old.unsettledPayin?.canTopUp !== true) {
+            expect([origin, i, got]).toEqual([origin, i, expected(i)]);
+            continue;
+          }
+          refused++;
+          const now = JSON.parse(got);
+          expect(now.guidance).toMatch(/^The amount received was short: .*Do NOT send more, do NOT pay again/);
+          expect({ ...now, guidance: old.guidance }).toEqual({ ...old, unsettledPayin: { ...old.unsettledPayin, remaining: null, canTopUp: false } });
+        }
+      }
+      expect(refused > 0).toBe(tool === 'payment_status');
     }, 30_000);
   }
 });

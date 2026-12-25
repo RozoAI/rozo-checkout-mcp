@@ -314,13 +314,13 @@ describe('money that did not settle the order (2026-12-16)', () => {
 
   it('an expired underpaid BTC order is money received, never "expired unfunded"', async () => {
     const p = await status({ status: 'payment_expired', expiresAt: PAST, source: btc, amountMismatch: under });
-    expect(p).toMatchObject({ moneyDetected: true, unsettledPayin: { kind: 'underpaid', remaining: '0.00002626', canTopUp: false } });
-    expect(p.guidance).toMatch(/received 0\.00032875 of 0\.00035501 BTC, 0\.00002626 BTC missing.*within 24 hours.*Do NOT pay again and do not create a new order/s);
+    expect(p).toMatchObject({ moneyDetected: true, unsettledPayin: { kind: 'underpaid', remaining: null, canTopUp: false } });
+    expect(p.guidance).toMatch(/short: 0\.00032875 of 0\.00035501 BTC\. Do NOT send more, do NOT pay again and do not create a new order/);
     expect(p.guidance).not.toMatch(/unfunded|create a fresh/i);
   });
   it('an open stablecoin order says the difference completes it', async () => {
-    const p = await status({ status: 'payment_unpaid', expiresAt: PAST, source: { chainId: '8453', tokenSymbol: 'USDC' }, amountMismatch: { ...under, currency: 'USDC', canTopUp: true } });
-    expect(p.guidance).toMatch(/exactly the missing amount to the same address, network and token/);
+    const p = await status({ appId: 'merchant_openrouter', orderId: 'pl_01TEST', status: 'payment_unpaid', expiresAt: new Date(Date.now() + 3600_000).toISOString(), source: { chainId: '8453', tokenSymbol: 'USDC' }, amountMismatch: { ...under, currency: 'USDC', canTopUp: true } });
+    expect(p.guidance).toMatch(/exactly the missing amount once to the same address, network and token/);
   });
   it('overpaid, late, held and custody-only states all say do not pay again', async () => {
     const over = { direction: 'overpay', expectedAmount: '5', receivedAmount: '6', excessAmount: '1', currency: 'USDT' };
@@ -339,7 +339,7 @@ describe('money that did not settle the order (2026-12-16)', () => {
   it('an expired order nobody paid still says so', async () => {
     const p = await status({ status: 'payment_expired', expiresAt: PAST, source: btc });
     expect(p.moneyDetected).toBe(false);
-    expect(p.guidance).toContain('Expired unfunded');
+    expect(p.guidance).toBe('Expired, no payment seen. Do not pay this order. If nothing was sent, create a fresh order if needed. If you already sent funds for this order, do NOT pay again; contact hi@rozo.ai with the rozoPaymentId.');
   });
   it('create_deposit_order withholds the address when the reused order already holds money', async () => {
     const { fn } = mockFetch({
@@ -398,13 +398,13 @@ describe('a bounced order is never "awaiting deposit" (2026-12-22)', () => {
         ? new Response(JSON.stringify({ coinbase: { settled: true, status: 'COMPLETED' } }), { status: 200, headers: { 'content-type': 'application/json' } })
         : base.fn(url, init)) as unknown as typeof fetch;
     const p = JSON.parse((await rpc('tools/call', { name: 'payment_status', arguments: { rozoPaymentId: ID } }, fn)).result.content[0].text);
-    expect(p.guidance).toBe('Done: the Coinbase invoice is settled.');
+    expect(p.guidance).toMatch(/^Done: the Coinbase invoice is settled\. If you already sent funds for this order, do NOT pay again/);
   });
   it('an ordinary unpaid order still awaits its deposit', async () => {
     const p = await status();
     expect(p.status).toBe('payment_unpaid');
     expect(p.moneyDetected).toBe(false);
-    expect(p.guidance).toBe('Awaiting deposit. Poll again in about 10 seconds.');
+    expect(p.guidance).toBe('Awaiting deposit. If you already sent it, do not send it again. Poll again in about 10 seconds.');
   });
 });
 
@@ -904,20 +904,21 @@ describe('payment_status: money the order status does not show', () => {
       return JSON.parse((await rpc('tools/call', { name: 'payment_status', arguments: { rozoPaymentId: ID } }, router)).result.content[0].text);
     };
     const DONE = 'Done: the Coinbase invoice is settled.';
+    const SENT = ' If you already sent funds for this order, do NOT pay again; contact hi@rozo.ai with the rozoPaymentId if this does not resolve.';
     for (const over of [{ status: 'payment_unpaid', expiresAt: FUTURE }, { status: 'payment_expired', expiresAt: PAST }]) {
-      expect((await settledStatus({ ...over, source })).guidance).toBe(DONE);
+      expect((await settledStatus({ ...over, source })).guidance).toBe(DONE + SENT);
       const p = await settledStatus({ ...over, source, earlierPayment });
-      expect(p).toMatchObject({ coinbaseSettled: true, moneyDetected: true, guidance: `${DONE} Do NOT pay again.` });
+      expect(p).toMatchObject({ coinbaseSettled: true, moneyDetected: true, guidance: DONE + SENT });
       expect((await settledStatus({ ...over, source, earlierPayment, amountMismatch: short })).guidance).toBe(
-        `${DONE} Nothing more to send, although this order itself received a different amount. Do NOT pay again.`,
+        `${DONE} Nothing more to send, although this order itself received a different amount.${SENT}`,
       );
     }
   });
 
   it('without a detected earlierPayment nothing changes', async () => {
     for (const e of [undefined, null, {}, { detected: false }]) {
-      expect((await status({ status: 'payment_unpaid', expiresAt: FUTURE, source, earlierPayment: e })).guidance).toBe('Awaiting deposit. Poll again in about 10 seconds.');
-      expect((await status({ status: 'payment_expired', expiresAt: PAST, source, earlierPayment: e })).guidance).toBe('Expired unfunded. Nothing was lost; create a fresh order if needed.');
+      expect((await status({ status: 'payment_unpaid', expiresAt: FUTURE, source, earlierPayment: e })).guidance).toBe('Awaiting deposit. If you already sent it, do not send it again. Poll again in about 10 seconds.');
+      expect((await status({ status: 'payment_expired', expiresAt: PAST, source, earlierPayment: e })).guidance).toMatch(/^Expired, no payment seen\. Do not pay this order\. If nothing was sent, create a fresh order if needed\. If you already sent funds/);
     }
   });
 
