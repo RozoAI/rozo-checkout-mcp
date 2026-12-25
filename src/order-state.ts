@@ -8,6 +8,7 @@ function str(v: unknown, max = 200): string | null {
   return typeof v === 'string' && v ? v.slice(0, max) : typeof v === 'number' ? String(v) : null;
 }
 
+/** For orders of other apps only: its loose reading of amounts is kept as it is. Bridge orders use bridgeMoneyDetected. */
 export function moneyDetected(source: any, status: unknown): boolean {
   const received = Number(source?.amountReceived ?? 0);
   return Boolean(
@@ -126,41 +127,76 @@ export function shortGuidance(u: NonNullable<ReturnType<typeof unsettledPayin>>)
   return `The amount received was short: ${u.received} of ${u.expected} ${u.currency ?? ''}. Do NOT send more, do NOT pay again and do not create a new order. ${CONTACT}`;
 }
 
-/** A received amount that is there but is not a plain number. What arrived is then unknown. */
-function unreadableReceived(o: Record<string, any>): boolean {
-  const v = o.source?.amountReceived;
-  return v !== undefined && v !== null && !/^\d+(\.\d+)?$/.test(String(v));
+type Amount = { kind: 'absent' } | { kind: 'value'; n: number } | { kind: 'unreadable' };
+
+/** The one reader of amounts of a bridge order, or of an order that may be one. Nothing is coerced: [0] is not 0. */
+export function readAmount(v: unknown): Amount {
+  if (v === undefined || v === null) return { kind: 'absent' };
+  if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return { kind: 'value', n: v };
+  if (typeof v === 'string' && /^\d+(\.\d+)?$/.test(v)) return { kind: 'value', n: Number(v) };
+  return { kind: 'unreadable' };
 }
+
+/** Every field that says how much arrived. A mismatch without a received amount is unreadable too. */
+function receivedAmounts(o: any): Amount[] {
+  const { source, amountMismatch } = o ?? {};
+  const list = [source?.amountReceived, source?.btc?.receivedSat, source?.btc?.receivedZat, source?.zec?.receivedSat, source?.zec?.receivedZat].map(readAmount);
+  if (amountMismatch !== undefined && amountMismatch !== null) {
+    const m = readAmount(amountMismatch.receivedAmount);
+    list.push(m.kind === 'absent' ? { kind: 'unreadable' } : m);
+  }
+  return list;
+}
+
+const COMPLETED = new Set<unknown>(['payment_payout_completed', 'payment_completed']);
+const CLOSED = new Set<unknown>([...COMPLETED, 'payment_bounced', 'payment_refunded']);
+
+/** It cannot be told what arrived on this open order. Decided before anything else that is not a final state. */
+export function receivedNeedsReview(o: any): boolean {
+  return !CLOSED.has(o?.status) && receivedAmounts(o).some((a) => a.kind === 'unreadable');
+}
+
+export const UNREADABLE_RECEIVED_GUIDANCE = `The amount received for this order could not be read. Do not pay this order, do NOT pay again and do not create a new order. ${CONTACT}`;
+
+/** Statuses that say nothing about money by themselves. */
+const NO_MONEY_BY_STATUS = new Set<unknown>(['payment_unpaid', 'payment_started', 'payment_expired', 'payment_bounced', 'payment_refunded']);
 
 /**
  * Did money arrive for this bridge order? payment_started alone does not tell: the API looks for early or wrong-chain
  * money on unpaid and expired orders only, so a started order can hold money that no field shows.
  */
 export function bridgeMoneyDetected(o: Record<string, any>): boolean {
-  return unreadableReceived(o) || moneyDetected(o.source, o.status === 'payment_started' ? 'payment_unpaid' : o.status);
+  return (
+    Boolean(o.source?.txHash || o.source?.confirmedAt) ||
+    receivedAmounts(o).some((a) => a.kind === 'unreadable' || (a.kind === 'value' && a.n > 0)) ||
+    !NO_MONEY_BY_STATUS.has(o.status)
+  );
+}
+
+/** Time of an expiry, NaN when it is not a readable string. */
+export function parseExpiry(v: unknown): number {
+  return typeof v === 'string' ? Date.parse(v) : NaN;
 }
 
 /** State and advice of an order. Money that arrived is read the same way as in payment_status. */
 export function bridgeState(o: Record<string, any>, nowMs: number): { state: State; guidance: string } {
   const status = o.status;
-  if (status === 'payment_payout_completed' || status === 'payment_completed') return { state: 'completed', guidance: 'Done: the recipient has been paid. Nothing more to send.' };
+  if (COMPLETED.has(status)) return { state: 'completed', guidance: 'Done: the recipient has been paid. Nothing more to send.' };
   if (status === 'payment_bounced') return { state: 'bounced', guidance: BOUNCED_GUIDANCE };
   if (status === 'payment_refunded') return { state: 'refunded', guidance: REFUNDED_GUIDANCE };
+  if (receivedNeedsReview(o)) return { state: 'needs_review', guidance: UNREADABLE_RECEIVED_GUIDANCE };
   if (fundsSeen(o)) return { state: 'processing', guidance: FUNDS_SEEN_GUIDANCE };
   const unsettled = unsettledPayin(o);
   // Never a top-up, also when the API allows one: the deposit address is not validated again here.
   if (unsettled?.kind === 'underpaid') return { state: 'needs_review', guidance: shortGuidance(unsettled) };
   if (unsettled) return { state: 'needs_review', guidance: unsettledGuidance(unsettled) };
-  if (unreadableReceived(o)) {
-    return { state: 'needs_review', guidance: `The amount received for this order could not be read. Do not pay this order and do NOT pay again. ${CONTACT}` };
-  }
   if (status === 'payment_payout_review') {
     return { state: 'needs_review', guidance: `The payment arrived and the payout waits for a check by the ROZO team. The money is safe. Do NOT pay again. ${CONTACT}` };
   }
   if (PROCESSING.has(status)) return { state: 'processing', guidance: 'Payment received; paying the recipient. Do NOT pay again; poll again in about 15 seconds.' };
   if (status === 'payment_unpaid' || status === 'payment_started' || status === 'payment_expired') {
     if (bridgeMoneyDetected(o)) return { state: 'processing', guidance: 'Funds detected. Do NOT pay again; poll again in about 15 seconds.' };
-    const expiresMs = Date.parse(String(o.expiresAt));
+    const expiresMs = parseExpiry(o.expiresAt);
     if (status !== 'payment_expired' && !Number.isFinite(expiresMs)) {
       return { state: 'unknown', guidance: `The expiry of this order could not be read, so do not pay it. If a payment was sent, do NOT pay again. ${CONTACT}` };
     }

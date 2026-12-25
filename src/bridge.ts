@@ -28,7 +28,7 @@ import { canonicalAddress, sameAddress, solanaBytes, type AddressFamily } from '
 import { INTENTS_BASE, UpstreamError, rawRequest, type FetchLike, type RawResponse } from './api';
 import { isBlacklisted } from './blacklist';
 import { withClientIp, type ClientForward } from './client-ip';
-import { BRIDGE_APP_ID, BRIDGE_ORDER_PREFIX, bridgeState, isBridgeOrder } from './order-state';
+import { BRIDGE_APP_ID, BRIDGE_ORDER_PREFIX, bridgeState, isBridgeOrder, parseExpiry } from './order-state';
 import { SUPPORT } from './support';
 
 export { BRIDGE_APP_ID, bridgeState };
@@ -369,7 +369,7 @@ function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: str
   const to = chainOf(p.to);
   const address = str(src.receiverAddress);
   const memoOf = depositMemo(from.family, src);
-  const expiresMs = Date.parse(String(o.expiresAt));
+  const expiresMs = parseExpiry(o.expiresAt);
   // A Solana deposit address may be a program derived one; a Stellar one is shared, so it is useless without its memo.
   const valid = address && (from.family === 'solana' ? solanaBytes(address) : canonicalAddress(from.family, address));
   if (!valid || !Number.isFinite(expiresMs) || memoOf === 'unusable') {
@@ -542,7 +542,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         if (fresh.send !== send) return fail('PRICE_CHANGED', 'The price has changed since this quote. Nothing was created. Quote again and ask the user to confirm the new quote.');
 
         const res = await callOrNull(f, 'POST', `${INTENTS_BASE}/payments`, requestBody(p, orderId));
-        if ((res?.status === 200 || res?.status === 201) && UUID_RE.test(String(res.json?.id)) && res.json.orderId === orderId) {
+        if ((res?.status === 200 || res?.status === 201) && typeof res.json?.id === 'string' && UUID_RE.test(res.json.id) && res.json.orderId === orderId) {
           if (res.status === 201) return orderResult(res.json, p, send, quoteId, false, now());
           // 200 is a snapshot of an order that existed already: it may be paid by now, so only a fresh read decides.
           const current = await readOrder(f, { id: res.json.id }).catch(() => null);

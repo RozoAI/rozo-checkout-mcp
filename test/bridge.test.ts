@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { handleMcp, type Env } from '../src/index';
 import { INTENTS_BASE } from '../src/api';
 import { ADDRESSES, HASHED, blacklistMatcher, isBlacklisted } from '../src/blacklist';
+import { readAmount } from '../src/order-state';
 import { sha256Hex } from '../src/sha256';
 import { canonicalAddress, isOnCurve, isStellarAccount, solanaBytes, toChecksumAddress } from '../src/address';
 import { BRIDGE_APP_ID, BRIDGE_CHAINS, HORIZON_BASE, bridgeState, depositMemo, fromMicros, toMicros } from '../src/bridge';
@@ -839,7 +840,7 @@ describe('bridge_status', () => {
       for (const status of ['payment_unpaid', 'payment_started', 'payment_expired', 'payment_payin_completed']) {
         const { p } = await read({ status, source: { ...NO_PAYIN, amountReceived, txHash: 'tx' } });
         expect([amountReceived, status, p.state]).toEqual([amountReceived, status, 'needs_review']);
-        expect(p.guidance).toMatch(/could not be read\. Do not pay this order and do NOT pay again\. Contact hi@rozo\.ai/);
+        expect(p.guidance).toMatch(/could not be read\. Do not pay this order, do NOT pay again and do not create a new order\. Contact hi@rozo\.ai/);
       }
     }
     for (const amountReceived of ['5.05', '5.050000', 5.05]) expect((await read({ source: { ...NO_PAYIN, amountReceived } })).p.state).toBe('processing');
@@ -984,5 +985,121 @@ describe('payment_status on a bridge order', () => {
         expect(text).not.toMatch(/sending exactly|completes it/);
       }
     }
+  });
+});
+
+describe('received amounts: one strict reader', () => {
+  const FUTURE = () => new Date(Date.now() + 3_600_000).toISOString();
+  const PAST = () => new Date(Date.now() - 1000).toISOString();
+  const REVIEW = 'The amount received for this order could not be read. Do not pay this order, do NOT pay again and do not create a new order. Contact hi@rozo.ai with the rozoPaymentId.';
+  const NONE: unknown[] = [undefined, null, 0, '0', '0.00'];
+  const SOME: unknown[] = ['1.5'];
+  const BAD: unknown[] = ['', ' ', [0], ['1'], {}, true, NaN, -1, '1e3', 'abc'];
+  // JSON has no NaN: over HTTP it is null, so it is checked on the functions only.
+  const sent = (v: unknown) => !Number.isNaN(v);
+  // [name, order fields, state without money, state with money, general text without money]
+  const CONTEXTS: [string, () => Record<string, any>, string, string, RegExp][] = [
+    ['fresh', () => ({ status: 'payment_unpaid', expiresAt: FUTURE() }), 'awaiting_payment', 'processing', /^Awaiting deposit/],
+    ['started', () => ({ status: 'payment_started', expiresAt: FUTURE() }), 'started_unconfirmed', 'processing', /^Funds detected/],
+    ['expired', () => ({ status: 'payment_expired', expiresAt: PAST() }), 'expired', 'processing', /^Expired unfunded/],
+    ['earlierPayment', () => ({ status: 'payment_unpaid', expiresAt: FUTURE(), earlierPayment: { detected: true, chainId: '56', chainName: 'BNB Chain' } }), 'processing', 'processing', /^Funds were already seen/],
+  ];
+  const each = async (check: (v: unknown, c: (typeof CONTEXTS)[number], want: 'none' | 'some' | 'bad') => Promise<void>) => {
+    for (const c of CONTEXTS) for (const [want, values] of [['none', NONE], ['some', SOME], ['bad', BAD]] as const) for (const v of values) await check(v, c, want);
+  };
+  const stateOf = (c: (typeof CONTEXTS)[number], want: 'none' | 'some' | 'bad') => (want === 'bad' ? 'needs_review' : want === 'some' ? c[3] : c[2]);
+  const BODY = { appId: 'rozoAgent', orderId: 'mcp_b_' + 'a'.repeat(40), type: 'exactOut', source: { chainId: 900, tokenSymbol: 'USDT' }, destination: { chainId: 8453, receiverAddress: EVM, amount: '5' } };
+  /** Any order by id, and an invoice that is not settled. */
+  const serving = (o: any) => {
+    const b = backend({ byId: () => ({ status: 200, json: o }) });
+    return (async (url: string, init?: RequestInit) =>
+      url.includes('/invoice-status') ? new Response(JSON.stringify({ coinbase: { settled: false, status: 'ACTIVE' } }), { status: 200 }) : b.fn(url, init)) as unknown as typeof fetch;
+  };
+
+  it('readAmount', () => {
+    for (const v of [undefined, null]) expect(readAmount(v)).toEqual({ kind: 'absent' });
+    for (const [v, n] of [[0, 0], ['0', 0], ['0.00', 0], ['1.5', 1.5], [1.5, 1.5]]) expect(readAmount(v)).toEqual({ kind: 'value', n });
+    for (const v of [...BAD, Infinity, '1\n', '.5', '1.', '+1', '0x1', '1,5', false]) expect([v, readAmount(v)]).toEqual([v, { kind: 'unreadable' }]);
+  });
+
+  it('bridge order: bridgeState, bridge_status and payment_status', async () => {
+    await each(async (v, c, want) => {
+      const [name, fields] = c;
+      const state = stateOf(c, want);
+      const direct = bridgeState({ ...fields(), source: { amountReceived: v } }, Date.now());
+      expect([name, v, direct.state]).toEqual([name, v, state]);
+      if (want === 'bad') expect(direct.guidance).toBe(REVIEW);
+      if (!sent(v)) return;
+      const fn = serving(order(BODY, { ...fields(), source: { amountReceived: v } }));
+      const status = await call('bridge_status', { rozoPaymentId: ORDER_ID }, fn);
+      const general = await call('payment_status', { rozoPaymentId: ORDER_ID }, fn, undefined, {});
+      expect([name, v, status.p.state, general.p.state]).toEqual([name, v, state, state]);
+      expect(general.p.moneyDetected).toBe(want !== 'none' || name === 'earlierPayment');
+      if (want === 'bad') expect([status.p.guidance, general.p.guidance]).toEqual([REVIEW, REVIEW]);
+    });
+  });
+
+  it('bridge order: the replay of bridge_create_order shows instructions only when nothing arrived', async () => {
+    let made: any = null;
+    const b = backend({ create: (c) => ({ status: 201, json: (made = order(c.body)) }), byOrder: () => (made ? { status: 200, json: made } : NOT_FOUND) });
+    const args = await confirmed(b.fn);
+    await call('bridge_create_order', args, b.fn);
+    const unpaid = made;
+    await each(async (v, c, want) => {
+      if (!sent(v)) return;
+      made = { ...unpaid, ...c[1](), source: { ...unpaid.source, amountReceived: v } };
+      const out = await call('bridge_create_order', args, b.fn);
+      const state = stateOf(c, want);
+      expect([c[0], v, out.p.state, out.isError]).toEqual([c[0], v, state, state !== 'awaiting_payment']);
+      if (state === 'awaiting_payment') return expect(out.p.deposit.address).toBe(SOL_OFF_CURVE);
+      expect(out.p.error.code).toBe('ORDER_NOT_PAYABLE');
+      expect(out.text).not.toContain(SOL_OFF_CURVE);
+      if (want === 'bad') expect(out.p.error.message).toContain(REVIEW);
+      // An order that lost its origin gives no instruction either.
+      for (const lost of [{ appId: undefined }, { orderId: null }]) {
+        made = { ...made, ...lost };
+        const unclear = await call('bridge_create_order', args, b.fn);
+        expect(unclear.isError).toBe(true);
+        expect(unclear.text).not.toContain(SOL_OFF_CURVE);
+      }
+    });
+    expect(b.creates()).toHaveLength(1);
+  });
+
+  it('unclear origin: payment_status reviews an unreadable amount, bridge_status refuses the order', async () => {
+    for (const origin of [{ appId: undefined }, { orderId: null }]) {
+      await each(async (v, c, want) => {
+        if (!sent(v)) return;
+        const fn = serving(order(BODY, { ...origin, ...c[1](), source: { amountReceived: v } }));
+        const { p } = await call('payment_status', { rozoPaymentId: ORDER_ID }, fn);
+        const text = want === 'bad' ? /^The amount received for this order could not be read/ : want === 'some' && c[0] !== 'earlierPayment' ? /^Funds detected/ : c[4];
+        expect([c[0], v, p.guidance]).toEqual([c[0], v, expect.stringMatching(text)]);
+        if (want === 'bad') expect(p).toMatchObject({ guidance: REVIEW, moneyDetected: true });
+        expect((await call('bridge_status', { rozoPaymentId: ORDER_ID }, fn)).p.error.code).toBe('NOT_A_BRIDGE_ORDER');
+      });
+    }
+  });
+
+  it('final states win, and a settled invoice too', async () => {
+    for (const [status, state] of [['payment_payout_completed', 'completed'], ['payment_completed', 'completed'], ['payment_bounced', 'bounced'], ['payment_refunded', 'refunded']]) {
+      for (const v of BAD) expect(bridgeState({ status, source: { amountReceived: v } }, 0).state).toBe(state);
+    }
+    const base = serving(order(BODY, { appId: undefined, source: { amountReceived: 'abc' } }));
+    const settled = (async (url: string, init?: RequestInit) =>
+      url.includes('/invoice-status') ? new Response(JSON.stringify({ coinbase: { settled: true, status: 'COMPLETED' } }), { status: 200 }) : base(url, init)) as unknown as typeof fetch;
+    expect((await call('payment_status', { rozoPaymentId: ORDER_ID }, settled)).p.guidance).toBe('Done: the Coinbase invoice is settled.');
+  });
+
+  it('the other received amounts are read the same way', () => {
+    const at = (over: Record<string, unknown>) => bridgeState({ status: 'payment_unpaid', expiresAt: FUTURE(), ...over }, Date.now());
+    for (const v of [undefined, null, ...BAD]) {
+      for (const direction of ['underpay', 'overpay', 'other']) expect(at({ amountMismatch: { direction, expectedAmount: '5.05', receivedAmount: v, canTopUp: true } })).toEqual({ state: 'needs_review', guidance: REVIEW });
+    }
+    for (const v of BAD) {
+      expect(at({ source: { btc: { receivedSat: v } } }).guidance).toBe(REVIEW);
+      expect(at({ source: { zec: { receivedZat: v } } }).guidance).toBe(REVIEW);
+    }
+    // Neither is an expiry read loosely.
+    expect(at({ expiresAt: [FUTURE()] }).state).toBe('unknown');
   });
 });

@@ -31,12 +31,14 @@ import {
   BOUNCED_GUIDANCE,
   FUNDS_SEEN_GUIDANCE,
   REFUNDED_GUIDANCE,
+  UNREADABLE_RECEIVED_GUIDANCE,
   bridgeMoneyDetected,
   bridgeState,
   fundsSeen,
   isBounced,
   moneyDetected,
   orderOrigin,
+  receivedNeedsReview,
   shortGuidance,
   unsettledGuidance,
   unsettledPayin,
@@ -761,7 +763,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const seen = fundsSeen(payment);
         // A refunded order was paid, also when no pay-in is recorded on it.
         const refunded = status === 'payment_refunded';
-        const funded = bounced || refunded || seen || unsettled !== null || (bridge ? bridgeMoneyDetected(payment) : moneyDetected(source, status));
+        const unreadable = origin === 'unclear' && receivedNeedsReview(payment);
+        const funded = unreadable || bounced || refunded || seen || unsettled !== null || (bridge ? bridgeMoneyDetected(payment) : moneyDetected(source, status));
         const settled = router?.coinbase?.settled === true;
         return ok({
           rozoPaymentId: id,
@@ -795,6 +798,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             ? (unsettled
               ? 'Done: the Coinbase invoice is settled. Nothing more to send, although this order itself received a different amount.'
               : 'Done: the Coinbase invoice is settled.') + (seen ? ' Do NOT pay again.' : '')
+            : unreadable
+              ? UNREADABLE_RECEIVED_GUIDANCE
             : seen
               ? FUNDS_SEEN_GUIDANCE
             : bounced

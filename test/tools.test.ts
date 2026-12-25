@@ -960,3 +960,32 @@ describe('payment_status: money the order status does not show', () => {
     }
   });
 });
+
+describe('payment_status of another app: malformed received amounts are read as before', () => {
+  const at = (ms: number) => new Date(Date.now() + ms).toISOString();
+  const AWAITING = 'Awaiting deposit. Poll again in about 10 seconds.';
+  const EXPIRED = 'Expired unfunded. Nothing was lost; create a fresh order if needed.';
+  const FUNDS = 'Funds detected. Do NOT pay again; poll again in about 10 seconds.';
+
+  it('keeps the whole answer', async () => {
+    // [value, counted as money, shown as received]
+    const cases: [unknown, boolean, string | null][] = [
+      [undefined, false, null], [null, false, null], [0, false, '0'], ['0', false, '0'], ['0.00', false, '0.00'], ['1.5', true, '1.5'],
+      ['', false, null], [' ', false, ' '], [[0], false, null], [['1'], true, null], [{}, true, null], [true, true, null], [-1, false, '-1'], ['1e3', true, '1e3'], ['abc', true, 'abc'],
+    ];
+    for (const orderId of ['order-1', null]) {
+      for (const [status, expiresAt, unpaid] of [['payment_unpaid', at(3600_000), AWAITING], ['payment_started', at(3600_000), FUNDS], ['payment_expired', at(-3600_000), EXPIRED]]) {
+        for (const [amountReceived, money, received] of cases) {
+          const payment = { appId: 'merchant_x', orderId, status, expiresAt, source: { chainId: '900', tokenSymbol: 'USDT', amount: '5.12', amountReceived, txHash: null } };
+          const p = JSON.parse((await rpc('tools/call', { name: 'payment_status', arguments: { rozoPaymentId: ID } }, mockFetch({ payment }).fn)).result.content[0].text);
+          const funded = money || status === 'payment_started';
+          expect([amountReceived, p]).toEqual([amountReceived, {
+            rozoPaymentId: ID, status, moneyDetected: funded, coinbaseSettled: false, coinbaseStatus: 'ACTIVE', routerState: null, expiresAt, quoteExpiresAt: null,
+            payin: { chainId: '900', tokenSymbol: 'USDT', expected: '5.12', amountUnit: null, received, txHash: null, confirmedAt: null, senderAddressMasked: null },
+            payout: { txHash: null, confirmedAt: null }, support: p.support, guidance: funded ? FUNDS : unpaid,
+          }]);
+        }
+      }
+    }
+  });
+});
