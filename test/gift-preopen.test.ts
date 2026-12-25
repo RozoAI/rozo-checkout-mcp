@@ -268,10 +268,34 @@ describe('tightened before opening', () => {
     }
   });
 
+  it('a custom amount of a product that is not for sale is refused before a quote', async () => {
+    const quoted = (extra: Record<string, unknown>, face_amount = '30') =>
+      call(ORDERS, 'gift_quote', { ...CUSTOM, face_amount }, (m) => ok(m === 'GET' ? detail({ range: range(), extra }) : quote({ package_id: null, amount_type: 'custom', face: { amount: face_amount, currency: 'USD' } })));
+    const noSource = structuredClone(detail({ range: range() }).purchase_schema);
+    noSource.properties.source['x-allowed-pairs'] = [];
+    for (const [extra, text] of [
+      [{ inventory_status: 'sold_out' }, /it is sold out/], [{ inventory_status: 'unknown' }, /stock is unknown/], [{ purchase_status: 'browse_only' }, /only lists this product/], [{ purchase_schema: noSource }, /no payment source is open/],
+    ] as [Record<string, unknown>, RegExp][]) {
+      // 25 is also the amount of a package.
+      for (const face of ['30', '25']) {
+        const out = await quoted(extra, face);
+        expect(out.payload.error.code).toBe('NOT_FOR_SALE');
+        expect(out.summary).toMatch(text);
+        expect(out.summary).toMatch(/No quote was requested\.$/);
+        expect(out.calls).toHaveLength(1);
+        expect(out.calls[0]).toMatch(/^GET /);
+      }
+    }
+    const out = await quoted({});
+    expect(out.payload.status).toBe('payable');
+    expect(out.calls).toHaveLength(2);
+  });
+
   it('a payable quote whose total is not in USDC cannot be ordered', async () => {
     for (const currency of ['CAD', 'USD', 'USDT', 'usdc']) {
       const out = await call(ORDERS, 'gift_quote', QUOTE, ok(quote({ total: { amount: '30', currency } })));
-      expect(out.payload, currency).toMatchObject({ status: 'not_orderable', reason: 'amount_not_exact', quote_id: null });
+      expect(out.payload, currency).toMatchObject({ status: 'not_orderable', reason: 'total_not_usdc', quote_id: null });
+      expect(out.summary).toMatch(/total is not in USDC, so do NOT ask the user to confirm it/);
       expect(out.summary).not.toMatch(/Payable quote_id/);
     }
     const out = await call(ORDERS, 'gift_quote', QUOTE, ok(quote({ total: { amount: '30', currency: 'USDC' } })));
