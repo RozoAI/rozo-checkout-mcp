@@ -291,8 +291,8 @@ recipient gets an exact amount of USDC on another. They are registered only when
 `EXPOSE_BRIDGE_TOOLS` is `1` or `true`; it is not set in `wrangler.toml`, so `tools/list` does not show them and the
 server instructions do not mention them.
 
-`BRIDGE_MAX_ORDER_USD` is required with that flag: the largest order in USD, as a quoted plain decimal string above 0 and
-at most 10000 (one USDC or USDT counts as one USD). It has no default and is not set in `wrangler.toml`. When it is
+`BRIDGE_MAX_ORDER_USD` is required with that flag: the largest order in USD, as a quoted plain decimal string from
+0.01 to 10000 (one USDC or USDT counts as one USD). It has no default and is not set in `wrangler.toml`. When it is
 missing or invalid, `bridge_supported`, `bridge_quote` and `bridge_create_order` refuse with `BRIDGE_NOT_CONFIGURED`. It
 bounds the amount to send, fee included, and so the amount received too.
 
@@ -301,14 +301,15 @@ bounds the amount to send, fee included, and so the amount received too.
 | `bridge_supported` | none | `GET /payments/supported`, limited to the routes below, plus the amount limits. |
 | `bridge_quote` | `{ destinationChain, destinationAddress, amount, sourceChain, sourceToken, destinationToken? }` | `POST /payments?dryrun=true` (stores nothing): the amount to send, the fee and a `quoteId` valid for 5 minutes. |
 | `bridge_create_order` | the same, plus `{ sendAmount, quoteId }` | `POST /payments`, only after the user confirmed the quote: deposit address, exact amount, memo, expiry, `rozoPaymentId` and pay page. |
-| `bridge_status` | `{ rozoPaymentId }` or `{ quoteId }` | Order state and what to do next. `payment_status` gives the same state and advice for a bridge order, also when the flag is off. |
+| `bridge_status` | `{ rozoPaymentId }` or `{ quoteId }` | Order state and what to do next. `payment_status` gives the same state for a bridge order, also when the flag is off, and the same advice except for an unpaid order (see below). |
 
 - Only the routes in `src/bridge-routes.ts` are quoted or ordered: USDC from Base to Stellar and USDC from Stellar to
   Base. Anything else is refused before any network call: `UNSUPPORTED_SOURCE` for USDT on a chain where it is never
   accepted, `UNSUPPORTED_PAYOUT_TOKEN` for a payout token other than USDC, `UNSUPPORTED_ROUTE` for every other pair. Each
   route needs a verified real payment before the flag is turned on.
-- `bridge_status` reads any bridge order, whatever the route table and the order limit. For an unpaid order that they no
-  longer allow, it says that the order cannot be paid through this server; `payment_status` does not add this.
+- `bridge_status` reads any bridge order, whatever the route table and the order limit. For an unpaid order that they do
+  not allow, it says that the order cannot be paid through this server and must not be paid; for any other unpaid order it
+  says how to see the deposit instruction again. `payment_status` says neither.
 - The recipient gets at least 0.01 USDC per order. No USDT payout.
 - Calls run keyless as the Intents app `rozoAgent`, the same as the chat, with the caller IP forwarded like the Stellar
   wallet tools.

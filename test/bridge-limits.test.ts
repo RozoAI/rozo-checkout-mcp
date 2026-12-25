@@ -96,8 +96,8 @@ function expectNoPayment(out: { isError: boolean; text: string }) {
   for (const secret of [EVM_DEPOSIT, G_DEPOSIT, 'invoice.rozo.ai', '"quoteId"']) expect(out.text).not.toContain(secret);
 }
 
-// Everything that is not a plain decimal string above 0 and at most 10000.
-const BAD_CAPS: unknown[] = [undefined, '', ' ', 'abc', 'NaN', 'Infinity', '-Infinity', '1e3', '0x10', '1,000', '$100', '+5', '-5', '0', '0.000000', '10000.000001', '10001', '999999999999999', '1.0000001', '.5', '5.', 1000, NaN, true, null];
+// Everything that is not a plain decimal string from 0.01 to 10000.
+const BAD_CAPS: unknown[] = [undefined, '', ' ', 'abc', 'NaN', 'Infinity', '-Infinity', '1e3', '0x10', '1,000', '$100', '+5', '-5', '0', '0.000000', '0.000001', '0.009999', '10000.000001', '10001', '999999999999999', '1.0000001', '.5', '5.', 1000, NaN, true, null];
 
 describe('BRIDGE_MAX_ORDER_USD', () => {
   it('is read exactly, in micro units', () => {
@@ -105,7 +105,7 @@ describe('BRIDGE_MAX_ORDER_USD', () => {
     expect(parseOrderCap('1000')).toBe(1_000_000_000n);
     expect(parseOrderCap(' 5.05\n')).toBe(5_050_000n);
     expect(parseOrderCap('10000')).toBe(10_000_000_000n);
-    expect(parseOrderCap('0.000001')).toBe(1n);
+    expect(parseOrderCap('0.01')).toBe(10_000n);
   });
 
   it('missing or invalid: no quote and no order, without any network call', async () => {
@@ -116,7 +116,7 @@ describe('BRIDGE_MAX_ORDER_USD', () => {
       for (const [tool, input] of [['bridge_supported', {}], ['bridge_quote', TO_STELLAR], ['bridge_create_order', args]] as const) {
         const out = await call(tool, input, b.fn, on(cap));
         expect([cap, tool, out.p.error?.code]).toEqual([cap, tool, 'BRIDGE_NOT_CONFIGURED']);
-        expect(out.p.error.message).toMatch(/not configured.*BRIDGE_MAX_ORDER_USD.*created nothing/);
+        expect(out.p.error.message).toMatch(/not configured.*BRIDGE_MAX_ORDER_USD.*new quote is needed once the server is configured.*created nothing/);
         expectNoPayment(out);
       }
       expect(b.calls).toHaveLength(before);
@@ -176,8 +176,8 @@ describe('BRIDGE_MAX_ORDER_USD', () => {
       expectNoPayment(out);
       const status = await call('bridge_status', { quoteId: args.quoteId }, b.fn, on(cap));
       expect(status.p).toMatchObject({ rozoPaymentId: ORDER_ID, state: 'awaiting_payment' });
-      expect(status.p.guidance).toMatch(/If it was already sent, wait.*If it was not sent, this order cannot be paid through this server; do not pay it/);
-      expect(status.p.guidance).toMatch(cap ? /request a new quote/ : /not configured/);
+      expect(status.p.guidance).toMatch(/^No payment seen yet\. This order cannot be paid through this server; do not pay it\. If it was already paid, do not pay again and contact/);
+      expect(status.p.guidance).toMatch(cap ? /If it was not paid, request a new quote/ : /not configured.*a new quote is needed once the server is configured/);
       expect(status.text).not.toContain('bridge_create_order');
       expect(status.text).not.toContain(EVM_DEPOSIT);
       expect(status.text).not.toContain(G_DEPOSIT);
@@ -221,6 +221,55 @@ describe('BRIDGE_MAX_ORDER_USD', () => {
   });
 });
 
+describe('advice for an order that must not be paid', () => {
+  const DEAD = 'This order cannot be paid through this server; do not pay it. If it was already paid, do not pay again and contact hi@rozo.ai with the rozoPaymentId. If it was not paid, request a new quote within the routes and limits of bridge_supported.';
+  const hidden = (text: string) => {
+    for (const s of [EVM_DEPOSIT, G_DEPOSIT, '12345678', 'invoice.rozo.ai']) expect(text).not.toContain(s);
+  };
+
+  it('another chain or token: bridge_create_order and bridge_status give the same instruction', async () => {
+    for (const twist of [(o: any) => (o.source.chainId = '1'), (o: any) => (o.source.tokenSymbol = 'USDT'), (o: any) => (o.destination = { ...o.destination, chainId: '137' })]) {
+      const b = backend(twist);
+      const args = await confirmed(b.fn, TO_STELLAR);
+      const out = await call('bridge_create_order', args, b.fn, on('1000'));
+      expect(out.p).toMatchObject({ error: { code: 'ORDER_MISMATCH', message: `The order does not match what the user confirmed. ${DEAD}` }, rozoPaymentId: ORDER_ID });
+      const status = await call('bridge_status', { rozoPaymentId: ORDER_ID }, b.fn, on('1000'));
+      expect(status.p.guidance).toBe(`No payment seen yet. ${DEAD}`);
+      for (const { text } of [out, status]) hidden(text);
+    }
+  });
+
+  it('a mismatch that bridge_status cannot see: it names the refusal and gives the same instruction', async () => {
+    const b = backend((o) => (o.destination = { ...o.destination, receiverAddress: stellar(8) }));
+    const args = await confirmed(b.fn, TO_STELLAR);
+    expect((await call('bridge_create_order', args, b.fn, on('1000'))).p.error.message).toContain(DEAD);
+    const status = await call('bridge_status', { quoteId: args.quoteId }, b.fn, on('1000'));
+    expect(status.p.guidance).toContain(`unless it answered PRICE_CHANGED or ORDER_MISMATCH for this order: then ${DEAD.replace('This', 'this')}`);
+  });
+
+  it('a mismatched order that may hold money: the advice of its state, never a new quote', async () => {
+    for (const change of [{ status: 'payment_payin_completed' }, { earlierPayment: { detected: true } }, { status: 'payment_bounced' }]) {
+      const b = backend((o) => { o.source.chainId = '1'; Object.assign(o, change); });
+      const args = await confirmed(b.fn, TO_STELLAR);
+      const out = await call('bridge_create_order', args, b.fn, on('1000'));
+      const status = await call('bridge_status', { rozoPaymentId: ORDER_ID }, b.fn, on('1000'));
+      expect(out.p.error).toEqual({ code: 'ORDER_MISMATCH', message: `The order does not match what the user confirmed. Do NOT pay it. ${status.p.guidance}` });
+      expect(out.p.error.message).toMatch(/do not pay again/i);
+      expect(out.text).not.toContain('new quote');
+      hidden(out.text);
+    }
+  });
+
+  it('only the price changed: do not pay, and do not pay again', async () => {
+    const b = backend((o) => Object.assign(o.source, { amount: '5.06', fee: '0.06' }));
+    const out = await call('bridge_create_order', await confirmed(b.fn, TO_STELLAR), b.fn, on('1000'));
+    expect(out.p.error.code).toBe('PRICE_CHANGED');
+    expect(out.p.error.message).toMatch(/Do NOT pay this order\. If it was already paid, do not pay again; check bridge_status with this quoteId\. If it was not paid, .*quote again/);
+    expect(out.text).not.toContain(ORDER_ID);
+    hidden(out.text);
+  });
+});
+
 describe('route table', () => {
   it('is these two routes, with the contracts of BRIDGE_CHAINS', () => {
     const { base, stellar: xlm } = BRIDGE_CHAINS;
@@ -256,7 +305,7 @@ describe('route table', () => {
         expect(b.calls).toHaveLength(before);
         if (!ordered) continue;
         const status = await call('bridge_status', { rozoPaymentId: ORDER_ID }, b.fn, on('1000'));
-        expect(status.p.guidance).toMatch(/cannot be paid through this server; do not pay it; request a new quote/);
+        expect(status.p.guidance).toMatch(/cannot be paid through this server; do not pay it\..*If it was not paid, request a new quote/);
         expect(status.text).not.toContain('bridge_create_order');
       } finally {
         table.splice(0, table.length, ...saved);

@@ -525,7 +525,7 @@ describe('bridge_create_order', () => {
     for (let i = 0; i < 2; i++) {
       const out = await call('bridge_create_order', args, b.fn);
       expect(out.p.error.code).toBe('PRICE_CHANGED');
-      expect(out.p.error.message).toMatch(/price changed.*Do NOT pay it.*unpaid order is left to expire.*Quote again/);
+      expect(out.p.error.message).toMatch(/price changed.*Do NOT pay this order.*already paid, do not pay again.*expires and costs nothing: quote again/);
       expect(out.p.deposit).toBeUndefined();
       expect(Object.keys(out.p).sort()).toEqual(['error', 'quoteId']);
       expect(out.text).not.toContain(ORDER_ID);
@@ -750,7 +750,7 @@ describe('bridge_status', () => {
     const paid = { source: { txHash: 'tx', amountReceived: '5.05' } };
     const short = { direction: 'underpay', expectedAmount: '5.05', receivedAmount: '3', remainingAmount: '2.05', excessAmount: '0', currency: 'USDT', canTopUp: false };
     const cases: [Record<string, unknown>, string, boolean][] = [
-      [{}, 'awaiting_payment', false],
+      [{}, 'awaiting_payment', true],
       [paid, 'processing', true],
       [{ status: 'payment_payin_completed' }, 'processing', true],
       [{ status: 'payment_bridging' }, 'processing', true],
@@ -879,7 +879,7 @@ describe('bridge_status', () => {
 
   it('an awaited order hidden by PRICE_CHANGED is called not payable', async () => {
     const { p } = await read({});
-    expect(p.guidance).toMatch(/answered PRICE_CHANGED for it, this order is not payable: do not pay it, request a new quote\. Otherwise,/);
+    expect(p.guidance).toMatch(/unless it answered PRICE_CHANGED or ORDER_MISMATCH for this order: then this order cannot be paid through this server; do not pay it\./);
   });
 
   it('a refunded order asks to wait for the refund before a replacement', async () => {
