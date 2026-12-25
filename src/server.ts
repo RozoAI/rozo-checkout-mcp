@@ -61,7 +61,7 @@ export const TOOL_CAPABILITIES: Readonly<Record<string, readonly Capability[]>> 
   stellar_wallet_submit_signed: ['create_order'],
 };
 
-export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () => number; agentKey?: AgentKey; forward?: ClientForward; x402?: boolean; agentCheckout?: boolean; acCredential?: AcCredential; gift?: boolean; giftOrders?: boolean; giftCredential?: GiftCredential; bridge?: boolean; bridgeMaxOrderUsd?: unknown }): McpServer {
+export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () => number; agentKey?: AgentKey; forward?: ClientForward; x402?: boolean; agentCheckout?: boolean; acCredential?: AcCredential; gift?: boolean; giftOrders?: boolean; giftStellar?: boolean; giftCredential?: GiftCredential; bridge?: boolean; bridgeMaxOrderUsd?: unknown }): McpServer {
   const x402 = opts.x402 === true;
   const agentCheckout = opts.agentCheckout === true;
   const gift = opts.gift === true;
@@ -82,7 +82,7 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
           : '') +
         (gift
           ? (opts.giftOrders === true
-            ? 'Gift cards (beta): gift_catalog_search -> gift_product_detail (browse amounts here) -> the user chooses -> gift_quote once per confirmed choice (each payable quote reserves a real supplier invoice; never quote speculatively) -> show the payable quote and get the user\'s explicit confirmation -> gift_create_order (one new idempotency_key per confirmation, reused on retries) -> the user pays next_action.payment once -> gift_order_status. Card codes are claimed only by the original buyer on the claim page with their Passkey; no tool reveals them. ' + giftOrderTerms(bridge)
+            ? 'Gift cards (beta): gift_catalog_search -> gift_product_detail (browse amounts here) -> the user chooses -> gift_quote once per confirmed choice (each payable quote reserves a real supplier invoice; never quote speculatively) -> show the payable quote and get the user\'s explicit confirmation -> gift_create_order (one new idempotency_key per confirmation, reused on retries) -> the user pays next_action.payment once -> gift_order_status. Card codes are claimed only by the original buyer on the claim page with their Passkey; no tool reveals them. ' + giftOrderTerms(bridge, opts.giftStellar === true)
             : 'Gift cards (beta, read only): gift_catalog_search -> gift_product_detail (packages and amounts). Buying is not available through this connector; to buy, the user continues on the Rozo website. ') +
             GIFT_CONNECT_HELP
           : '') +
@@ -98,7 +98,7 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
   registerTools(server, { api: makeApi(opts.fetchFn), src: opts.src, now: opts.now, fetchFn: opts.fetchFn });
   if (x402) registerX402Tools(server, { fetchFn: opts.fetchFn, agentKey: opts.agentKey ?? { state: 'missing' } });
   if (agentCheckout) registerAgentCheckoutTools(server, { fetchFn: opts.fetchFn, credential: opts.acCredential ?? { state: 'missing' } });
-  if (gift) registerGiftTools(server, { fetchFn: opts.fetchFn, credential: opts.giftCredential ?? { state: 'missing' }, now: opts.now, orders: opts.giftOrders === true });
+  if (gift) registerGiftTools(server, { fetchFn: opts.fetchFn, credential: opts.giftCredential ?? { state: 'missing' }, now: opts.now, orders: opts.giftOrders === true, stellar: opts.giftStellar === true });
   registerUpiTools(server, { fetchFn: opts.fetchFn, src: opts.src, now: opts.now });
   if (bridge) registerBridgeTools(server, { fetchFn: opts.fetchFn, now: opts.now, forward: opts.forward ?? null, maxOrderUsd: opts.bridgeMaxOrderUsd });
   registerFundingTools(server,{ fetchFn: opts.fetchFn, now: opts.now, forward: opts.forward ?? null });

@@ -231,6 +231,9 @@ The six gift tools use the MPP Router gift purchase API, behind two Worker varia
 
 `wrangler.toml` sets both, so `tools/list` shows all six tools. Changing either variable is a manual, owner-approved deploy.
 
+A third variable, `EXPOSE_GIFT_STELLAR`, is for paying with USDC on Stellar and needs both of the above. It is off by default
+and not set in `wrangler.toml`: Stellar is refused, as said under "Buying".
+
 | Tool | Input | What it does |
 | --- | --- | --- |
 | `gift_catalog_search` | `{ query?, country?, limit?, cursor? }` | Lists catalog products. Most are listed only with `country`. |
@@ -568,7 +571,7 @@ The capabilities are set in `TOOL_CAPABILITIES` in `src/server.ts`; a tool can h
 - `payment_instructions`: the answer can carry what to pay or what to sign.
 
 `flags` says as booleans which optional tool groups are on: `bridge`, `gift_catalog`, `gift_orders` (true only together with
-`gift_catalog`), `x402` and `agent_checkout` (the two Agent Checkout tools, `EXPOSE_AGENT_CHECKOUT_TOOLS`).
+`gift_catalog`), `gift_stellar` (paying gift cards with USDC on Stellar, true only together with `gift_orders`), `x402` and `agent_checkout` (the two Agent Checkout tools, `EXPOSE_AGENT_CHECKOUT_TOOLS`).
 
 ## How to change the order cap
 

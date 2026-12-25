@@ -9,7 +9,7 @@ import { canonicalJson } from '../src/surface';
 import { VERSION } from '../src/version';
 import pkg from '../package.json';
 
-const FLAGS = ['EXPOSE_BRIDGE_TOOLS', 'EXPOSE_GIFT_TOOLS', 'EXPOSE_GIFT_ORDER_TOOLS', 'EXPOSE_X402_TOOLS', 'EXPOSE_AGENT_CHECKOUT_TOOLS'] as const;
+const FLAGS = ['EXPOSE_BRIDGE_TOOLS', 'EXPOSE_GIFT_TOOLS', 'EXPOSE_GIFT_ORDER_TOOLS', 'EXPOSE_GIFT_STELLAR', 'EXPOSE_X402_TOOLS', 'EXPOSE_AGENT_CHECKOUT_TOOLS'] as const;
 const CLASSES = ['read', 'quote', 'create_order', 'payment_instructions'];
 
 /** Every combination of the flags. */
@@ -47,7 +47,7 @@ describe('GET /version', () => {
     expect(Object.keys(body)).toEqual(['name', 'version', 'tools', 'flags']);
     expect(body).toMatchObject({ name: 'rozo-checkout-mcp', version: pkg.version });
     expect(body.tools).toHaveLength(14);
-    expect(body.flags).toEqual({ bridge: false, gift_catalog: false, gift_orders: false, x402: false, agent_checkout: false });
+    expect(body.flags).toEqual({ bridge: false, gift_catalog: false, gift_orders: false, gift_stellar: false, x402: false, agent_checkout: false });
   });
 
   it('under every flag combination: exactly the tools of tools/list, each with a class and the digest of its schema', async () => {
@@ -74,6 +74,8 @@ describe('GET /version', () => {
         gift_catalog: on('EXPOSE_GIFT_TOOLS'),
         // Has no effect without the catalog.
         gift_orders: on('EXPOSE_GIFT_TOOLS') && on('EXPOSE_GIFT_ORDER_TOOLS'),
+        // Has no effect without the order tools.
+        gift_stellar: on('EXPOSE_GIFT_TOOLS') && on('EXPOSE_GIFT_ORDER_TOOLS') && on('EXPOSE_GIFT_STELLAR'),
         x402: on('EXPOSE_X402_TOOLS'),
         agent_checkout: on('EXPOSE_AGENT_CHECKOUT_TOOLS'),
       });

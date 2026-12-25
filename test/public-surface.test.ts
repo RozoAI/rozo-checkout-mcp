@@ -67,7 +67,7 @@ describe('public surface with EXPOSE_BRIDGE_TOOLS off', () => {
           "payment_status": "76c4ddccc6cd1790",
           "supported_coins": "1e2a2f2b9d9fd114",
         },
-        "initialize": "53de6a176fce190e",
+        "initialize": "d8ab8d526301280f",
         "tools": {
           "create_deposit_order": "c970283350f8cdc5",
           "find_crypto_merchant": "ed3ed13b8a827191",

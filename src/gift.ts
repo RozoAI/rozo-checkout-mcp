@@ -4,7 +4,9 @@
  *   and no text names the other tools;
  * - EXPOSE_GIFT_ORDER_TOOLS, only together with the first: gift_quote (each
  *   payable quote reserves a supplier invoice), gift_create_order,
- *   gift_order_status, gift_list_orders.
+ *   gift_order_status, gift_list_orders;
+ * - EXPOSE_GIFT_STELLAR, only together with both: USDC on Stellar as one more
+ *   way to pay (see OFFERED_WITH_STELLAR). Off: Stellar is refused.
  *
  * Contract (rozo-mpprouter gift purchase API v1, https://apiserver.mpprouter.dev):
  *
@@ -12,6 +14,7 @@
  *   GET  /v1/catalog/{product_id}          same
  *   POST /v1/quotes   { product_id, package_id | face_amount, source: { chainId, tokenSymbol } }
  *        face_amount (decimal string) only for products whose detail has a `range`
+ *        source.stellarWallet: true is always sent for USDC on Stellar: a shared G address plus a text memo
  *   POST /v1/orders   { quote_id, payment_method: "wallet", delivery: { channel: "chat" } }
  *        Idempotency-Key: ^[A-Za-z0-9_-]{8,128}$ (required)
  *   GET  /v1/orders, GET /v1/orders/{order_id}
@@ -39,10 +42,12 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 import type { FetchLike } from './api';
 import { SUPPORT } from './support';
-import { canonicalAddress, solanaBytes } from './address';
+import { canonicalAddress, sameAddress, solanaBytes, type AddressFamily } from './address';
 import { CREDENTIAL_RE as AC_CREDENTIAL_RE } from './agent-checkout';
 import { isBlacklisted } from './blacklist';
-import { BRIDGE_CHAINS, isBurnOrToken } from './bridge';
+import { BRIDGE_CHAINS, isBurnOrToken, tokenRef } from './bridge';
+import { sha256Hex } from './sha256';
+import { STELLAR_HUB_SHA256 } from './stellar-hub';
 import { CLIENT_LABEL } from './version';
 
 export const GIFT_ORIGIN = 'https://apiserver.mpprouter.dev';
@@ -63,7 +68,7 @@ const CURSOR_HELP = 'cursor must be the next_cursor of the previous page, unchan
 /** The Router's query characters. */
 const QUERY_RE = /^[\p{L}\p{N} ._'&-]*$/u;
 interface OfferedToken { address: string; decimals: number }
-interface OfferedChain { name: string; family: 'evm' | 'solana'; tokens: Readonly<Record<string, OfferedToken>> }
+interface OfferedChain { name: string; family: AddressFamily; tokens: Readonly<Record<string, OfferedToken>> }
 /** The marker of a coin without a contract. */
 const NATIVE = 'native';
 const stables = (c: { usdc: string; usdt?: string }, decimals: number): Record<string, OfferedToken> => ({
@@ -74,7 +79,7 @@ const stables = (c: { usdc: string; usdt?: string }, decimals: number): Record<s
  * accepted address and its decimals. The one table for both directions: gift_quote accepts only
  * these pairs, and an instruction that matches no row is not shown. The
  * product's purchase_schema says which are open. Listed whole only in the terms
- * (PAYABLE_WITH), never in a schema or a refusal.
+ * (payableWith), never in a schema or a refusal.
  *
  * Contracts: BRIDGE_CHAINS (bridge.ts), the canonical table of this repo. SOL:
  * the Router's gift orders name it "native" (purchase-api.ts solanaDecimals).
@@ -90,12 +95,22 @@ const OFFERED: ReadonlyMap<string, OfferedChain> = new Map<string, OfferedChain>
   ['42161', { name: 'Arbitrum', family: 'evm', tokens: stables(BRIDGE_CHAINS.arbitrum, 6) }],
   ['900', { name: 'Solana', family: 'solana', tokens: { ...stables(BRIDGE_CHAINS.solana, 6), SOL: { address: NATIVE, decimals: 9 } } }],
 ]);
-const offersToken = (chainId: unknown, token: unknown): boolean =>
-  typeof chainId === 'string' && typeof token === 'string' && Object.hasOwn(OFFERED.get(chainId)?.tokens ?? {}, token);
+const STELLAR = BRIDGE_CHAINS.stellar.id;
+/**
+ * OFFERED plus USDC on Stellar (EXPOSE_GIFT_STELLAR), never XLM. The Router has three ways to receive it; only the mode
+ * `stellarWallet: true` is used here: a shared G address and a required text memo of 8 digits (see stellarInstruction).
+ */
+const OFFERED_WITH_STELLAR: ReadonlyMap<string, OfferedChain> = new Map<string, OfferedChain>([
+  ...OFFERED,
+  [STELLAR, { name: BRIDGE_CHAINS.stellar.label, family: 'stellar', tokens: { USDC: { address: BRIDGE_CHAINS.stellar.usdc, decimals: 7 } } }],
+]);
+type Chains = ReadonlyMap<string, OfferedChain>;
+const offersToken = (chains: Chains, chainId: unknown, token: unknown): boolean =>
+  typeof chainId === 'string' && typeof token === 'string' && Object.hasOwn(chains.get(chainId)?.tokens ?? {}, token);
 /**
  * Other sources of the Router, refused by name:
  * - Lightning: an invoice carries its own amount and expiry, which are not decoded here;
- * - Stellar and TON: the instruction does not say whether its address belongs to one order or is shared and needs a memo;
+ * - Stellar (unless EXPOSE_GIFT_STELLAR is on) and TON: the instruction does not say whether its address belongs to one order or is shared and needs a memo;
  * - Zcash: offered by the Router only on a beta request;
  * - TRON, Arc and Celo: no token contract is recorded in this repo to check an instruction against.
  */
@@ -103,9 +118,9 @@ const NOT_OFFERED: ReadonlyMap<string, string> = new Map([
   ['lightning', 'over Lightning'], ['1500', 'on Stellar'], ['1600', 'on TON'], ['9133', 'on Zcash'], ['728126428', 'on TRON'], ['5042', 'on Arc'], ['42220', 'on Celo'],
 ]);
 /** Why a payment source cannot be quoted here, or null when it is in the table. */
-function sourceRefusal(chainId: string, token: string): string | null {
-  if (offersToken(chainId, token)) return null;
-  const chain = OFFERED.get(chainId);
+function sourceRefusal(chains: Chains, chainId: string, token: string): string | null {
+  if (offersToken(chains, chainId, token)) return null;
+  const chain = chains.get(chainId);
   const how = chain ? `with ${token} on ${chain.name}` : NOT_OFFERED.get(chainId.trim().toLowerCase());
   return how ? `Paying gift cards ${how} is not available through this connector yet; choose another supported coin or buy on the Rozo website. Nothing was sent.` : CHAIN_HELP;
 }
@@ -288,14 +303,21 @@ function fail(code: string, message: string, extra: Record<string, unknown> = {}
 }
 
 const orList = (xs: string[]): string => (xs.length > 1 ? `${xs.slice(0, -1).join(', ')} or ${xs.at(-1)}` : xs.join(''));
-/** Every pair of OFFERED in words, chain by chain. */
-const PAYABLE_WITH = [...OFFERED.values()].map((c) => `${orList(Object.keys(c.tokens))} on ${c.name}`).join('; ');
+/** Every pair of the table in words, chain by chain. */
+const payableWith = (chains: Chains): string => [...chains.values()].map((c) => `${orList(Object.keys(c.tokens))} on ${c.name}`).join('; ');
 const CLAIM_BY_BUYER = 'The agent never receives the card code: the buyer claims it on https://gift.rozo.ai with their Passkey.';
 const MANUAL_HANDLING = `A payment that is too low, too high, late or in the wrong asset is handled manually by support (${SUPPORT.email}); this server makes no automatic refund.`;
-/** The public terms of buying, for the server instructions. withBridge: the bridge tools are registered too. */
-export const giftOrderTerms = (withBridge: boolean): string =>
-  `Payable with at most: ${PAYABLE_WITH}; the product's purchase_schema says which are open. Stellar, TON, TRON, Lightning and native ETH, BNB and POL are not offered for gift cards here. ` +
-  (withBridge ? 'A user with USDC on Stellar can first bridge it to their own Base wallet with the bridge tools, and quote the gift card after it has arrived. ' : '') +
+/** What a payer on Stellar has to know. Said only while EXPOSE_GIFT_STELLAR is on. */
+const STELLAR_TERMS =
+  'Paying with USDC on Stellar: the text memo of the payment instruction is required, and a payment without it or with a wrong one may need manual handling. ' +
+  "Pay only from the user's own Stellar account (an address that starts with G), not from a contract wallet (C...) or an exchange. Pay only once; there is no automatic refund. ";
+/** The public terms of buying, for the server instructions. withBridge: the bridge tools are registered too; withStellar: USDC on Stellar is taken too. */
+export const giftOrderTerms = (withBridge: boolean, withStellar: boolean): string =>
+  `Payable with at most: ${payableWith(withStellar ? OFFERED_WITH_STELLAR : OFFERED)}; the product's purchase_schema says which are open. ${withStellar ? 'XLM' : 'Stellar'}, TON, TRON, Lightning and native ETH, BNB and POL are not offered for gift cards here. ` +
+  (withStellar ? STELLAR_TERMS : '') +
+  (!withBridge ? ''
+    : withStellar ? 'A user with USDC on Stellar can pay with it directly, or first bridge it to their own Base wallet with the bridge tools and quote the gift card after it has arrived. '
+    : 'A user with USDC on Stellar can first bridge it to their own Base wallet with the bridge tools, and quote the gift card after it has arrived. ') +
   `Limits apply per buyer and per day. ${MANUAL_HANDLING} ${CLAIM_BY_BUYER} `;
 /** Where the user creates and revokes the buyer credential. */
 const CONNECT_AGENT_URL = 'https://rozo.ai/connect-agent';
@@ -460,8 +482,8 @@ type Kind = 'read' | 'quote' | 'create';
 const unknownText = (kind: Kind): string => (kind === 'create' ? UNKNOWN_CREATE : kind === 'quote' ? UNKNOWN_QUOTE : UNKNOWN_READ);
 
 /** Map a non-2xx Router response to a structured tool error that keeps the server code and fields. */
-function fromResponse(kind: Kind, res: GiftResponse, extra: Record<string, unknown> = {}, help = CREDENTIAL_REQUIRED): ToolResult {
-  const info = errorView(res.json);
+function fromResponse(kind: Kind, res: GiftResponse, extra: Record<string, unknown> = {}, help = CREDENTIAL_REQUIRED, chains: Chains = OFFERED): ToolResult {
+  const info = errorView(res.json, chains);
   const serverCode: string | null = info.error ?? null;
   if (res.status === 404 && !serverCode) return fail('GIFT_NOT_AVAILABLE', NOT_AVAILABLE, { ...extra, httpStatus: 404 });
   const code = serverCode ?? (res.status === 429 ? 'RATE_LIMITED' : null);
@@ -491,7 +513,7 @@ function money(m: any): string {
 
 function chainLabel(id: unknown): string {
   const k = s(id);
-  const chain = OFFERED.get(k);
+  const chain = OFFERED_WITH_STELLAR.get(k);
   return chain ? `${chain.name} (chainId ${k})` : `chainId ${k}`;
 }
 
@@ -546,12 +568,12 @@ const amountsComplete = (x: any): boolean =>
   ['face', 'total', 'service_fee'].every((k) => x[k]) &&
   ['face', 'supplier', 'total', 'service_fee', 'network_fee', 'source_estimate'].every((k) => x[k] === undefined || (typeof x[k].amount === 'string' && typeof x[k].currency === 'string'));
 /** A chain this server offers as a payment source. */
-const sourceChain: Shape = (v) => (typeof v === 'string' && OFFERED.has(v) ? v : undefined);
-const sourceOf = fields({ chainId: sourceChain, tokenSymbol: symbol });
+const sourceChain = (chains: Chains): Shape => (v) => (typeof v === 'string' && chains.has(v) ? v : undefined);
+const sourceOf = (chains: Chains) => fields({ chainId: sourceChain(chains), tokenSymbol: symbol });
 /** A pair of the table or nothing. */
-const pairOf: Shape = (v) => {
-  const p = sourceOf(v);
-  return offersToken(p?.chainId, p?.tokenSymbol) ? p : undefined;
+const pairOf = (chains: Chains): Shape => (v) => {
+  const p = sourceOf(chains)(v);
+  return offersToken(chains, p?.chainId, p?.tokenSymbol) ? p : undefined;
 };
 const rangeOf = fields({ min: face, max: face, step: face, currency: symbol });
 
@@ -575,7 +597,7 @@ function searchView(raw: any, sentCursor: string | undefined): Record<string, an
 }
 const typeWord = oneOf('object', 'string');
 const names = list(match(/^[A-Za-z][A-Za-z_-]{0,63}$/));
-const detailView = fields({
+const detailView = (chains: Chains) => fields({
   ...CATALOG_ITEM,
   packages: list(fields({ package_id: packageId, face_amount: face })),
   range: rangeOf,
@@ -588,17 +610,17 @@ const detailView = fields({
       face_amount: fields({ type: typeWord, 'x-minimum': face, 'x-maximum': face, 'x-step': face, 'x-step-origin': face }),
       source: fields({
         type: typeWord, required: names, additionalProperties: oneOf(false),
-        properties: fields({ chainId: fields({ type: typeWord, enum: list(sourceChain) }), tokenSymbol: fields({ type: typeWord }) }),
-        'x-allowed-pairs': list(pairOf),
+        properties: fields({ chainId: fields({ type: typeWord, enum: list(sourceChain(chains)) }), tokenSymbol: fields({ type: typeWord }) }),
+        'x-allowed-pairs': list(pairOf(chains)),
       }),
     }),
   }),
 });
 /** The detail of the product asked for. undefined (an unreadable answer) when a field the Router always sends is missing or unusable. */
-function requestedProduct(raw: any, id: string): Record<string, any> | undefined {
+function requestedProduct(raw: any, id: string, chains: Chains): Record<string, any> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   if (raw.product_id !== id) throw new ProductMismatch();
-  const d = detailView(raw);
+  const d = detailView(chains)(raw);
   const complete =
     d && itemComplete(d) && Object.keys(d.purchase_schema ?? {}).length > 0 &&
     d.packages?.length === raw.packages?.length && d.packages?.every((p: any) => p.package_id?.trim() && p.face_amount);
@@ -634,11 +656,11 @@ function hasPurchaseDetails(raw: any, d: Record<string, any>): boolean {
     pairs.every((p) => typeof p?.chainId === 'string' && p.chainId !== '' && chains.includes(p.chainId) && symbol(p.tokenSymbol) !== undefined)
   );
 }
-const quoteFields = fields({
+const quoteFields = (chains: Chains) => fields({
   quote_id: orNull(uuid), status: oneOf('payable', 'indicative'), reason: reasonCode, product_id: productId, package_id: orNull(packageId), amount_type: oneOf('custom'),
-  face: amountOf, supplier: amountOf, service_fee: amountOf, network_fee: amountOf, total: amountOf, source: sourceOf, source_estimate: amountOf, expires_at: orNull(time),
+  face: amountOf, supplier: amountOf, service_fee: amountOf, network_fee: amountOf, total: amountOf, source: sourceOf(chains), source_estimate: amountOf, expires_at: orNull(time),
 });
-interface QuoteChoice { product_id: string; package_id?: string; face_amount?: string; source: { chainId: string; tokenSymbol: string } }
+interface QuoteChoice { product_id: string; package_id?: string; face_amount?: string; source: { chainId: string; tokenSymbol: string; stellarWallet?: true } }
 /**
  * Whether a quote is not clearly the answer to this request. Raw values, so an unreadable one counts. product_id,
  * and package_id for a package, must be there; without a source or face the quote is refused as incomplete later.
@@ -647,6 +669,8 @@ function differs(raw: any, asked: QuoteChoice): boolean {
   const other = (v: unknown, want: string) => v !== undefined && v !== want;
   if (raw.product_id !== asked.product_id || other(raw.source?.chainId, asked.source.chainId)) return true;
   if (raw.source?.tokenSymbol !== undefined && String(raw.source.tokenSymbol).toUpperCase() !== asked.source.tokenSymbol.toUpperCase()) return true;
+  // Another way to receive on Stellar (an address of its own, a contract) cannot be paid with what is shown here.
+  if (asked.source.stellarWallet && (raw.source?.stellarWallet !== true || Object.hasOwn(raw.source, 'intent'))) return true;
   if (asked.package_id !== undefined) return raw.package_id !== asked.package_id || raw.amount_type === 'custom';
   // A custom amount equal to a package may come back as that package, so the value decides.
   const amount = raw.face?.amount;
@@ -657,8 +681,8 @@ function differs(raw: any, asked: QuoteChoice): boolean {
  * source or any amount is not exact, or expires_at is missing, invalid or not
  * ahead of nowMs. An answer for another choice than `asked` shows nothing of it.
  */
-function quoteView(raw: unknown, nowMs: number, asked: QuoteChoice): Record<string, any> | undefined {
-  const q = quoteFields(raw);
+function quoteView(raw: unknown, nowMs: number, asked: QuoteChoice, chains: Chains): Record<string, any> | undefined {
+  const q = quoteFields(chains)(raw);
   // Neither payable nor indicative: an unreadable answer, and an invoice may have been reserved.
   if (!q?.status) return undefined;
   if (differs(raw, asked)) return { status: 'not_orderable', reason: 'quote_mismatch', quote_id: null };
@@ -679,10 +703,10 @@ const orderFields = fields({
   fulfillment_status: oneOf('pending', 'processing', 'ready_to_claim', 'completed', 'review_required'),
   case_reason: match(/^[A-Z]+(?:_[A-Z]+)*(?::(?:HTTP_\d{1,3}|[A-Z]+(?:_[A-Z]+)*))?$/), created_at: time, updated_at: time,
 });
-const allowedSources = (v: unknown): Record<string, unknown> | undefined => {
+const allowedSources = (v: unknown, chains: Chains): Record<string, unknown> | undefined => {
   // UNSUPPORTED_SOURCE: a map of chainId -> token symbols.
   if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
-  const kept = Object.entries(v).filter(([, x]) => Array.isArray(x)).map(([k, x]) => [k, (x as unknown[]).filter((t) => offersToken(k, t))] as const).filter(([, x]) => x.length);
+  const kept = Object.entries(v).filter(([, x]) => Array.isArray(x)).map(([k, x]) => [k, (x as unknown[]).filter((t) => offersToken(chains, k, t))] as const).filter(([, x]) => x.length);
   return kept.length ? Object.fromEntries(kept) : undefined;
 };
 const allowedInputs = fields({ product_id: list(productId), package_id: list(packageId), face_amount: list(face), range: rangeOf });
@@ -695,9 +719,9 @@ const NO_ORDERS =
   'No gift card orders are listed. This alone does not show that a new order is safe: after a gift_create_order with an unknown outcome, repeat that same call with the same quote_id and idempotency_key.';
 const ERROR_CODES = [...Object.keys(ERROR_MESSAGES), 'DELEGATION_LIMIT_REACHED', 'JSON_REQUIRED', 'BODY_TOO_LARGE', 'HTTPS_REQUIRED'];
 const errorFields = fields({ error: oneOf(...ERROR_CODES), reason: reasonCode, fields: names });
-function errorView(json: any): Record<string, any> {
+function errorView(json: any, chains: Chains): Record<string, any> {
   const out = errorFields(json) ?? {};
-  const allowed = out.error === 'UNSUPPORTED_SOURCE' ? allowedSources(json.allowed) : allowedInputs(json?.allowed);
+  const allowed = out.error === 'UNSUPPORTED_SOURCE' ? allowedSources(json.allowed, chains) : allowedInputs(json?.allowed);
   if (allowed && Object.keys(allowed).length) out.allowed = allowed;
   return out;
 }
@@ -719,14 +743,14 @@ const WRAPPED_SOL = 'So11111111111111111111111111111111111111112';
  * not a burn address or a token contract, of this chain or another one: money sent there is lost.
  */
 const validDestination = (family: OfferedChain['family'], a: string): boolean =>
-  !isBurnOrToken(family, a) && a !== WRAPPED_SOL && (family === 'evm' ? canonicalAddress('evm', a) !== null : solanaBytes(a) !== null);
-/** The table row of an instruction, or null. EVM addresses without letter case; a native coin only with the Router's marker "native". */
+  !isBurnOrToken(family, a) && a !== WRAPPED_SOL && (family === 'solana' ? solanaBytes(a) : canonicalAddress(family, a)) !== null;
+/** The table row of an instruction, or null. EVM addresses without letter case; on Stellar the issuer, also written "USDC:<issuer>"; a native coin only with the Router's marker "native". */
 function tokenRow(chain: OfferedChain, p: any): OfferedToken | null {
   if (!Object.hasOwn(chain.tokens, p.tokenSymbol)) return null;
   const row = chain.tokens[p.tokenSymbol]!;
   const same =
-    chain.family === 'evm' ? p.tokenAddress.toLowerCase() === row.address.toLowerCase()
-    : p.tokenAddress === row.address;
+    sameAddress(chain.family, p.tokenAddress, row.address) ||
+    (chain.family === 'stellar' && p.tokenAddress === tokenRef(BRIDGE_CHAINS.stellar, row.address, p.tokenSymbol));
   return same ? row : null;
 }
 
@@ -747,25 +771,37 @@ const PAY_MAX_EXTRA_FLAT = 10n;
  * Whether the amount to send can belong to the order. The Router prices a stablecoin 1:1 and adds the network and
  * bridge fee on the paying side, so the amount is the order total or somewhat more, up to
  * PAY_MAX_EXTRA_PERCENT and min(PAY_MAX_EXTRA_FLAT, total) on top. SOL has no stated price to compare with; the user confirms that amount.
+ * On Stellar it has to be exactly the total, the only amount the user has confirmed: the quote names no other amount to send.
  */
-function amountFitsTotal(row: OfferedToken, amount: unknown, total: any): boolean {
+function amountFitsTotal(family: AddressFamily, row: OfferedToken, amount: unknown, total: any): boolean {
   if (row.address === NATIVE) return true;
   const send = atto(amount), settles = total?.currency === 'USDC' ? atto(total.amount) : null;
   if (send === null || settles === null) return false;
+  if (family === 'stellar') return send === settles;
   const flat = PAY_MAX_EXTRA_FLAT * 10n ** 18n;
   return send >= settles && send <= settles + (settles * PAY_MAX_EXTRA_PERCENT) / 100n + (settles < flat ? settles : flat);
 }
 
+const STELLAR_MEMO_RE = /^[0-9]{8}$/;
+/**
+ * Whether an instruction is the one Stellar mode offered here: marked stellarWallet, the memo a string of 8 digits (never
+ * a number, which would lose leading zeros) and the address exactly the known shared one. The whole address is
+ * compared: there are fake ones with the same last characters.
+ */
+const stellarInstruction = (p: any): boolean =>
+  p.stellarWallet === true && typeof p.memo === 'string' && STELLAR_MEMO_RE.test(p.memo) && sha256Hex(p.receiverAddress) === STELLAR_HUB_SHA256;
+
 /** The validated payment instruction, or why it is not shown: some part is missing, unknown, not exact or not payable. */
-function paymentOf(na: any, total: unknown): { payment: Record<string, unknown> } | { reason: string } {
+function paymentOf(na: any, total: unknown, chains: Chains): { payment: Record<string, unknown> } | { reason: string } {
   const invalid = { reason: 'instruction_invalid' };
   const p = na?.payment;
   if (!p || typeof p !== 'object' || Array.isArray(p) || time(na.pay_by) === undefined) return invalid;
-  if (Object.keys(p).some((k) => !PAYMENT_KEYS.has(k))) return invalid;
+  const stellar = p.chainId === STELLAR;
+  if (Object.keys(p).some((k) => !PAYMENT_KEYS.has(k) && !(stellar && k === 'stellarWallet'))) return invalid;
   // A JSON number may already have lost digits in parsing, so only a decimal string is an exact amount.
   if (decimal(p.amount) === undefined || !/[1-9]/.test(p.amount)) return invalid;
   if (symbol(p.tokenSymbol) === undefined) return invalid;
-  const chain = OFFERED.get(p.chainId);
+  const chain = chains.get(p.chainId);
   if (!chain) return invalid;
   if (exact(p.rozoPaymentId) === null || exact(p.receiverAddress) === null) return invalid;
   // The Router always sends tokenAddress ("native" for SOL). An empty one matches no row: see tokenRow.
@@ -775,22 +811,23 @@ function paymentOf(na: any, total: unknown): { payment: Record<string, unknown> 
   if (Object.hasOwn(p, 'decimals') && count(p.decimals) === undefined) return invalid;
   if (isBlacklisted(p.receiverAddress)) return { reason: 'blocked_destination' };
   if (!validDestination(chain.family, p.receiverAddress)) return { reason: 'bad_destination' };
+  if (stellar && !stellarInstruction(p)) return invalid;
   const row = tokenRow(chain, p);
   if (!row) return { reason: 'token_not_recognised' };
   // The Router sends decimals only for some tokens; the row's value is the one that counts.
   if (Object.hasOwn(p, 'decimals') && p.decimals !== row.decimals) return { reason: 'decimals_mismatch' };
   // More decimals than the token has, trailing zeros included: not an amount of this token.
   if ((p.amount.split('.')[1] ?? '').length > row.decimals) return { reason: 'amount_precision' };
-  if (!amountFitsTotal(row, p.amount, total)) return { reason: 'amount_unexpected' };
-  return { payment: { ...p } };
+  if (!amountFitsTotal(chain.family, row, p.amount, total)) return { reason: 'amount_unexpected' };
+  return { payment: { ...p, ...(stellar ? { memoType: 'text' } : {}) } };
 }
 
 /**
  * Chains whose deposit address can be shared, so that only a memo (Stellar) or
  * comment (TON) tells the payment apart. The Router also gives some orders
  * their own address and then sends no memo, but its instruction does not say
- * which case it is, so one without a memo is not shown. Neither chain is
- * offered today, so this applies once one of them is in OFFERED.
+ * which case it is, so one without a memo is not shown. TON is not offered,
+ * Stellar only with EXPOSE_GIFT_STELLAR.
  */
 const MEMO_CHAINS: ReadonlySet<string> = new Set(['1500', '1600']);
 const memoMissing = (p: any): boolean => MEMO_CHAINS.has(String(p?.chainId)) && (p.memo === undefined || p.memo === null || p.memo === '');
@@ -811,7 +848,7 @@ const PAY_MARGIN_MS = 2 * 60_000;
 /**
  * next_action as shown to the agent. The only place a payment instruction can
  * pass: the order has an id and awaits payment, none was detected, pay_by is
- * more than PAY_MARGIN_MS ahead of nowMs, its chain and token are in OFFERED, and every field is valid.
+ * more than PAY_MARGIN_MS ahead of nowMs, its chain and token are in `chains`, and every field is valid.
  * Otherwise a `pay` action becomes { type: "do_not_pay", reason } with no
  * payable field, in the structured result as well as in the summary.
  *
@@ -819,7 +856,7 @@ const PAY_MARGIN_MS = 2 * 60_000;
  * differs, there is no instruction either. For a stored order (a list, a repeated create) see storedOrderView, which
  * never lets a `pay` through.
  */
-function nextActionView(o: any, nowMs: number, confirmed: Confirmed | null): Record<string, unknown> | undefined {
+function nextActionView(o: any, nowMs: number, confirmed: Confirmed | null, chains: Chains): Record<string, unknown> | undefined {
   const na = o.next_action;
   if (na?.type === 'pay') {
     const chainId = na.payment?.chainId;
@@ -828,14 +865,14 @@ function nextActionView(o: any, nowMs: number, confirmed: Confirmed | null): Rec
       notPayable(o) ??
       (time(na.pay_by) !== undefined && Date.parse(na.pay_by) <= nowMs ? 'expired'
       : time(na.pay_by) !== undefined && Date.parse(na.pay_by) <= nowMs + PAY_MARGIN_MS ? 'window_closing'
-      : typeof chainId === 'string' && !OFFERED.has(chainId) ? 'chain_not_offered_here'
+      : typeof chainId === 'string' && !chains.has(chainId) ? 'chain_not_offered_here'
       : memoMissing(na.payment) ? 'memo_missing'
       : amountsComplete(orderFields(o)) ? null
       : 'instruction_invalid');
     // The text of this reason lets the user pay elsewhere, so an order that is not the confirmed one says that instead.
     const other = reason === 'chain_not_offered_here' && confirmed ? confirmationReason(orderFields(o), o, confirmed) : null;
     if (other) return { type: 'do_not_pay', reason: other };
-    const checked = reason ? { reason } : paymentOf(na, o.total);
+    const checked = reason ? { reason } : paymentOf(na, o.total, chains);
     if (!('payment' in checked)) return { type: 'do_not_pay', reason: checked.reason };
     if (!confirmed) return { type: 'do_not_pay', reason: 'confirmation_missing', pass: [...CONFIRMED_ARGS] };
     const differs = confirmationReason(orderFields(o), o, confirmed);
@@ -852,10 +889,10 @@ function nextActionView(o: any, nowMs: number, confirmed: Confirmed | null): Rec
 /** An order that will ask for a payment later: the Router still prepares its instruction. */
 const notOpenYet = (o: any): boolean => o.next_action?.type === 'wait' && o.payment_status === 'awaiting_funds' && o.payment_detected !== true;
 /** An order the Router answered for just now: a new one (201), or one read by its id. */
-function orderView(raw: unknown, nowMs: number, confirmed: Confirmed | null): Record<string, any> | undefined {
+function orderView(raw: unknown, nowMs: number, confirmed: Confirmed | null, chains: Chains): Record<string, any> | undefined {
   const out = orderFields(raw);
   if (!out) return undefined;
-  const next = nextActionView(raw, nowMs, confirmed);
+  const next = nextActionView(raw, nowMs, confirmed, chains);
   // Not open for payment yet: the product and total can be compared already, the source once there is an instruction.
   const differs = confirmed && notOpenYet({ ...out, next_action: next }) ? confirmationReason(out, raw, confirmed) : null;
   if (differs) return { ...out, next_action: { type: 'do_not_pay', reason: differs } };
@@ -870,8 +907,8 @@ const STATE_REASONS: ReadonlySet<unknown> = new Set(['expired', 'window_closing'
  * ready to claim, because it may have been claimed since. What a stored order says about a payment that was seen, a
  * review or a finished order stays as it is.
  */
-function storedOrderView(raw: unknown, nowMs: number): Record<string, any> | undefined {
-  const o = orderView(raw, nowMs, null);
+function storedOrderView(raw: unknown, nowMs: number, chains: Chains): Record<string, any> | undefined {
+  const o = orderView(raw, nowMs, null, chains);
   if (!o) return undefined;
   const seen = o.payment_status === 'received' || o.payment_status === 'review_required' || o.payment_detected === true || Object.hasOwn(o, 'paid');
   if (o.payment_status !== 'received' && o.payment_status !== 'review_required') o.payment_status = 'not_refreshed';
@@ -884,15 +921,15 @@ function storedOrderView(raw: unknown, nowMs: number): Record<string, any> | und
   return keep ? o : { ...o, next_action: { type: 'read_order_status' } };
 }
 /** One order fetched by its id: an answer for any other order, or without an id, is refused as a whole. */
-function requestedOrder(raw: unknown, id: string, nowMs: number, confirmed: Confirmed | null): Record<string, any> | undefined {
-  const o = orderView(raw, nowMs, confirmed);
+function requestedOrder(raw: unknown, id: string, nowMs: number, confirmed: Confirmed | null, chains: Chains): Record<string, any> | undefined {
+  const o = orderView(raw, nowMs, confirmed, chains);
   if (o && o.order_id?.toLowerCase() !== id.toLowerCase()) throw new OrderMismatch();
   return o;
 }
 /** undefined (an unreadable answer) without a list or with an entry that has no order id, which the Router always sends: never "no orders", which could lead to a second purchase. */
-function ordersView(raw: any, nowMs: number): Record<string, any> | undefined {
+function ordersView(raw: any, nowMs: number, chains: Chains): Record<string, any> | undefined {
   if (!Array.isArray(raw?.orders)) return undefined;
-  const orders = raw.orders.map((o: unknown) => storedOrderView(o, nowMs));
+  const orders = raw.orders.map((o: unknown) => storedOrderView(o, nowMs, chains));
   return orders.some((o: any) => !o?.order_id) ? undefined : { orders };
 }
 /** What the user confirmed: the values of the payable quote, repeated in gift_create_order and gift_order_status. */
@@ -972,10 +1009,11 @@ function nextActionText(na: any): string {
     const p = na.payment;
     return (
       `Next: pay exactly ${p.amount} ${p.tokenSymbol} on ${chainLabel(p.chainId)} (token ${p.tokenAddress}) ` +
-      `to ${p.receiverAddress}${p.memo !== undefined ? ` with memo ${p.memo}` : ''} by ${na.pay_by}, once, from the user's own wallet. ` +
+      `to ${p.receiverAddress}${p.memo !== undefined ? ` with ${p.memoType === 'text' ? 'the text ' : ''}memo ${p.memo}` : ''} by ${na.pay_by}, once, from the user's own wallet. ` +
       `${p.amount} ${p.tokenSymbol} is the full amount to send (fees included; total above is only what the order settles): get the user's confirmation of this amount before they pay. ` +
       'Use only this server-returned instruction. The payment must be confirmed on the network before that time, so send it well ahead. ' +
-      `If it was already sent, do NOT pay again: it can take a few minutes to show here.${p.tokenAddress === NATIVE ? ' This coin has no fixed price: if the amount is clearly more than the estimate of the quote, do not pay and ask the user.' : ''}`
+      `If it was already sent, do NOT pay again: it can take a few minutes to show here.${p.tokenAddress === NATIVE ? ' This coin has no fixed price: if the amount is clearly more than the estimate of the quote, do not pay and ask the user.' : ''}` +
+      (p.chainId === STELLAR ? ` ${STELLAR_TERMS}Copy the memo exactly, with its leading zeros.` : '')
     );
   }
   if (type === 'read_order_status') {
@@ -1102,7 +1140,9 @@ function summarizeQuote(q: any): string {
     return (
       `${base} Payable quote_id ${s(q?.quote_id)}, expires at ${s(q?.expires_at)}. ` +
       'Show these amounts and every fee to the user and get explicit confirmation before calling gift_create_order. ' +
-      'total is not the amount to send: the exact source amount (with network and bridge fee) appears in next_action.payment.amount after the order is created; show it to the user before they pay.'
+      (q.source.chainId === STELLAR
+        ? `total is also the exact amount to send: an order that asks for any other amount is not shown for payment. ${STELLAR_TERMS.trimEnd()}`
+        : 'total is not the amount to send: the exact source amount (with network and bridge fee) appears in next_action.payment.amount after the order is created; show it to the user before they pay.')
     );
   }
   const next =
@@ -1195,11 +1235,15 @@ export interface GiftContext {
   now?: () => number;
   /** Also register the quote and order tools (EXPOSE_GIFT_ORDER_TOOLS). */
   orders?: boolean;
+  /** Also take USDC on Stellar (EXPOSE_GIFT_STELLAR). Has no effect without `orders`. */
+  stellar?: boolean;
 }
 
 export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
   const now = ctx.now ?? (() => Date.now());
   const orders = ctx.orders === true;
+  const stellar = orders && ctx.stellar === true;
+  const chains = stellar ? OFFERED_WITH_STELLAR : OFFERED;
   /** Said by the catalog tools when nothing can be bought here. */
   const BUY_ON_WEBSITE = 'Buying is not available through this connector; to buy, the user can continue on the Rozo website.';
   /** Said by both catalog tools: what the two status fields mean. */
@@ -1228,7 +1272,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       const res = await giftCall(ctx.fetchFn, method, path, cred, body);
       if (res.status < 200 || res.status >= 300) {
         const help = orders ? CREDENTIAL_REQUIRED : CATALOG_CREDENTIAL_REQUIRED;
-        const out = fromResponse(kind, res, {}, help);
+        const out = fromResponse(kind, res, {}, help, chains);
         if (!cred && res.status === 401) {
           return fail('GIFT_CREDENTIAL_REQUIRED', 'The gift catalog is not public right now. ' + help, { httpStatus: 401 });
         }
@@ -1303,7 +1347,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       const id = product_id.trim();
       if (!PRODUCT_RE.test(id)) return fail('BAD_VALUE', PRODUCT_ID_HELP);
       return read(`/v1/catalog/${encodeURIComponent(id)}`, gate.cred, (raw) => {
-        const d = requestedProduct(raw, id);
+        const d = requestedProduct(raw, id, chains);
         if (d && !hasPurchaseDetails(raw, d)) throw new ProductIncomplete();
         return d;
       }, (j, raw) => {
@@ -1324,6 +1368,22 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
 
   if (!orders) return;
 
+  /**
+   * A new order on Stellar as the Router has it on record. The address is shared, so the memo decides whose payment it is:
+   * it is shown only from a read of this very order. When that read fails, the order is returned without an instruction.
+   */
+  async function readBack(created: Record<string, any>, quoteId: string, cred: string, confirmed: Confirmed): Promise<Record<string, any>> {
+    try {
+      const res = await giftCall(ctx.fetchFn, 'GET', `/v1/orders/${encodeURIComponent(created.order_id.toLowerCase())}`, cred);
+      const sameQuote = !Object.hasOwn(res.json ?? {}, 'quote_id') || res.json.quote_id === quoteId;
+      const order = res.status === 200 && sameQuote ? requestedOrder(res.json, created.order_id, now(), confirmed, chains) : undefined;
+      if (order) return order;
+    } catch {
+      // The order exists, so this is not an unknown outcome.
+    }
+    return { ...created, next_action: { type: 'read_order_status' } };
+  }
+
   tool(
     'gift_quote',
     {
@@ -1332,7 +1392,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'Price one package, or one custom face_amount, for one payment source (chainId and tokenSymbol, see the product purchase_schema). Needs the buyer credential on the MCP connection. ' +
         'Each payable quote reserves a real supplier invoice and counts toward daily limits: request exactly one quote, only after the user has chosen the product, amount and payment source. ' +
         'Never quote speculatively or to compare prices; browse with gift_product_detail. ' +
-        `Payable with at most: ${PAYABLE_WITH}. ` +
+        `Payable with at most: ${payableWith(chains)}. ${stellar ? STELLAR_TERMS : ''}` +
         'status "payable" returns a quote_id that can be ordered before expires_at, after the user confirms the amounts. ' +
         'status "indicative" is a price estimate only and cannot be ordered. Nothing is paid by this call.',
       inputSchema: ORDER_SHAPES.gift_quote,
@@ -1347,7 +1407,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if ((package_id === undefined) === (face_amount === undefined)) return fail('BAD_VALUE', INPUT_REASONS.send_exactly_one!);
       const pkg = package_id?.trim();
       const token = tokenSymbol.toUpperCase();
-      const refusal = sourceRefusal(String(chainId), token);
+      const refusal = sourceRefusal(chains, String(chainId), token);
       if (refusal) return fail('BAD_VALUE', refusal);
       if (pkg !== undefined && /[\p{Cc}\p{Cf}]/u.test(pkg)) return fail('BAD_VALUE', 'package_id must be exactly as returned by gift_product_detail.');
       if (pkg === '') return fail('BAD_VALUE', 'package_id must not be empty; use a package_id from gift_product_detail.');
@@ -1358,7 +1418,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         let badOrigin = false, blocked: string | null = null;
         const detail = await read(`/v1/catalog/${encodeURIComponent(id)}`, cred, (raw) => {
           badOrigin = originUnreadable(raw);
-          const d = requestedProduct(raw, id);
+          const d = requestedProduct(raw, id, chains);
           // The same check as gift_product_detail: what it refuses to show is not quoted either.
           if (d && !hasPurchaseDetails(raw, d)) throw new ProductIncomplete();
           blocked = d ? notForSale(d, raw) : null;
@@ -1370,8 +1430,8 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         // What gift_product_detail says not to offer is not quoted either.
         if (blocked) return fail('NOT_FOR_SALE', `${blocked} No quote was requested.`);
       }
-      const body: QuoteChoice = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId), tokenSymbol: token } };
-      return read('/v1/quotes', cred, (raw) => quoteView(raw, now(), body), summarizeQuote, 'POST', body);
+      const body: QuoteChoice = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId), tokenSymbol: token, ...(String(chainId) === STELLAR ? { stellarWallet: true as const } : {}) } };
+      return read('/v1/quotes', cred, (raw) => quoteView(raw, now(), body, chains), summarizeQuote, 'POST', body);
     },
   );
 
@@ -1386,7 +1446,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'never retry with a different key. product_id, total, chainId and tokenSymbol repeat what the user confirmed; an order that differs is not shown for payment. ' +
         'If the outcome is unknown, do not pay and do not start another purchase: repeat this same call or check gift_list_orders. The result holds the payment instruction (next_action.payment); a next_action of type do_not_pay means the order must not be paid. If it is still wait, the instruction comes later from gift_order_status, called with the same product_id, total, chainId and tokenSymbol. The user pays it once from their own wallet. ' +
         'The card code is never returned here; when ready, only the original buyer claims it on the owner claim page with their Passkey. ' +
-        MANUAL_HANDLING,
+        (stellar ? STELLAR_TERMS : '') + MANUAL_HANDLING,
       inputSchema: ORDER_SHAPES.gift_create_order,
       annotations: { title: 'Order a gift card', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -1408,19 +1468,20 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       const confirmed = confirmedOf({ product_id, total, chainId, tokenSymbol })!;
       if (!PRODUCT_RE.test(confirmed.product_id)) return fail('BAD_VALUE', PRODUCT_ID_HELP);
       if (atto(confirmed.total) === null) return fail('BAD_VALUE', 'total must be total.amount of the payable quote, a plain decimal such as "30.5".');
-      const refusal = sourceRefusal(confirmed.chainId, confirmed.tokenSymbol);
+      const refusal = sourceRefusal(chains, confirmed.chainId, confirmed.tokenSymbol);
       if (refusal) return fail('BAD_VALUE', refusal);
       const keyInfo = { idempotency_key };
       try {
         const res = await giftCall(ctx.fetchFn, 'POST', '/v1/orders', cred, { quote_id: qid, payment_method: 'wallet', delivery: { channel: 'chat' } }, {
           'idempotency-key': idempotency_key,
         });
-        if (res.status < 200 || res.status >= 300) return fromResponse('create', res, keyInfo);
+        if (res.status < 200 || res.status >= 300) return fromResponse('create', res, keyInfo, CREDENTIAL_REQUIRED, chains);
         // The documented order has no quote_id. If the Router sends one, it has to be the one ordered here.
         if (res.json && typeof res.json === 'object' && Object.hasOwn(res.json, 'quote_id') && res.json.quote_id !== qid) return fail('ORDER_MISMATCH', ORDER_MISMATCH, keyInfo);
         // Only 201 is a new order; anything else returns the stored one.
-        const payload = res.status === 201 ? orderView(res.json, now(), confirmed) : storedOrderView(res.json, now());
+        let payload = res.status === 201 ? orderView(res.json, now(), confirmed, chains) : storedOrderView(res.json, now(), chains);
         if (!payload?.order_id) return fail('OUTCOME_UNKNOWN', UNKNOWN_CREATE, { ...keyInfo, httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
+        if (confirmed.chainId === STELLAR && payload.next_action?.type === 'pay') payload = await readBack(payload, qid, cred, confirmed);
         const differs = payload.next_action?.type !== 'do_not_pay' ? confirmationReason(payload, res.json, confirmed) : null;
         if (differs) payload.next_action = { type: 'do_not_pay', reason: differs };
         const replay = res.status !== 201 ? `${payload.next_action?.type === 'read_order_status' ? '' : STORED_ORDER} (existing order for this quote; not a new purchase)` : '';
@@ -1447,7 +1508,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (typeof cred !== 'string') return cred;
       const id = order_id.trim();
       if (!UUID_RE.test(id)) return fail('BAD_VALUE', 'order_id must be a UUID.');
-      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, (raw) => requestedOrder(raw, id, now(), confirmedOf({ product_id, total, chainId, tokenSymbol })), summarizeOrder);
+      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, (raw) => requestedOrder(raw, id, now(), confirmedOf({ product_id, total, chainId, tokenSymbol }), chains), summarizeOrder);
     },
   );
 
@@ -1462,7 +1523,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     async () => {
       const cred = requiredCred();
       if (typeof cred !== 'string') return cred;
-      return read('/v1/orders', cred, (raw) => ordersView(raw, now()), (j) => {
+      return read('/v1/orders', cred, (raw) => ordersView(raw, now(), chains), (j) => {
         const orders: any[] = j.orders;
         return orders.length ? `${orders.length} order(s)${orders.length >= LIST_MAX ? ' (the newest); there may be older orders' : ''}. ${STORED_LIST} ${orders.map((o: any) => summarizeOrder(o)).join(' | ')}` : NO_ORDERS;
       });
