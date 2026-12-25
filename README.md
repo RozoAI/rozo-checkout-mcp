@@ -187,22 +187,22 @@ and the server instructions do not mention them. The Router API has its own swit
 | `gift_order_status` | `{ order_id }` | `GET /v1/orders/{order_id}`: the four separate stages `payment_status`, `payout`, `supplier_settlement`, `fulfillment_status`, and `next_action`. |
 | `gift_list_orders` | none | `GET /v1/orders`: this buyer's orders, newest first (at most 20). |
 
-- Results carry the Router's fields unchanged as structured JSON (`structuredContent`, also as JSON text)
-  plus a one-line summary. For `next_action.type == "pay"` the summary repeats only the server-returned
+- Results carry the documented Router fields as structured JSON (`structuredContent`, also as JSON text)
+  plus a one-line summary. Unknown fields, free-text notes and the Router's `message` are dropped. For `next_action.type == "pay"` the summary repeats only the server-returned
   payment instruction; for `open_owner_claim_page` it gives the URL and says only the original buyer can
   claim there with their Passkey.
-- Custom amounts: `face_amount` is the card value in the card currency, for products whose detail has a `range`.
+- Custom amounts: `face_amount` is the card value in the card currency, a decimal string (never a number), for products whose detail has a `range`.
   `gift_quote` reads the detail first and refuses an amount outside min and max without asking for a quote
   (an amount equal to a package is fine). When the detail or its range is not available the Router decides, and
   its `INPUT_REQUIRED` reason (`below_min`, `above_max`, `off_grid`, `no_range`, `format`) is explained.
-- Payment safety in the summaries: address, amount, token and memo are shown exactly as the Router sent them, at any
-  length (Lightning invoices included), or the summary says not to pay. Every fee field is listed with the Router's
-  own amount and nothing is added up here; the amount to send is only `next_action.payment.amount`. When an order has
-  `payment_detected`, the summary says not to pay again and shows no payment instruction.
-- No tool can claim or reveal a card code. As a defence in depth, responses lose any `pin`, `card_code`,
-  `claim_code`, `redemption_code`, `ack_token`, `secret` key and any `delivery` object at any depth, and a
-  `code` key next to one of those or under a `claim` key. Other `code` fields (error, product or currency
-  codes) are kept.
+- Payment gate: a payment instruction is returned, in the summary and in the structured result, only when the order
+  awaits payment (`awaiting_funds`, `pending`, no payout and no supplier settlement), `payment_detected` is not true
+  and every field is valid: amount as an exact decimal string, address and memo complete at any length, no unknown
+  field. Otherwise `next_action` is `{ type: "do_not_pay", reason }`. The Router's fees are listed and nothing is added
+  up here; the amount to send is only `next_action.payment.amount`.
+- No tool can claim or reveal a card code. Only documented fields are returned; as a second layer,
+  card material keys (`pin`, `card_code`, `claim_code`, `redemption_code`, `ack_token`, `secret`, `delivery`) are
+  removed at any depth and credential shapes are masked.
 - Buyer credential: a revocable delegation credential `gb_live_...`, created by the user in the
   "Connect an agent" panel on the Rozo gift page while signed in with Rozo Wallet (Passkey). It cannot claim
   cards: codes are claimable only on the owner's Passkey page. Set it on the connection, never in the chat or a tool argument:
@@ -223,9 +223,8 @@ and the server instructions do not mention them. The Router API has its own swit
 - Errors keep the Router's `error` code and fields: `UNAUTHENTICATED`, `NOT_FOUND`, `INPUT_REQUIRED`
   (`fields`, `allowed`), `UNSUPPORTED_SOURCE` (`allowed`), `IDEMPOTENCY_CONFLICT`, `QUOTE_ALREADY_ORDERED`,
   `REQUOTE_REQUIRED` (`reason`), `PURCHASE_PAUSED` (`reason`), `RATE_LIMITED` and
-  `DELEGATION_QUOTA_REACHED` (`retry_after` from `Retry-After`, repeated in the message). The Router's own buyer
-  message is shown for `DELEGATION_QUOTA_REACHED` and for `PURCHASE_PAUSED` with reason
-  `delegation_quota_unconfigured`. An order POST that fails without a documented answer is `OUTCOME_UNKNOWN`: retry with the
+  `DELEGATION_QUOTA_REACHED` (`retry_after` from `Retry-After`, repeated in the message). Messages are
+  fixed texts of this server. An order POST that fails without a documented answer is `OUTCOME_UNKNOWN`: retry with the
   same `quote_id` and `idempotency_key`, or check `gift_list_orders`. The server never retries a POST itself.
 - Enabling them is a manual deploy like any other (`npx wrangler deploy --var EXPOSE_GIFT_TOOLS:true`, owner
   approved); the deploy process is unchanged.

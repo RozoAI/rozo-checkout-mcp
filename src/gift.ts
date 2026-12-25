@@ -22,8 +22,10 @@
  * stored, logged or echoed, and is sent only to the pinned Router origin.
  *
  * No tool here can claim or reveal a card code: codes appear only on the
- * owner's Passkey claim page. Results are also scrubbed of card material
- * (pin, card or claim codes, delivery objects; see scrub) as a defence in depth.
+ * owner's Passkey claim page. Results are built from an allowlist of the
+ * documented response fields (see "Response views"): unknown fields and
+ * free-text messages are dropped. Card material keys and credential shapes are
+ * also scrubbed (see scrub) as a second layer.
  *
  * The web-session EdDSA JWS is deliberately not accepted: it is minted by the
  * Rozo backend for one request (method, path, body hash, idempotency key,
@@ -52,9 +54,8 @@ const PRODUCT_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
 /** The Router's face_amount format: a plain decimal, at most 9 integer digits and 2 decimals. */
 const FACE_RE = /^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/;
 const PRODUCT_ID_HELP = 'product_id must be 1 to 128 lowercase letters, digits, dashes and underscores, as returned by gift_catalog_search, for example "netflix-usa".';
-/** The Router's catalog cursor: a page offset as a string. */
+/** The Router's catalog cursor: a page offset as a string (purchase-api.ts openCatalogList). */
 const CURSOR_RE = /^(?:0|[1-9]\d{0,4})$/;
-const CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 
 /** Keys that carry card material or secrets; removed from every result at any depth. */
 const SECRET_KEYS = new Set(['pin', 'card_code', 'claim_code', 'redemption_code', 'ack_token', 'secret']);
@@ -183,14 +184,15 @@ const ERROR_MESSAGES: Record<string, string> = {
   QUOTE_ALREADY_ORDERED: 'This quote already has an order. Check gift_list_orders instead of ordering again.',
   REQUOTE_REQUIRED: 'This quote can no longer be ordered (see reason). Get a new quote with gift_quote and ask the user to confirm it again.',
   ORDER_LIMIT_REACHED: 'The order limit for this buyer has been reached.',
-  DELEGATION_QUOTA_REACHED: 'Gift card purchases through connected assistants have reached today\'s limit.',
+  DELEGATION_QUOTA_REACHED: 'Gift card purchases through connected assistants have reached today\'s limit, which resets at 00:00 UTC. The user can also buy on the Rozo website.',
   RATE_LIMITED: 'Too many requests.',
   PURCHASE_PAUSED: 'New gift card purchases are paused (see reason). Existing orders keep their status and claim.',
 };
 
 /** PURCHASE_PAUSED reason: this channel has no daily quota configured, so it is closed for everyone. */
 const DELEGATION_CLOSED = 'delegation_quota_unconfigured';
-const DELEGATION_CLOSED_MESSAGE = 'Gift card purchases through connected assistants are not open right now.';
+const DELEGATION_CLOSED_MESSAGE =
+  'Gift card purchases through connected assistants are not open right now. The user can buy on the Rozo website.';
 
 /** INPUT_REQUIRED reasons of a quote -> what to change. */
 const INPUT_REASONS: Record<string, string> = {
@@ -202,16 +204,14 @@ const INPUT_REASONS: Record<string, string> = {
   send_exactly_one: 'Send exactly one of package_id and face_amount.',
 };
 
-/** The message for a mapped Router error. Only the two buyer-facing Router messages are passed through. */
-function errorMessage(code: string, raw: any): string {
-  const reason = typeof raw?.reason === 'string' ? raw.reason : '';
-  const buyerText = typeof raw?.message === 'string' ? clean(raw.message).trim() : '';
-  if (code === 'DELEGATION_QUOTA_REACHED') return buyerText || ERROR_MESSAGES[code]!;
-  if (code === 'PURCHASE_PAUSED' && reason === DELEGATION_CLOSED) return buyerText || DELEGATION_CLOSED_MESSAGE;
+/** The message for a mapped Router error: always a fixed text from here. The Router's own `message` is never shown. */
+function errorMessage(code: string, info: Record<string, any>): string {
+  const reason: string = info.reason ?? '';
+  if (code === 'PURCHASE_PAUSED' && reason === DELEGATION_CLOSED) return DELEGATION_CLOSED_MESSAGE;
   if (code === 'INPUT_REQUIRED') {
     if (Object.hasOwn(INPUT_REASONS, reason)) return INPUT_REASONS[reason]!;
     // Custom amounts switched off: the Router does not know face_amount and asks for the package.
-    if (!reason && !raw?.allowed && Array.isArray(raw?.fields) && raw.fields.length === 1 && raw.fields[0] === 'package_id') {
+    if (!reason && !info.allowed && info.fields?.length === 1 && info.fields[0] === 'package_id') {
       return 'A package_id is required: custom amounts are not accepted right now. Choose a package from gift_product_detail.';
     }
   }
@@ -280,32 +280,27 @@ async function giftCall(
   } catch {
     json = null;
   }
-  const ra = Number.parseInt(res.headers.get('retry-after') ?? '', 10);
-  return { status: res.status, json, retryAfter: Number.isFinite(ra) && ra >= 0 ? ra : null };
+  const ra = (res.headers.get('retry-after') ?? '').trim();
+  return { status: res.status, json, retryAfter: /^\d{1,9}$/.test(ra) ? Number(ra) : null };
 }
 
 type Kind = 'read' | 'create';
 
 /** Map a non-2xx Router response to a structured tool error that keeps the server code and fields. */
 function fromResponse(kind: Kind, res: GiftResponse, extra: Record<string, unknown> = {}): ToolResult {
-  const raw = res.json && typeof res.json === 'object' && !Array.isArray(res.json) ? res.json : null;
-  const serverCode = typeof raw?.error === 'string' && CODE_RE.test(raw.error) ? (raw.error as string) : null;
+  const info = errorView(res.json);
+  const serverCode: string | null = info.error ?? null;
   if (res.status === 404 && !serverCode) return fail('GIFT_NOT_AVAILABLE', NOT_AVAILABLE, { ...extra, httpStatus: 404 });
   const code = serverCode ?? (res.status === 429 ? 'RATE_LIMITED' : null);
   const more: Record<string, unknown> = { ...extra, httpStatus: res.status };
-  if (raw) {
-    for (const k of ['reason', 'fields', 'allowed'] as const) if (raw[k] !== undefined) more[k] = scrub(raw[k]);
-  }
-  if (res.status === 429) {
-    const fromBody = typeof raw?.retry_after === 'number' ? raw.retry_after : null;
-    more.retry_after = res.retryAfter ?? fromBody;
-  }
+  for (const k of ['reason', 'fields', 'allowed'] as const) if (info[k] !== undefined) more[k] = info[k];
+  if (res.status === 429) more.retry_after = res.retryAfter;
   if (!code || (res.status >= 500 && code !== 'PURCHASE_PAUSED')) {
     // Undocumented failure: for an order POST the order may have been recorded.
     return fail('OUTCOME_UNKNOWN', kind === 'create' ? UNKNOWN_CREATE : UNKNOWN_READ, { ...more, ...(code ? { cause: code } : {}) });
   }
-  const wait = res.status !== 429 ? '' : typeof more.retry_after === 'number' ? ` Wait ${more.retry_after} seconds before trying again.` : ' Wait before trying again.';
-  return fail(code, errorMessage(code, raw) + wait, more);
+  const wait = res.status !== 429 ? '' : res.retryAfter !== null ? ` Wait ${res.retryAfter} seconds before trying again.` : ' Wait before trying again.';
+  return fail(code, errorMessage(code, info) + wait, more);
 }
 
 function fromThrown(kind: Kind, extra: Record<string, unknown> = {}): ToolResult {
@@ -329,31 +324,180 @@ function chainLabel(id: unknown): string {
   return CHAIN_NAMES[k] ? `${CHAIN_NAMES[k]} (chainId ${k})` : `chainId ${k}`;
 }
 
-/** Every fee field the Router sent (service_fee, network_fee, ...), with its own amounts; nothing is added up here. */
+/** The Router's fees, with its own amounts; nothing is added up here. */
 function feeText(x: any): string {
-  return Object.entries((x && typeof x === 'object' ? x : {}) as Record<string, any>)
-    .filter(([k, v]) => /(?:^|_)fee$/.test(k) && v !== null && v !== undefined)
-    .map(([k, v]) => `; ${clean(k, 40)} ${typeof v === 'object' ? money(v) : s(v, 40)}${k === 'service_fee' ? ' (included in total)' : k === 'network_fee' ? ' (added on the paying side, not in total)' : ''}`)
-    .join('');
+  return (
+    (x?.service_fee ? `; service_fee ${money(x.service_fee)} (included in total)` : '') +
+    (x?.network_fee ? `; network_fee ${money(x.network_fee)} (added on the paying side, not in total)` : '')
+  );
+}
+
+// ---- Response views: only documented fields with the documented shape are kept ----
+
+/** Returns the value to keep, or undefined to drop the field. */
+type Shape = (v: unknown) => unknown;
+const match = (re: RegExp): Shape => (v) => (typeof v === 'string' && re.test(v) ? v : undefined);
+const oneOf = (...values: unknown[]): Shape => (v) => (values.includes(v) ? v : undefined);
+const orNull = (shape: Shape): Shape => (v) => (v === null ? null : shape(v));
+const count: Shape = (v) => (Number.isSafeInteger(v) && (v as number) >= 0 ? v : undefined);
+const label = (max: number): Shape => (v) => (typeof v === 'string' && v.length <= max && !/\p{Cc}/u.test(v) ? v : undefined);
+const list = (shape: Shape): Shape => (v) => (Array.isArray(v) ? v.map(shape).filter((x) => x !== undefined) : undefined);
+const fields = (shapes: Record<string, Shape>) => (v: unknown): Record<string, any> | undefined => {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const out: Record<string, any> = {};
+  for (const [k, shape] of Object.entries(shapes)) {
+    const x = Object.hasOwn(v, k) ? shape((v as Record<string, unknown>)[k]) : undefined;
+    if (x !== undefined) out[k] = x;
+  }
+  return out;
+};
+
+/** The Router's plain decimal: at most 30 integer digits and 18 decimals, no exponent, always a string. */
+const DECIMAL_RE = /^(?:0|[1-9]\d{0,29})(?:\.\d{1,18})?$/;
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+const CHAIN_RE = /^(?:\d{1,12}|lightning)$/;
+const SYMBOL_RE = /^[A-Za-z0-9]{1,16}$/;
+const decimal = match(DECIMAL_RE), face = match(FACE_RE), time = match(ISO_RE), chain = match(CHAIN_RE), symbol = match(SYMBOL_RE);
+const uuid = match(UUID_RE), productId = match(PRODUCT_RE), packageId = label(256);
+/** Reason codes are fixed words, for example quote_expired; digits are refused so nothing code-like passes. */
+const reasonCode = match(/^[a-z]+(?:_[a-z]+)*$/);
+const amountOf = fields({ amount: orNull(decimal), currency: symbol, bps: count });
+const sourceOf = fields({ chainId: chain, tokenSymbol: symbol });
+const rangeOf = fields({ min: face, max: face, step: face, currency: symbol });
+
+const CATALOG_ITEM = {
+  product_id: productId, brand: label(200), category: oneOf('gift_card'), country: match(/^[A-Z]{2}$/), face_currency: match(/^[A-Z]{3}$/),
+  inventory_status: oneOf('available', 'sold_out', 'unknown'), observed_at: orNull(time), purchase_status: oneOf('buyable', 'browse_only'),
+};
+const catalogView = fields({ items: list(fields(CATALOG_ITEM)), total: count, next_cursor: orNull(match(CURSOR_RE)) });
+const typeWord = oneOf('object', 'string');
+const names = list(match(/^[A-Za-z][A-Za-z_-]{0,63}$/));
+const detailView = fields({
+  ...CATALOG_ITEM,
+  packages: list(fields({ package_id: packageId, face_amount: face })),
+  range: rangeOf,
+  // The JSON Schema of a quote request, without its free-text descriptions.
+  purchase_schema: fields({
+    type: typeWord, required: names, additionalProperties: oneOf(false), oneOf: list(fields({ required: names })),
+    properties: fields({
+      product_id: fields({ const: productId }),
+      package_id: fields({ type: typeWord, enum: list(packageId) }),
+      face_amount: fields({ type: typeWord, 'x-minimum': face, 'x-maximum': face, 'x-step': face, 'x-step-origin': face }),
+      source: fields({
+        type: typeWord, required: names, additionalProperties: oneOf(false),
+        properties: fields({ chainId: fields({ type: typeWord, enum: list(chain) }), tokenSymbol: fields({ type: typeWord }) }),
+        'x-allowed-pairs': list(sourceOf),
+      }),
+    }),
+  }),
+});
+const quoteView = fields({
+  quote_id: orNull(uuid), status: oneOf('payable', 'indicative'), reason: reasonCode, product_id: productId, package_id: orNull(packageId), amount_type: oneOf('custom'),
+  face: amountOf, supplier: amountOf, service_fee: amountOf, network_fee: amountOf, total: amountOf, source: sourceOf, source_estimate: amountOf, expires_at: orNull(time),
+});
+/** Every order field except next_action, which has its own rules (see orderView). */
+const orderFields = fields({
+  order_id: uuid, product_id: productId, brand: label(200), country: match(/^[A-Z]{2}$/), package_id: orNull(packageId), amount_type: oneOf('custom'),
+  face: amountOf, total: amountOf, service_fee: amountOf, network_fee: amountOf, paid: amountOf,
+  payment_status: oneOf('awaiting_funds', 'received', 'review_required', 'expired'), payment_detected: oneOf(true, false),
+  payout: fields({ status: oneOf('none', 'started', 'completed'), tx_hash: match(/^0x[0-9a-fA-F]{64}$/) }),
+  supplier_settlement: fields({ status: oneOf('none', 'paying', 'paid', 'unknown') }),
+  fulfillment_status: oneOf('pending', 'processing', 'ready_to_claim', 'completed', 'review_required'),
+  case_reason: match(/^[A-Z]+(?:_[A-Z]+)*(?::(?:HTTP_\d{1,3}|[A-Z]+(?:_[A-Z]+)*))?$/), created_at: time, updated_at: time,
+});
+const allowedSources = (v: unknown): Record<string, unknown> | undefined => {
+  // UNSUPPORTED_SOURCE: a map of chainId -> token symbols.
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const kept = Object.entries(v).filter(([k, x]) => CHAIN_RE.test(k) && Array.isArray(x)).map(([k, x]) => [k, list(symbol)(x)]);
+  return kept.length ? Object.fromEntries(kept) : undefined;
+};
+const allowedInputs = fields({ product_id: list(productId), package_id: list(packageId), face_amount: list(face), range: rangeOf });
+const ERROR_CODES = [...Object.keys(ERROR_MESSAGES), 'DELEGATION_LIMIT_REACHED', 'JSON_REQUIRED', 'BODY_TOO_LARGE', 'HTTPS_REQUIRED'];
+const errorFields = fields({ error: oneOf(...ERROR_CODES), reason: reasonCode, fields: names });
+function errorView(json: any): Record<string, any> {
+  const out = errorFields(json) ?? {};
+  const allowed = out.error === 'UNSUPPORTED_SOURCE' ? allowedSources(json.allowed) : allowedInputs(json?.allowed);
+  if (allowed && Object.keys(allowed).length) out.allowed = allowed;
+  return out;
 }
 
 /**
  * A payment value exactly as the Router sent it, at any length (a Lightning
- * invoice has hundreds of characters). null when it is missing or when output
- * cleaning altered it (or already did, see scrub): a cut or altered payment value is never shown.
+ * invoice has hundreds of characters). null when it is not a string, is empty
+ * or would be altered by output cleaning: such a value is never shown.
  */
 function exact(v: unknown): string | null {
-  const text = typeof v === 'number' ? String(v) : v;
-  return typeof text === 'string' && text !== '' && !/\s|_<redacted>/.test(text) && clean(text, text.length) === text ? text : null;
+  return typeof v === 'string' && v !== '' && !/\s/.test(v) && clean(v, v.length) === v ? v : null;
 }
 
-/** One-paragraph summary of an order: the four stages and the next action, from server fields only. */
-export function summarizeOrder(o: any): string {
+/** The payment fields this server understands. Any other one may matter for the payment, so its presence blocks it. */
+const PAYMENT_KEYS = new Set(['rozoPaymentId', 'chainId', 'tokenSymbol', 'tokenAddress', 'amount', 'receiverAddress', 'memo', 'decimals']);
+const LIGHTNING_RE = /^lnbc\d{1,12}[munp]?1[02-9ac-hj-np-z]{50,2000}$/;
+
+/** The validated payment instruction, or null when any part of it is missing, unknown or not exact. */
+function paymentOf(na: any): Record<string, unknown> | null {
+  const p = na?.payment;
+  if (!p || typeof p !== 'object' || Array.isArray(p) || time(na.pay_by) === undefined || Number.isNaN(Date.parse(na.pay_by))) return null;
+  if (Object.keys(p).some((k) => !PAYMENT_KEYS.has(k))) return null;
+  // A JSON number may already have lost digits in parsing, so only a decimal string is an exact amount.
+  if (decimal(p.amount) === undefined || !/[1-9]/.test(p.amount)) return null;
+  if (chain(p.chainId) === undefined || symbol(p.tokenSymbol) === undefined) return null;
+  if (exact(p.rozoPaymentId) === null || exact(p.receiverAddress) === null) return null;
+  if (p.chainId === 'lightning' ? !LIGHTNING_RE.test(p.receiverAddress) : p.receiverAddress.length > 128) return null;
+  // The Router always sends tokenAddress; it is empty for some native coins.
+  if (p.tokenAddress !== '' && exact(p.tokenAddress) === null) return null;
+  // By presence, not truthiness: the memo "0" is a memo.
+  if (Object.hasOwn(p, 'memo') && exact(p.memo) === null) return null;
+  if (Object.hasOwn(p, 'decimals') && count(p.decimals) === undefined) return null;
+  return { ...p };
+}
+
+/** Why an order must not be paid now, or null when it is in the Router's awaiting-payment state. */
+function notPayable(o: any): string | null {
+  if (o.payment_detected !== undefined && o.payment_detected !== false) return 'payment_detected';
+  if (o.payment_status === 'received' || Object.hasOwn(o, 'paid')) return 'payment_received';
+  if (o.payment_status === 'review_required' || o.fulfillment_status === 'review_required') return 'under_review';
+  if (o.payment_status === 'expired') return 'expired';
+  const waiting =
+    o.payment_status === 'awaiting_funds' && o.fulfillment_status === 'pending' && o.payout?.status === 'none' && o.supplier_settlement?.status === 'none';
+  return waiting ? null : 'not_awaiting_payment';
+}
+
+/**
+ * next_action as shown to the agent. The only place a payment instruction can
+ * pass: the order awaits payment, none was detected, and every field is valid.
+ * Otherwise a `pay` action becomes { type: "do_not_pay", reason } with no
+ * payable field, in the structured result as well as in the summary.
+ */
+function nextActionView(o: any): Record<string, unknown> | undefined {
+  const na = o.next_action;
+  if (na?.type === 'pay') {
+    const reason = notPayable(o);
+    const payment = reason ? null : paymentOf(na);
+    return payment ? { type: 'pay', payment, pay_by: na.pay_by } : { type: 'do_not_pay', reason: reason ?? 'instruction_invalid' };
+  }
+  if (na?.type === 'open_owner_claim_page') {
+    const url = typeof na.url === 'string' && /^https:\/\/(?:[a-z0-9-]+\.)*rozo\.ai\/claim-pk\/[0-9a-f-]{36}$/.test(na.url) && na.url.endsWith(`/${o.order_id}`) ? na.url : undefined;
+    return { type: na.type, ...(url ? { url } : {}) };
+  }
+  return fields({ type: oneOf('claim_with_guest_session', 'wait', 'requote', 'contact_support', 'none'), poll_after_seconds: count })(na);
+}
+
+function orderView(raw: unknown): Record<string, any> | undefined {
+  const out = orderFields(raw);
+  if (!out) return undefined;
+  const next = nextActionView(raw);
+  return next ? { ...out, next_action: next } : out;
+}
+const ordersView = fields({ orders: list(orderView) });
+
+/** One-paragraph summary of an order, from orderView output only (never from a raw Router order). */
+function summarizeOrder(o: any): string {
   const head =
     `Order ${s(o?.order_id, 64)} (${s(o?.brand, 40)} ${choiceText(o)}, face ${money(o?.face)}, total ${money(o?.total)}${feeText(o)}): ` +
     `payment_status ${s(o?.payment_status, 40)}; payout ${s(o?.payout?.status, 40)}; supplier_settlement ${s(o?.supplier_settlement?.status, 40)}; ` +
     `fulfillment_status ${s(o?.fulfillment_status, 40)}.`;
-  if (o?.payment_detected) return `${head} ${PAYMENT_SEEN}`;
+  if (o?.payment_detected === true) return `${head} ${PAYMENT_SEEN}`;
   return `${head} ${nextActionText(o?.next_action)}`;
 }
 
@@ -364,28 +508,32 @@ export function summarizeOrder(o: any): string {
  */
 const PAYMENT_SEEN =
   'Next: funds were already seen for this order and are being confirmed. Do NOT pay again and do not create a replacement order; check again later with gift_order_status.';
-const PAYMENT_UNREADABLE =
-  'Next: do NOT pay. The payment instruction is incomplete or cannot be shown exactly here. ' +
-  `Check gift_order_status again; if it stays like this, contact Rozo support (${SUPPORT.email}) with the order_id.`;
+const ASK_SUPPORT = `if it stays like this, contact Rozo support (${SUPPORT.email}) with the order_id.`;
+/** Reasons of a do_not_pay action (see nextActionView). */
+const DO_NOT_PAY: Record<string, string> = {
+  payment_detected: PAYMENT_SEEN,
+  payment_received: 'Next: do NOT pay. A payment for this order was already received; check again later with gift_order_status.',
+  under_review: `Next: do NOT pay. This order needs manual review; contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  expired: `Next: do NOT pay. This order has expired. If nothing was sent, get a new quote with gift_quote; if a payment was sent, contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  not_awaiting_payment: `Next: do NOT pay. This order is not waiting for a payment. Check gift_order_status again; ${ASK_SUPPORT}`,
+  instruction_invalid: `Next: do NOT pay. The payment instruction is incomplete or cannot be shown exactly here. Check gift_order_status again; ${ASK_SUPPORT}`,
+};
 
 function nextActionText(na: any): string {
   const type = na?.type;
+  if (type === 'do_not_pay') return DO_NOT_PAY[na.reason] ?? DO_NOT_PAY.instruction_invalid!;
   if (type === 'pay') {
-    const p = na.payment ?? {};
-    const amount = exact(p.amount), symbol = exact(p.tokenSymbol), chain = exact(p.chainId), to = exact(p.receiverAddress);
-    // Memo and token are optional, but one that is present must be shown exactly too.
-    const memo = p.memo ? exact(p.memo) : '', token = p.tokenAddress ? exact(p.tokenAddress) : '';
-    if (amount === null || symbol === null || chain === null || to === null || memo === null || token === null) return PAYMENT_UNREADABLE;
+    const p = na.payment;
     return (
-      `Next: pay exactly ${amount} ${symbol} on ${chainLabel(chain)}${token ? ` (token ${token})` : ''} ` +
-      `to ${to}${memo ? ` with memo ${memo}` : ''} by ${s(na.pay_by, 40)}, once, from the user's own wallet. ` +
-      `${amount} ${symbol} is the full amount to send (fees included; total above is only what the order settles): get the user's confirmation of this amount before they pay. ` +
+      `Next: pay exactly ${p.amount} ${p.tokenSymbol} on ${chainLabel(p.chainId)}${p.tokenAddress ? ` (token ${p.tokenAddress})` : ''} ` +
+      `to ${p.receiverAddress}${p.memo !== undefined ? ` with memo ${p.memo}` : ''} by ${na.pay_by}, once, from the user's own wallet. ` +
+      `${p.amount} ${p.tokenSymbol} is the full amount to send (fees included; total above is only what the order settles): get the user's confirmation of this amount before they pay. ` +
       'Use only this server-returned instruction.'
     );
   }
   if (type === 'open_owner_claim_page') {
     return (
-      `Next: the card is ready to claim at ${s(na.url, 300)} . Only the original buyer can claim it there, with their Passkey. ` +
+      `Next: the card is ready to claim ${na.url ? `at ${na.url}` : 'on the Rozo gift page'} . Only the original buyer can claim it there, with their Passkey. ` +
       'This tool cannot claim or reveal the card code.'
     );
   }
@@ -404,11 +552,11 @@ function choiceText(x: any): string {
   return x?.amount_type === 'custom' ? 'custom amount' : s(x?.package_id, 256);
 }
 
-/** A face amount in hundredths, or null when it is not in the Router's format. */
-function hundredths(v: unknown): number | null {
+/** A face amount as whole hundredths (no floats), or null when it is not in the Router's format. */
+function hundredths(v: unknown): bigint | null {
   if (typeof v !== 'string' || !FACE_RE.test(v)) return null;
   const [whole, frac = ''] = v.split('.');
-  return Number(whole) * 100 + Number(frac.padEnd(2, '0'));
+  return BigInt(whole + frac.padEnd(2, '0'));
 }
 
 /**
@@ -431,7 +579,7 @@ function rangeText(r: any): string {
 
 function summarizeQuote(q: any): string {
   const base = `Quote for ${s(q?.product_id, 128)} ${choiceText(q)}: face ${money(q?.face)}, total ${money(q?.total)}${feeText(q)}${q?.source_estimate ? `; estimated amount to send ${money(q.source_estimate)}` : ''}; source ${s(q?.source?.tokenSymbol, 16)} on ${chainLabel(q?.source?.chainId)}.`;
-  if (q?.status === 'payable') {
+  if (q?.status === 'payable' && q.quote_id) {
     return (
       `${base} Payable quote_id ${s(q?.quote_id, 64)}, expires at ${s(q?.expires_at, 40)}. ` +
       'Show these amounts and every fee to the user and get explicit confirmation before calling gift_create_order. ' +
@@ -450,10 +598,6 @@ export interface GiftContext {
   credential: GiftCredential;
 }
 
-function obj(json: any): Record<string, unknown> | null {
-  return json && typeof json === 'object' && !Array.isArray(json) ? (scrub(json) as Record<string, unknown>) : null;
-}
-
 export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
   const optionalCred = (): { cred: string | null } | ToolResult => {
     if (ctx.credential.state === 'malformed') return fail('GIFT_CREDENTIAL_MALFORMED', MALFORMED);
@@ -464,8 +608,8 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     return ctx.credential.state === 'malformed' ? fail('GIFT_CREDENTIAL_MALFORMED', MALFORMED) : fail('GIFT_CREDENTIAL_REQUIRED', CREDENTIAL_REQUIRED);
   };
 
-  /** A read (or quote) call: 2xx JSON object -> summary + unchanged server fields. */
-  async function read(path: string, cred: string | null, summarize: (j: any) => string, method: 'GET' | 'POST' = 'GET', body?: unknown): Promise<ToolResult> {
+  /** A read (or quote) call: 2xx JSON object -> summary + the documented server fields. */
+  async function read(path: string, cred: string | null, view: (raw: unknown) => Record<string, any> | undefined, summarize: (j: any, raw: any) => string, method: 'GET' | 'POST' = 'GET', body?: unknown): Promise<ToolResult> {
     try {
       const res = await giftCall(ctx.fetchFn, method, path, cred, body);
       if (res.status < 200 || res.status >= 300) {
@@ -475,9 +619,9 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         }
         return out;
       }
-      const payload = obj(res.json);
+      const payload = view(res.json);
       if (!payload) return fail('OUTCOME_UNKNOWN', UNKNOWN_READ, { httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
-      return result(summarize(payload), payload);
+      return result(summarize(payload, res.json), payload);
     } catch {
       return fromThrown('read');
     }
@@ -517,10 +661,12 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         qs.set('cursor', page);
       }
       const q = qs.toString();
-      return read(`/v1/catalog${q ? `?${q}` : ''}`, gate.cred, (j) => {
+      return read(`/v1/catalog${q ? `?${q}` : ''}`, gate.cred, catalogView, (j, raw) => {
         const items = Array.isArray(j.items) ? j.items : [];
         const of = typeof j.total === 'number' ? ` of ${j.total}` : '';
-        const more = typeof j.next_cursor === 'string' && j.next_cursor ? ` More products: repeat this search with cursor "${s(j.next_cursor, 8)}".` : '';
+        const more = j.next_cursor
+          ? ` More products: repeat this search with cursor "${j.next_cursor}".`
+          : raw.next_cursor !== null && raw.next_cursor !== undefined ? ' More products exist: refine the query.' : '';
         return items.length
           ? `${items.length}${of} gift card product(s): ${items.map(catalogLine).join('; ')}. Use gift_product_detail for packages.${more}`
           : `No gift card products ${page ? 'on this page' : 'match'}.`;
@@ -545,7 +691,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if ('content' in gate) return gate;
       const id = product_id.trim();
       if (!PRODUCT_RE.test(id)) return fail('BAD_VALUE', PRODUCT_ID_HELP);
-      return read(`/v1/catalog/${encodeURIComponent(id)}`, gate.cred, (j) => {
+      return read(`/v1/catalog/${encodeURIComponent(id)}`, gate.cred, detailView, (j) => {
         const pk = Array.isArray(j.packages) ? j.packages : [];
         return (
           `${catalogLine(j)}. Packages: ${pk.map((p: any) => `${s(p?.package_id, 256)} (face ${s(p?.face_amount, 20)} ${s(j.face_currency, 8)})`).join(', ') || 'none'}. ` +
@@ -570,9 +716,10 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         product_id: z.string().max(128).describe('For example "netflix-usa".'),
         package_id: z.string().max(256).optional().describe('package_id from gift_product_detail, for example "netflix-usa<&>30". Send either this or face_amount, not both.'),
         face_amount: z
-          .union([z.string().max(20), z.number()])
+          .string({ error: 'face_amount must be a decimal string such as "25" or "25.50", not a number.' })
+          .max(20)
           .optional()
-          .describe('Custom card value in the card currency, for example "25". Only when gift_product_detail shows a range (min, max, step). Send instead of package_id.'),
+          .describe('Custom card value in the card currency, as a decimal string with at most 2 decimals, for example "25" or "25.50". Only when gift_product_detail shows a range (min, max, step). Send instead of package_id.'),
         chainId: z.union([z.string().max(20), z.number().int()]).describe('Source chain id as listed in purchase_schema, for example "8453" (Base) or "1500" (Stellar).'),
         tokenSymbol: z.string().max(16).describe('Source token, for example "USDC".'),
       },
@@ -584,18 +731,18 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       const id = product_id.trim();
       if (!PRODUCT_RE.test(id)) return fail('BAD_VALUE', PRODUCT_ID_HELP);
       const pkg = (package_id ?? '').trim();
-      const face = String(face_amount ?? '').trim();
+      const face = face_amount ?? '';
       if (!pkg === !face) return fail('BAD_VALUE', INPUT_REASONS.send_exactly_one!);
       if (face) {
         if (!hundredths(face)) return fail('BAD_VALUE', INPUT_REASONS.format!);
         // Check the range first, so an impossible amount never reaches the quote endpoint.
         const detail = await giftCall(ctx.fetchFn, 'GET', `/v1/catalog/${encodeURIComponent(id)}`, cred).catch(() => null);
         if (detail && (detail.status === 401 || detail.status === 429)) return fromResponse('read', detail);
-        const refused = detail?.status === 200 ? outsideRange(face, detail.json) : null;
+        const refused = detail?.status === 200 ? outsideRange(face, detailView(detail.json)) : null;
         if (refused) return refused;
       }
       const body = { product_id: id, ...(face ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId).trim(), tokenSymbol: tokenSymbol.trim() } };
-      return read('/v1/quotes', cred, summarizeQuote, 'POST', body);
+      return read('/v1/quotes', cred, quoteView, summarizeQuote, 'POST', body);
     },
   );
 
@@ -607,7 +754,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'Create the order for a PAYABLE quote. Call this ONLY after the user has seen the payable quote amounts and explicitly confirmed the purchase. ' +
         'An indicative quote cannot be ordered. Needs the buyer credential on the MCP connection. ' +
         'idempotency_key is required: generate one new UUID per purchase confirmation and reuse exactly the same key (and quote_id) on any retry of that confirmation; ' +
-        'never retry with a different key. The result holds the payment instruction (next_action.payment); the user pays it once from their own wallet. ' +
+        'never retry with a different key. The result holds the payment instruction (next_action.payment); a next_action of type do_not_pay means the order must not be paid. The user pays it once from their own wallet. ' +
         'The card code is never returned here; when ready, only the original buyer claims it on the owner claim page with their Passkey.',
       inputSchema: {
         quote_id: z.string().max(64).describe('quote_id of a payable quote from gift_quote.'),
@@ -636,8 +783,8 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
           'idempotency-key': idempotency_key,
         });
         if (res.status < 200 || res.status >= 300) return fromResponse('create', res, keyInfo);
-        const payload = obj(res.json);
-        if (!payload || typeof payload.order_id !== 'string') return fail('OUTCOME_UNKNOWN', UNKNOWN_CREATE, { ...keyInfo, httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
+        const payload = orderView(res.json);
+        if (!payload?.order_id) return fail('OUTCOME_UNKNOWN', UNKNOWN_CREATE, { ...keyInfo, httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
         const replay = res.status === 200 ? ' (existing order for this quote; not a new purchase)' : '';
         return result(summarizeOrder(payload) + replay, payload);
       } catch {
@@ -661,7 +808,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (typeof cred !== 'string') return cred;
       const id = order_id.trim();
       if (!UUID_RE.test(id)) return fail('BAD_VALUE', 'order_id must be a UUID.');
-      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, summarizeOrder);
+      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, orderView, summarizeOrder);
     },
   );
 
@@ -676,9 +823,9 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     async () => {
       const cred = requiredCred();
       if (typeof cred !== 'string') return cred;
-      return read('/v1/orders', cred, (j) => {
+      return read('/v1/orders', cred, ordersView, (j) => {
         const orders = Array.isArray(j.orders) ? j.orders : [];
-        return orders.length ? `${orders.length} order(s). ${orders.map(summarizeOrder).join(' | ')}` : 'No gift card orders yet.';
+        return orders.length ? `${orders.length} order(s). ${orders.map((o: any) => summarizeOrder(o)).join(' | ')}` : 'No gift card orders yet.';
       });
     },
   );
