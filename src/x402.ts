@@ -26,6 +26,7 @@
  * (create_deposit_order), not for the x402 balance.
  */
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 import { UpstreamError, type FetchLike } from './api';
 import { isBlacklisted } from './blacklist';
@@ -87,10 +88,11 @@ const KEY_REQUIRED =
 const KEY_MALFORMED =
   'The x402 agent key configured on this MCP connection is malformed (it is ak_ followed by 43 characters). ' +
   `Ask the user to check the connector configuration and ${SET_HEADER}. Never ask for the key in the chat.`;
-/** Fixed answer for a key in a tool argument. The value is never repeated and nothing is sent. */
-export const KEY_IN_ARGUMENT =
-  'An argument of this call looks like a credential, so nothing was sent. An agent key must never be pasted into the chat or a tool argument. ' +
-  `Tell the user to treat it as exposed: email ${SUPPORT.email} to have it suspended (without sending the key itself), create a new one, and ${SET_HEADER}.`;
+/** The one answer for refused arguments. It never repeats a name or a value of the call. */
+export const ARGUMENTS_REFUSED =
+  'Nothing was sent: the call has an argument this tool does not take, or an argument that looks like a credential. ' +
+  `The agent key is never an argument: ${SET_HEADER}. ` +
+  `If a key was pasted into the chat or an argument, tell the user to treat it as exposed: email ${SUPPORT.email} to have it suspended (without sending the key itself) and create a new one.`;
 
 type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
 
@@ -202,17 +204,6 @@ export interface X402Context {
   fetchFn: FetchLike;
   /** Agent key from the MCP connection's headers. */
   agentKey: AgentKey;
-  /** The request body as sent holds a credential (bodyHoldsCredential). */
-  credentialInBody: boolean;
-}
-
-/** Checks the body as sent: the schema parser silently drops a property named "__proto__", so the guard on parsed arguments cannot see it. */
-export async function bodyHoldsCredential(request: Request): Promise<boolean> {
-  try {
-    return holdsCredential(await request.clone().json());
-  } catch {
-    return false; // not JSON: the transport refuses it
-  }
 }
 
 /**
@@ -252,17 +243,55 @@ function fromError(err: unknown): ToolResult {
 
 const PAY_LEG = 'The x402 payment leg is USDC on Base (eip155:8453) only, scheme "exact"; Solana payment leg is coming later. USDT can fund the balance (x402_topup) but never pays a seller directly.';
 
-/** Schema error text: an argument the schema refuses never reaches the guard in `tool`, but gets the same answer. */
-const argError = (help?: string) => ({ error: (issue: { input?: unknown }) => (holdsCredential(issue.input) ? KEY_IN_ARGUMENT : help) });
-const arg = (max: number) => z.string(argError()).max(max, argError());
-const jsonObject = () => z.record(z.string(), z.unknown(), argError());
+const TOPUP_SHAPE = {
+  amount: z.string().max(16).describe(`USD amount you pay, e.g. "20". ${TOPUP_FEE_NOTE} Minimum 5.`),
+  token: z.string().min(2).max(8).describe('Coin you will send: USDC or USDT (USDT not on Base or Stellar).'),
+  chain: z
+    .enum(TOPUP_CHAINS, { error: `chain must be one of ${TOPUP_CHAINS.join(', ')}. ${TOPUP_STABLE_ONLY}` })
+    .describe('Chain id: "1" Ethereum, "56" BNB Chain, "137" Polygon, "900" Solana, "42161" Arbitrum, "8453" Base, "1500" Stellar.'),
+};
+const SIGN_SHAPE = {
+  accepts: z
+    .array(z.record(z.string(), z.unknown()))
+    .min(1)
+    .max(8)
+    .describe('Payment requirement(s) copied verbatim from the 402 challenge "accepts" list. Pass the one you chose.'),
+  budget: z.string().max(16).describe('Most this one payment may cost, in USD, e.g. "0.50". Rozo refuses to sign above it.'),
+  idempotencyKey: z.string().max(64).describe('UUID you generate once per payment and reuse on retries.'),
+  x402Version: z.number().int().min(1).max(9).optional().describe('x402Version from the challenge (2 if it came in the PAYMENT-REQUIRED header).'),
+  resource: z.record(z.string(), z.unknown()).optional().describe('The "resource" object from the challenge, if present.'),
+};
+/** Tool name -> its parameters. The registered schema and the argument guard both come from here. */
+const SHAPES = new Map<string, z.ZodRawShape>([['x402_topup', TOPUP_SHAPE], ['x402_sign', SIGN_SHAPE]]);
 
-/** An object schema that refuses unknown arguments, agentKey included. The refused name is not repeated: it is text from the caller. */
-const strictInput = (shape: z.ZodRawShape) =>
-  z.strictObject(
-    shape,
-    argError(`Unknown argument, so nothing was sent. This tool takes only: ${Object.keys(shape).join(', ')}. The agent key is never an argument: ${SET_HEADER}.`),
-  );
+/** The schema parser drops a property named "__proto__" without an error, at any depth. */
+const hasDroppedName = (v: unknown): boolean =>
+  !!v && typeof v === 'object' && (Object.hasOwn(v, '__proto__') || Object.values(v).some(hasDroppedName));
+
+/** True when the arguments, as sent, are exactly parameters of the tool and hold no credential. */
+function argumentsAllowed(shape: z.ZodRawShape, args: unknown): boolean {
+  if (args === undefined) return true; // the schema names what is missing
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
+  return Object.keys(args).every((k) => Object.hasOwn(shape, k)) && !hasDroppedName(args) && !holdsCredential(args);
+}
+
+/**
+ * Checks every call of an x402 tool on its raw arguments, before the SDK
+ * parses them: a parser can drop or rewrite what it does not know, so nothing
+ * after it can tell what the caller sent. Call after server.connect(transport).
+ */
+export function guardX402Arguments(transport: Transport): void {
+  const next = transport.onmessage;
+  transport.onmessage = (message, extra) => {
+    const call = message as { id?: string | number; method?: string; params?: { name?: unknown; arguments?: unknown } };
+    const shape = call.method === 'tools/call' ? SHAPES.get(String(call.params?.name)) : undefined;
+    if (shape && call.id !== undefined && !argumentsAllowed(shape, call.params?.arguments)) {
+      void transport.send({ jsonrpc: '2.0', id: call.id, result: fail('X402_ARGUMENTS_REFUSED', ARGUMENTS_REFUSED) });
+      return;
+    }
+    next?.(message, extra);
+  };
+}
 
 export function registerX402Tools(server: McpServer, ctx: X402Context): void {
   const requiredKey = (): string | ToolResult => {
@@ -270,17 +299,7 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
     return ctx.agentKey.state === 'malformed' ? fail('X402_KEY_MALFORMED', KEY_MALFORMED) : fail('X402_NO_KEY', KEY_REQUIRED);
   };
 
-  /**
-   * The only way an x402 tool is registered. The input schema is strict,
-   * because the SDK otherwise drops unknown arguments before the handler sees
-   * them; the credential guard then runs before every handler, for every argument.
-   */
-  const tool = ((name: string, config: any, handler: (args: any, extra: any) => Promise<ToolResult>) =>
-    (server.registerTool as any).call(server, name, { ...config, inputSchema: strictInput(config.inputSchema) }, async (args: any, extra: any) =>
-      ctx.credentialInBody || holdsCredential(args) ? fail('CREDENTIAL_IN_ARGUMENT', KEY_IN_ARGUMENT) : handler(args, extra),
-    )) as unknown as typeof server.registerTool;
-
-  tool(
+  server.registerTool(
     'x402_topup',
     {
       title: 'Top up the x402 balance',
@@ -292,13 +311,7 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
         'Native coins (ETH, BNB, SOL, ...) and BTC/Lightning are not accepted for top ups. Holding a native coin or sats? Use create_deposit_order / ROZO Checkout to top up OpenRouter instead. ' +
         PAY_LEG +
         ' The agent key is read only from the headers of the MCP connection, never from an argument. Minimum $5.',
-      inputSchema: {
-        amount: arg(16).describe(`USD amount you pay, e.g. "20". ${TOPUP_FEE_NOTE} Minimum 5.`),
-        token: arg(8).min(2, argError()).describe('Coin you will send: USDC or USDT (USDT not on Base or Stellar).'),
-        chain: z
-          .enum(TOPUP_CHAINS, argError(`chain must be one of ${TOPUP_CHAINS.join(', ')}. ${TOPUP_STABLE_ONLY}`))
-          .describe('Chain id: "1" Ethereum, "56" BNB Chain, "137" Polygon, "900" Solana, "42161" Arbitrum, "8453" Base, "1500" Stellar.'),
-      },
+      inputSchema: z.strictObject(TOPUP_SHAPE),
       annotations: { title: 'Top up the x402 balance', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     async ({ amount, token, chain }) => {
@@ -361,7 +374,7 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
     },
   );
 
-  tool(
+  server.registerTool(
     'x402_sign',
     {
       title: 'Sign an x402 payment',
@@ -372,17 +385,7 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
         PAY_LEG +
         ' The agent key is read only from the headers of the MCP connection, never from an argument. Generate one idempotencyKey (UUID) per payment and reuse it on every retry: the same key returns the same signature instead of charging twice. ' +
         'Never send Rozo your request body, headers or the seller API keys; only the accepts entry. A 503 (other than X402_RETRY) means the x402 payer is not enabled for this key; nothing was charged.',
-      inputSchema: {
-        accepts: z
-          .array(jsonObject(), argError())
-          .min(1, argError())
-          .max(8, argError())
-          .describe('Payment requirement(s) copied verbatim from the 402 challenge "accepts" list. Pass the one you chose.'),
-        budget: arg(16).describe('Most this one payment may cost, in USD, e.g. "0.50". Rozo refuses to sign above it.'),
-        idempotencyKey: arg(64).describe('UUID you generate once per payment and reuse on retries.'),
-        x402Version: z.number(argError()).int().min(1).max(9).optional().describe('x402Version from the challenge (2 if it came in the PAYMENT-REQUIRED header).'),
-        resource: jsonObject().optional().describe('The "resource" object from the challenge, if present.'),
-      },
+      inputSchema: z.strictObject(SIGN_SHAPE),
       annotations: { title: 'Sign an x402 payment', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async ({ accepts, budget, idempotencyKey, x402Version, resource }) => {

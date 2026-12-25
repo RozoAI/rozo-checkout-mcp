@@ -3,7 +3,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { srcFromRequestUrl } from './attribution';
 import { buildServer } from './server';
 import { clientForwardFrom } from './client-ip';
-import { agentKeyFromRequest, bodyHoldsCredential, X402_KEY_HEADER } from './x402';
+import { agentKeyFromRequest, guardX402Arguments, X402_KEY_HEADER } from './x402';
 import { acCredentialFromRequest } from './agent-checkout';
 import { giftCredentialFromRequest } from './gift';
 import { SERVER_NAME, VERSION } from './version';
@@ -96,7 +96,6 @@ export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch,
     forward: clientForwardFrom(request, env.ROZO_PROXY_SECRET),
     x402,
     agentKey: x402 ? agentKeyFromRequest(request) : { state: 'missing' },
-    credentialInBody: x402 ? await bodyHoldsCredential(request) : false,
     agentCheckout,
     acCredential: agentCheckout ? acCredentialFromRequest(request) : { state: 'missing' },
     gift,
@@ -110,6 +109,7 @@ export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch,
     enableJsonResponse: true,
   });
   await server.connect(transport);
+  if (x402) guardX402Arguments(transport);
   try {
     return withCors(await transport.handleRequest(request));
   } finally {

@@ -152,12 +152,14 @@ or sats? Use them to top up OpenRouter with ROZO Checkout (`create_deposit_order
   ```
 
   `Authorization: Bearer ak_...` also works; when both are set, `X-Rozo-X402-Agent-Key` wins, and a malformed
-  value there is refused (`X402_KEY_MALFORMED`), never replaced by the other header. Without a key both tools
-  answer `X402_NO_KEY` and Rozo is not called.
+  or empty value there is refused (`X402_KEY_MALFORMED`), never replaced by the other header. Without a key an
+  otherwise valid call answers `X402_NO_KEY`. Rozo is not called in either case.
 - The key is never a tool argument, a result, an error text or a log line, and the server does not store it.
-  Both tools refuse unknown arguments, `agentKey` included, and any call whose arguments contain a credential
-  (`CREDENTIAL_IN_ARGUMENT`); nothing is sent and the value is not repeated. Credential shapes in Rozo's answers
-  are masked.
+  Credential shapes in Rozo's answers are masked.
+- Order of checks: first the arguments as sent (an argument the tool does not take, `agentKey` included, or a
+  credential anywhere in them gives `X402_ARGUMENTS_REFUSED`, one fixed text that repeats neither names nor
+  values), then their types (an MCP `Input validation error`), then their values, then the key. Rozo is called
+  only after all of them pass.
 - Idempotency: generate one UUID per payment and reuse it on every retry of `x402_sign`; the same key
   returns the same signature instead of charging twice. Error results carry the key back.
 - A `503` from Rozo (other than the retryable `X402_RETRY`, `X402_PAYER_MODE_CHANGED`,

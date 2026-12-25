@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import worker, { handleMcp, type Env } from '../src/index';
-import { agentKeyFromRequest, KEY_IN_ARGUMENT, NETWORK_BASE, USDC_ASSET, X402_BASE } from '../src/x402';
+import { agentKeyFromRequest, ARGUMENTS_REFUSED, NETWORK_BASE, USDC_ASSET, X402_BASE } from '../src/x402';
 
 // Synthetic keys in the issued shape: ak_ + 43 base64url characters.
 const KEY = 'ak_' + 'testkey_-0123456789'.padEnd(43, 'A');
@@ -27,10 +27,12 @@ function upstream(answer: (path: string) => { status?: number; json: unknown } =
   return { fn: fn as unknown as typeof fetch, calls };
 }
 
+const JSON_HEADERS = { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18' };
+
 function request(method: string, params: unknown, headers: Record<string, string> = {}) {
   return new Request('https://mcp.rozo.ai/mcp', {
     method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18', ...headers },
+    headers: { ...JSON_HEADERS, ...headers },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
   });
 }
@@ -39,6 +41,14 @@ function request(method: string, params: unknown, headers: Record<string, string
 async function raw(name: string, args: unknown, fn: typeof fetch, headers: Record<string, string> = {}, env: Env = ON): Promise<string> {
   return (await handleMcp(request('tools/call', { name, arguments: args }, headers), fn, env)).text();
 }
+/** A call whose arguments are given as JSON text, sent with a valid key header. */
+async function rawText(name: string, args: string, fn: typeof fetch): Promise<string> {
+  const body = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"${name}","arguments":${args}}}`;
+  return (await handleMcp(new Request('https://mcp.rozo.ai/mcp', { method: 'POST', headers: { ...JSON_HEADERS, [HEADER]: KEY2 }, body }), fn, ON)).text();
+}
+/** The refusal is the same text whatever was wrong. */
+const refused = (body: string) => JSON.parse(body).result.isError === true
+  && JSON.parse(body).result.content[0].text === JSON.stringify({ error: { code: 'X402_ARGUMENTS_REFUSED', message: ARGUMENTS_REFUSED } }, null, 2);
 const code = (body: string) => JSON.parse(JSON.parse(body).result.content[0].text).error?.code;
 
 describe('x402 agent key: header only', () => {
@@ -110,35 +120,65 @@ describe('x402 agent key: header only', () => {
         const body = await raw(name, v, fn, headers);
         const label = JSON.stringify(v);
         expect(JSON.parse(body).result.isError, label).toBe(true);
-        expect(JSON.parse(body).result.content[0].text, label).toContain(JSON.stringify(KEY_IN_ARGUMENT).slice(1, 60));
+        expect(refused(body), label).toBe(true);
         expect(body, label).not.toContain(KEY.slice(3, 20));
         expect(calls, label).toHaveLength(0);
       }
     }
   });
 
-  it.each(TOOLS)('%s refuses a key under a name the schema parser drops', async (name, args) => {
-    const json = JSON.stringify(args);
-    const bodies = [`${json.slice(0, -1)},"__proto__":"${KEY}"}`, `${json.slice(0, -1)},"__proto__":{"agentKey":"${KEY}"}}`];
-    if (name === 'x402_sign') bodies.push(json.replace('"scheme"', `"__proto__":{"k":"${KEY}"},"scheme"`));
-    for (const b of bodies) {
+  it.each(TOOLS)('%s refuses any argument it does not take, whatever its name or value, with one fixed text', async (name, args) => {
+    const json = JSON.stringify(args).slice(0, -1);
+    const names = ['agentKey', 'agent_key', 'note', '', ' budget', 'AMOUNT', '__proto__', 'constructor', 'prototype', 'toString', 'hasOwnProperty', KEY];
+    const values = ['""', '"my-secret-value"', '1', 'null', '{}', '["my-secret-value"]', `"${KEY}"`, `{"agentKey":"${KEY}"}`];
+    for (const n of names) for (const v of values) {
       const { fn, calls } = upstream();
-      const body = await raw(name, JSON.parse(b), fn, { [HEADER]: KEY2 });
-      expect(code(body), b).toBe('CREDENTIAL_IN_ARGUMENT');
-      expect(body).not.toContain(KEY);
+      // As raw JSON text: an object literal would lose "__proto__" before the request is built.
+      const body = await rawText(name, `${json},${JSON.stringify(n)}:${v}}`, fn);
+      expect(refused(body), `${n}: ${v}`).toBe(true);
       expect(calls).toHaveLength(0);
     }
   });
 
-  it.each(TOOLS)('%s refuses an agentKey argument of any value and points to the header', async (name, args) => {
-    for (const v of ['', 'ak_short', 'my-secret-value', 1, null]) {
+  it.each(TOOLS)('%s gives the same refusal when other arguments are wrong as well, or arguments is not an object', async (name, args) => {
+    const first = Object.keys(args)[0]!;
+    for (const text of [
+      JSON.stringify({ ...args, [first]: 5, agentKey: 'my-secret-value' }), JSON.stringify({ [first]: KEY, other: 1 }), `{"__proto__":1}`,
+      JSON.stringify([KEY]), JSON.stringify(KEY), '"text"', '5', 'null',
+    ]) {
       const { fn, calls } = upstream();
-      const body = await raw(name, { ...args, agentKey: v }, fn, { [HEADER]: KEY });
-      expect(JSON.parse(body).result.isError).toBe(true);
-      expect(body).toContain('X-Rozo-X402-Agent-Key');
-      for (const x of ['ak_short', 'my-secret-value']) expect(body).not.toContain(x);
+      expect(refused(await rawText(name, text, fn)), text).toBe(true);
       expect(calls).toHaveLength(0);
     }
+  });
+
+  it('x402_sign refuses a nested name the parser would drop, and still takes unknown fields of the challenge', async () => {
+    const sign = (entry: string, resource = '{}') => `{"accepts":[${entry}],"budget":"1","idempotencyKey":"${IDEM}","resource":${resource}}`;
+    const entry = JSON.stringify(accept).slice(0, -1);
+    for (const text of [sign(`${entry},"__proto__":{"x":1}}`), sign(`${entry},"extra":{"__proto__":"y"}}`), sign(`${entry}}`, '{"__proto__":1}'), sign(`${entry},"__proto__":"${KEY}"}`)]) {
+      const { fn, calls } = upstream();
+      expect(refused(await rawText('x402_sign', text, fn)), text).toBe(true);
+      expect(calls).toHaveLength(0);
+    }
+    const { fn, calls } = upstream();
+    const open = sign(`${entry},"extra":{"name":"USD Coin","version":"2"},"constructor":"c","newField":[1]}`, '{"url":"https://api.example/x"}');
+    expect(JSON.parse(await rawText('x402_sign', open, fn)).result.isError).toBeFalsy();
+    expect(JSON.parse(calls[0]!.body).accepts).toEqual(JSON.parse(open).accepts);
+  });
+
+  it('in a batch only the offending call is refused', async () => {
+    const one = (id: number, name: string, args: unknown) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
+    const req = new Request('https://mcp.rozo.ai/mcp', {
+      method: 'POST', headers: { ...JSON_HEADERS, [HEADER]: KEY },
+      body: JSON.stringify([one(1, 'x402_sign', { ...SIGN, agentKey: KEY2 }), one(2, 'x402_topup', TOPUP), one(3, 'supported_coins', {})]),
+    });
+    const { fn, calls } = upstream();
+    const text = await (await handleMcp(req, fn, ON)).text();
+    const byId = Object.fromEntries((JSON.parse(text) as any[]).map((m) => [m.id, Boolean(m.result.isError)]));
+    expect(byId).toEqual({ 1: true, 2: false, 3: false });
+    expect(calls.map((c) => c.url)).toEqual([`${X402_BASE}/topup`]);
+    expect(text).not.toContain('ak_test');
+    expect(text).not.toContain(KEY2);
   });
 
   it.each(TOOLS)('%s masks a key echoed by Rozo in any field, on success and on error', async (name, args) => {

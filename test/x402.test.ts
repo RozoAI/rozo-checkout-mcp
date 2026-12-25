@@ -131,7 +131,7 @@ describe('x402_sign', () => {
     const badPay = await call('x402_sign', { accepts: [{ ...baseReq, payTo: 'not-an-address' }], budget: '1', idempotencyKey: IDEM }, fn, KEY);
     expect(badPay.payload.error.code).toBe('X402_UNSUPPORTED');
     const echo = await call('x402_sign', { accepts: [{ ...baseReq, asset: KEY }], budget: '1', idempotencyKey: IDEM }, fn, KEY);
-    expect(echo.payload.error.code).toBe('CREDENTIAL_IN_ARGUMENT');
+    expect(echo.payload.error.code).toBe('X402_ARGUMENTS_REFUSED');
     expect(echo.text).not.toContain(KEY);
     expect(calls).toHaveLength(0);
   });
