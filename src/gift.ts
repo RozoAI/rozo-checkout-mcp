@@ -668,7 +668,9 @@ const allowedSources = (v: unknown): Record<string, unknown> | undefined => {
 const allowedInputs = fields({ product_id: list(productId), package_id: list(packageId), face_amount: list(face), range: rangeOf });
 /** The Router lists at most this many orders and has no further pages. */
 const LIST_MAX = 20;
-const STORED_LIST = 'These are stored states and can be out of date: this list alone never shows that an order is unpaid or that a new order is safe.';
+const STORED_LIST = 'These are stored states and can be out of date: this list alone never shows that an order is unpaid or that a new order is safe. Call gift_order_status before the user pays or orders again.';
+/** Added to a repeated create, unless its next_action already says so. */
+const STORED_ORDER = ' This is the stored state and may be out of date: call gift_order_status with this order_id for the live state before the user pays, orders again or contacts support.';
 const NO_ORDERS =
   'No gift card orders are listed. This alone does not show that a new order is safe: after a gift_create_order with an unknown outcome, repeat that same call with the same quote_id and idempotency_key.';
 const ERROR_CODES = [...Object.keys(ERROR_MESSAGES), 'DELEGATION_LIMIT_REACHED', 'JSON_REQUIRED', 'BODY_TOO_LARGE', 'HTTPS_REQUIRED'];
@@ -910,7 +912,8 @@ const DO_NOT_PAY: Record<string, string> = {
   under_review: `Next: do NOT pay. This order needs manual review; contact Rozo support (${SUPPORT.email}) with the order_id.`,
   expired: `Next: do NOT pay. The payment window of this order has passed. If nothing was sent, get a new quote with gift_quote; if a payment was sent, contact Rozo support (${SUPPORT.email}) with the order_id.`,
   chain_not_offered_here:
-    'Next: do NOT pay from here. This order is paid on a network this connector does not offer. The user can pay it on the page where they created the order; check gift_order_status afterwards.',
+    `Next: do NOT pay from here. If you already sent a payment for this order, do not pay again; check the order on the page where it was created, or contact Rozo support (${SUPPORT.email}) with the order_id. ` +
+    'This order is paid on a network this connector does not offer, so its payment details are not shown. Only if nothing was sent can the user pay it on the page where they created it; check gift_order_status afterwards.',
   order_id_missing: 'Next: do NOT pay. This order came without a valid order id, so a payment could not be followed. Check gift_list_orders again later, or contact Rozo support.',
   token_not_recognised: `Next: do NOT pay. The token of this instruction is not one this connector recognises on that network. The user can check the order on the page where they created it, or contact Rozo support (${SUPPORT.email}) with the order_id.`,
   bad_destination: `Next: do NOT pay. The payment address is not a valid address on its network, or it is a token contract or burn address, where the money would be lost. Do NOT send anything; contact Rozo support (${SUPPORT.email}) with the order_id.`,
@@ -1041,7 +1044,7 @@ function summarizeQuote(q: any): string {
     return 'The answer is not clearly a quote for what was asked, so do NOT ask the user to confirm it and do not order it. ' + INVOICE_MAYBE;
   }
   if (q?.status === 'not_orderable' && q.reason === 'expired') {
-    return `Quote for ${s(q.product_id)}: it has already expired, so do NOT ask the user to confirm it and do not order it. Request one new quote with gift_quote only if the user still wants to buy.`;
+    return `Quote for ${s(q.product_id)}: it has already expired, so do NOT ask the user to confirm it and do not order it. Only if the user still wants to buy, request a new one: ${INVOICE_MAYBE}`;
   }
   if (q?.status === 'not_orderable') {
     return `Quote for ${s(q.product_id)}: it cannot be shown exactly here, so do NOT ask the user to confirm it and do not order it. ${INVOICE_MAYBE}`;
@@ -1359,7 +1362,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         const payload = res.status === 201 ? orderView(res.json, now(), confirmed) : storedOrderView(res.json, now());
         if (!payload?.order_id) return fail('OUTCOME_UNKNOWN', UNKNOWN_CREATE, { ...keyInfo, httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
         if (payload.next_action?.type !== 'do_not_pay' && !asConfirmed(payload, res.json, confirmed)) payload.next_action = { type: 'do_not_pay', reason: 'not_as_confirmed' };
-        const replay = res.status !== 201 ? ' (existing order for this quote; not a new purchase)' : '';
+        const replay = res.status !== 201 ? `${payload.next_action?.type === 'read_order_status' ? '' : STORED_ORDER} (existing order for this quote; not a new purchase)` : '';
         return result(summarizeOrder(payload) + replay, payload);
       } catch {
         return fromThrown('create', keyInfo);
