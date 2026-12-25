@@ -1,0 +1,645 @@
+/**
+ * Bridge tools (optional MCP tools, off by default): bridge_supported, bridge_quote, bridge_create_order,
+ * bridge_status. The payer sends USDC or USDT on one chain, the recipient gets an exact amount of USDC on another.
+ *
+ *   GET  {INTENTS}/payments/supported
+ *   POST {INTENTS}/payments?dryrun=true                quote, stores nothing
+ *   POST {INTENTS}/payments                            create, same body plus orderId
+ *   GET  {INTENTS}/payments/{id}
+ *   GET  {INTENTS}/payments/order/{appId}/{orderId}
+ *   GET  https://horizon.stellar.org/accounts/{G...}   USDC trustline of a Stellar recipient
+ *
+ * Networks, tokens, limits, appId and safety rules are those of the rozo.ai chat's Scan & Pay
+ * (rozo-checkout-agent docs/scan-pay.md, src/lib/scan-pay/). Fees are never in code: every amount comes from the
+ * API and every response is checked against what was asked.
+ *
+ * One quote, one order. bridge_quote issues a quoteId that carries its expiry and a digest of the quoted values; the
+ * upstream orderId is derived from it, and Intents allows one order per orderId. bridge_create_order looks that order
+ * up first, so a repeated call returns the same order. The digest is unkeyed: it catches an accidental change between
+ * quote and create, not a malicious caller, who could quote any address anyway. The user is protected by seeing the
+ * destination, chain and amount and by paying from their own wallet.
+ *
+ * Intents has no field that binds the source amount of an exactOut order (source.amount is ignored), so the price can
+ * still move between the last quote and the create. Such an order is never shown for payment and expires unpaid.
+ */
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import { canonicalAddress, sameAddress, solanaBytes, type AddressFamily } from './address';
+import { INTENTS_BASE, UpstreamError, rawRequest, type FetchLike, type RawResponse } from './api';
+import { isBlacklisted } from './blacklist';
+import { withClientIp, type ClientForward } from './client-ip';
+import { SUPPORT } from './support';
+import { BOUNCED_GUIDANCE, FUNDS_SEEN_GUIDANCE, REFUNDED_GUIDANCE, fundsSeen, moneyDetected, unsettledGuidance, unsettledPayin } from './tools';
+
+/** Keyless Intents app of the chat's Scan & Pay: the same price on every surface. */
+export const BRIDGE_APP_ID = 'rozoAgent';
+export const HORIZON_BASE = 'https://horizon.stellar.org';
+const PAY_PAGE = 'https://invoice.rozo.ai/checkout?id=';
+
+interface Chain {
+  id: string;
+  label: string;
+  family: AddressFamily;
+  usdc: string;
+  usdt?: string;
+}
+
+/** Canonical token contracts, the same table as Scan & Pay (config.ts NETS). */
+export const BRIDGE_CHAINS = {
+  base: { id: '8453', label: 'Base', family: 'evm', usdc: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913' },
+  solana: { id: '900', label: 'Solana', family: 'solana', usdc: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', usdt: 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB' },
+  ethereum: { id: '1', label: 'Ethereum', family: 'evm', usdc: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', usdt: '0xdac17f958d2ee523a2206206994597c13d831ec7' },
+  arbitrum: { id: '42161', label: 'Arbitrum', family: 'evm', usdc: '0xaf88d065e77c8cc2239327c5edb3a432268e5831', usdt: '0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9' },
+  bnb: { id: '56', label: 'BNB Chain', family: 'evm', usdc: '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d', usdt: '0x55d398326f99059ff775485246999027b3197955' },
+  polygon: { id: '137', label: 'Polygon', family: 'evm', usdc: '0x3c499c542cef5e3811e1192ce70d8cc03d5c3359', usdt: '0xc2132d05d31c914a87c6611c10748aeb04b58e8f' },
+  hyperevm: { id: '999', label: 'HyperEVM', family: 'evm', usdc: '0xb88339cb7199b77e23db6e890353e22632ba630f' },
+  stellar: { id: '1500', label: 'Stellar', family: 'stellar', usdc: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN' },
+} as const satisfies Record<string, Chain>;
+export type BridgeChain = keyof typeof BRIDGE_CHAINS;
+const CHAIN_KEYS = Object.keys(BRIDGE_CHAINS) as [BridgeChain, ...BridgeChain[]];
+const chainOf = (k: BridgeChain): Chain => BRIDGE_CHAINS[k];
+
+/** Null and burn addresses. Token contracts of the table above are refused too; the API refuses more. */
+const BURN = new Set([
+  '0x0000000000000000000000000000000000000000',
+  '0x000000000000000000000000000000000000dead',
+  '11111111111111111111111111111111',
+  '1nc1nerator11111111111111111111111111111111',
+  'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
+]);
+const TOKEN_CONTRACTS = new Set(CHAIN_KEYS.flatMap((k) => [chainOf(k).usdc, chainOf(k).usdt ?? '']).filter(Boolean));
+
+/** What the recipient can get, in micro USDC (Scan & Pay SCAN_MIN_MICROS, SCAN_MAX_MICROS): 0.01 to 10,000. */
+export const BRIDGE_MIN_MICROS = 10_000n;
+export const BRIDGE_MAX_MICROS = 10_000_000_000n;
+/** A quote can be ordered for this long (Scan & Pay SCAN_QUOTE_TTL_MS). */
+export const BRIDGE_QUOTE_TTL_MS = 5 * 60_000;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const QUOTE_ID_RE = /^bq1_([0-9a-z]{8,9})_([0-9a-f]{32})_([0-9a-f]{32})$/;
+const ORDER_PREFIX = 'mcp_b_';
+
+const NO_MEMO = 'No memo is sent to the recipient. If the recipient is an exchange that needs a memo, do not continue.';
+const DESTINATION_LIMIT =
+  'The server refuses malformed, known compromised and burn addresses and the USDC and USDT contracts it uses, nothing more: the user must double check the destination; a wrong address cannot be recovered.';
+const DO_NOT_REPEAT = 'Do NOT pay and do not create another order for this request.';
+
+type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
+
+function ok(payload: unknown): ToolResult {
+  return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }] };
+}
+
+function fail(code: string, message: string, extra: Record<string, unknown> = {}): ToolResult {
+  return { content: [{ type: 'text', text: JSON.stringify({ error: { code, message }, ...extra }, null, 2) }], isError: true };
+}
+
+/** A refusal with a fixed text. Upstream messages are never put in one. */
+class BridgeError extends Error {
+  constructor(public code: string, message: string, public extra: Record<string, unknown> = {}) {
+    super(message);
+  }
+}
+
+function fromError(err: unknown): ToolResult {
+  if (err instanceof BridgeError) return fail(err.code, err.message, err.extra);
+  return fail('INTERNAL', 'Unexpected error.');
+}
+
+function str(v: unknown, max = 128): string | null {
+  return typeof v === 'string' && v ? v.slice(0, max) : typeof v === 'number' ? String(v) : null;
+}
+
+const obj = (v: unknown): Record<string, any> => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, any>) : {});
+
+// ---------------------------------------------------------------- amounts
+
+/** Micro units of a plain decimal; null for anything else, more than 6 significant decimals included. */
+export function toMicros(v: unknown): bigint | null {
+  const m = typeof v === 'string' ? /^(\d{1,12})(?:\.(\d{1,18}))?$/.exec(v) : null;
+  if (!m) return null;
+  const frac = (m[2] ?? '').replace(/0+$/, '');
+  return frac.length > 6 ? null : BigInt(m[1]!) * 1_000_000n + BigInt(frac.padEnd(6, '0'));
+}
+
+export function fromMicros(m: bigint): string {
+  const frac = (m % 1_000_000n).toString().padStart(6, '0').replace(/0+$/, '');
+  return `${m / 1_000_000n}${frac ? `.${frac}` : ''}`;
+}
+
+// ---------------------------------------------------------------- the confirmed payment
+
+interface Plan {
+  to: BridgeChain;
+  address: string;
+  amount: bigint;
+  from: BridgeChain;
+  token: 'USDC' | 'USDT';
+}
+
+interface PlanInput {
+  destinationChain: BridgeChain;
+  destinationAddress: string;
+  amount: string;
+  sourceChain: BridgeChain;
+  sourceToken: 'USDC' | 'USDT';
+  destinationToken?: string;
+}
+
+/** All input checks. Runs before any network call. */
+function planFrom(i: PlanInput): Plan {
+  if (i.destinationToken !== undefined && i.destinationToken.trim().toUpperCase() !== 'USDC') {
+    throw new BridgeError('UNSUPPORTED_PAYOUT_TOKEN', 'The recipient can only get USDC. No other payout token is offered. Ask the user whether USDC is fine.');
+  }
+  const to = chainOf(i.destinationChain);
+  const raw = i.destinationAddress.trim();
+  // Before the format check too, so a compromised address is always named as one.
+  if (isBlacklisted(raw)) throw new BridgeError('BLACKLIST_HIT', 'destinationAddress matches a known compromised address. Do not fund it.');
+  const address = canonicalAddress(to.family, raw);
+  if (!address) {
+    throw new BridgeError(
+      'BAD_DESTINATION_ADDRESS',
+      `destinationAddress is not a valid ${to.label} wallet address. Ask the user to copy it again from the recipient; never correct it yourself.`,
+    );
+  }
+  const key = to.family === 'evm' ? address.toLowerCase() : address;
+  if (BURN.has(key) || TOKEN_CONTRACTS.has(key)) {
+    throw new BridgeError('BAD_DESTINATION_ADDRESS', 'destinationAddress is a burn address or a token contract, not a wallet. Money sent there is lost.');
+  }
+  const amount = toMicros(i.amount.trim());
+  if (amount === null || amount < BRIDGE_MIN_MICROS || amount > BRIDGE_MAX_MICROS) {
+    throw new BridgeError(
+      'BAD_AMOUNT',
+      `amount must be a plain number from ${fromMicros(BRIDGE_MIN_MICROS)} to ${fromMicros(BRIDGE_MAX_MICROS)} USDC with at most 6 decimals, such as "5" or "12.50".`,
+    );
+  }
+  if (i.sourceToken === 'USDT' && !chainOf(i.sourceChain).usdt) {
+    throw new BridgeError('UNSUPPORTED_SOURCE', `USDT on ${chainOf(i.sourceChain).label} cannot be used to pay. See bridge_supported.`);
+  }
+  return { to: i.destinationChain, address, amount, from: i.sourceChain, token: i.sourceToken };
+}
+
+const tokenRef = (c: Chain, address: string, symbol: string): string => (c.family === 'stellar' ? `${symbol}:${address}` : address);
+const sourceContract = (p: Plan): string => (p.token === 'USDC' ? chainOf(p.from).usdc : chainOf(p.from).usdt!);
+
+/** The request body. Quote and create send the same fields; the create adds orderId. */
+function requestBody(p: Plan, orderId?: string) {
+  const to = chainOf(p.to);
+  const from = chainOf(p.from);
+  return {
+    appId: BRIDGE_APP_ID,
+    type: 'exactOut',
+    ...(orderId ? { orderId } : {}),
+    display: { title: 'Payment', currency: 'USD' },
+    source: { chainId: Number(from.id), tokenSymbol: p.token, tokenAddress: tokenRef(from, sourceContract(p), p.token) },
+    destination: { chainId: Number(to.id), receiverAddress: p.address, tokenSymbol: 'USDC', tokenAddress: tokenRef(to, to.usdc, 'USDC'), amount: fromMicros(p.amount) },
+  };
+}
+
+interface Price {
+  send: bigint;
+  fee: bigint;
+  eta: { min: number; max: number } | null;
+}
+
+const statedToken = (c: Chain, stated: unknown, address: string, symbol: string): boolean =>
+  stated === null || stated === undefined || sameAddress(c.family, stated, address) || (c.family === 'stellar' && stated === tokenRef(c, address, symbol));
+
+/** Reads the price of a quote or order that is exactly the plan; null on any difference. */
+function priceOf(body: unknown, p: Plan): Price | null {
+  const d = obj(body);
+  const src = obj(d.source);
+  const dst = obj(d.destination);
+  const from = chainOf(p.from);
+  const to = chainOf(p.to);
+  if (d.type !== 'exactOut' || d.appId !== BRIDGE_APP_ID) return null;
+  if (String(src.chainId) !== from.id || src.tokenSymbol !== p.token || !statedToken(from, src.tokenAddress, sourceContract(p), p.token)) return null;
+  if (String(dst.chainId) !== to.id || dst.tokenSymbol !== 'USDC' || !statedToken(to, dst.tokenAddress, to.usdc, 'USDC')) return null;
+  if (!sameAddress(to.family, dst.receiverAddress, p.address) || (dst.receiverMemo ?? null) !== null) return null;
+  const send = toMicros(src.amount);
+  const fee = toMicros(src.fee);
+  if (send === null || fee === null || toMicros(dst.amount) !== p.amount || send !== p.amount + fee) return null;
+  const { min, max } = obj(obj(d.quote).etaSeconds);
+  const etaOk = Number.isInteger(min) && Number.isInteger(max) && min >= 1 && max <= 86_400 && min <= max;
+  return { send, fee, eta: etaOk ? { min, max } : null };
+}
+
+// ---------------------------------------------------------------- quote ids
+
+async function sha256Hex(text: string): Promise<string> {
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
+  return [...hash].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function quoteDigest(p: Plan, send: bigint, expires: string, nonce: string): Promise<string> {
+  const address = chainOf(p.to).family === 'evm' ? p.address.toLowerCase() : p.address;
+  return (await sha256Hex(JSON.stringify(['rozo-mcp-bridge-quote:v1', p.to, address, String(p.amount), p.from, p.token, String(send), expires, nonce]))).slice(0, 32);
+}
+
+async function newQuoteId(p: Plan, send: bigint, expiresMs: number): Promise<string> {
+  const expires = expiresMs.toString(36);
+  const nonce = crypto.randomUUID().replace(/-/g, '');
+  return `bq1_${expires}_${nonce}_${await quoteDigest(p, send, expires, nonce)}`;
+}
+
+/** The one upstream orderId of a quote. */
+export async function bridgeOrderId(quoteId: string): Promise<string> {
+  return ORDER_PREFIX + (await sha256Hex(`rozo-mcp-bridge-order:v1\n${quoteId}`)).slice(0, 40);
+}
+
+// ---------------------------------------------------------------- upstream
+
+const RATE_LIMITED = 'Too many requests from this network right now. Wait a minute, then try again.';
+const UNAVAILABLE = 'The ROZO bridge is not available right now. Try again in a minute.';
+
+/** A refused call, as a fixed text. */
+function refusal(res: RawResponse): BridgeError {
+  const code = obj(obj(res.json).error).code;
+  const extra = { httpStatus: res.status };
+  if (res.status === 429) return new BridgeError('RATE_LIMITED', RATE_LIMITED, extra);
+  if (code === 'amountTooLow') return new BridgeError('AMOUNT_TOO_LOW', 'This amount is below the minimum for this route. Ask the user for a larger amount.', extra);
+  if (res.status === 403 || code === 'invalidDestination') return new BridgeError('DESTINATION_REFUSED', 'ROZO cannot send to this address.', extra);
+  if (res.status >= 400 && res.status < 500) return new BridgeError('REQUEST_REFUSED', 'ROZO refused this route or amount. Check bridge_supported, then quote again.', extra);
+  return new BridgeError('BRIDGE_UNAVAILABLE', UNAVAILABLE, extra);
+}
+
+/** One call; null when there is no answer (timeout, unreachable). Redirects are never followed. */
+async function callOrNull(f: FetchLike, method: 'GET' | 'POST', url: string, body?: unknown): Promise<RawResponse | null> {
+  try {
+    return await rawRequest(f, method, url, body, {}, { redirect: 'manual' });
+  } catch (err) {
+    if (err instanceof UpstreamError) return null;
+    throw err;
+  }
+}
+
+async function readQuote(f: FetchLike, p: Plan): Promise<Price> {
+  const res = await callOrNull(f, 'POST', `${INTENTS_BASE}/payments?dryrun=true`, requestBody(p));
+  if (!res) throw new BridgeError('BRIDGE_UNAVAILABLE', UNAVAILABLE);
+  if (res.status !== 200) throw refusal(res);
+  const price = res.json?.status === 'dryrun' && res.json.id === null ? priceOf(res.json, p) : null;
+  if (!price) throw new BridgeError('QUOTE_MISMATCH', 'The quote that came back does not match the request, so it is not shown. Try again in a minute.');
+  return price;
+}
+
+/** An order by id or orderId; 'none' when there is none, null when that cannot be told. */
+async function readOrder(f: FetchLike, by: { id: string } | { orderId: string }): Promise<Record<string, any> | 'none' | null> {
+  const path = 'id' in by ? by.id : `order/${BRIDGE_APP_ID}/${by.orderId}`;
+  const res = await callOrNull(f, 'GET', `${INTENTS_BASE}/payments/${path}`);
+  if (res?.status === 429) throw new BridgeError('RATE_LIMITED', `${RATE_LIMITED} Do not pay again meanwhile.`, { httpStatus: 429 });
+  if (res?.status === 404 && obj(obj(res.json).error).code === 'paymentNotFound') return 'none';
+  const o = obj(res?.json);
+  if (res?.status !== 200 || typeof o.id !== 'string' || !UUID_RE.test(o.id)) return null;
+  if ('id' in by ? o.id !== by.id : o.orderId !== by.orderId) return null;
+  return o;
+}
+
+/** Stroops of a Horizon balance field (always 7 decimals), or null. */
+function stroops(v: unknown): bigint | null {
+  return typeof v === 'string' && /^\d{1,12}\.\d{7}$/.test(v) ? BigInt(v.replace('.', '')) : null;
+}
+
+/** Can this Stellar account receive this much USDC now? Unknown is not a yes. */
+async function requireTrustline(f: FetchLike, account: string, micros: bigint): Promise<void> {
+  const res = await callOrNull(f, 'GET', `${HORIZON_BASE}/accounts/${account}`);
+  const balances: Record<string, any>[] | null =
+    res?.status === 200 && res.json?.account_id === account && Array.isArray(res.json.balances) ? res.json.balances.map(obj) : null;
+  const unknown = () => new BridgeError('TRUSTLINE_UNKNOWN', 'It could not be checked whether this Stellar account can receive USDC. No order was created. Try again in a minute.');
+  if (res?.status !== 404 && !balances) throw unknown();
+  const line = balances?.find((b) => b.asset_code === 'USDC' && b.asset_issuer === BRIDGE_CHAINS.stellar.usdc);
+  if (!line || line.is_authorized !== true) {
+    throw new BridgeError('NO_USDC_TRUSTLINE', 'This Stellar account cannot receive USDC yet: it needs an authorized USDC trustline. The recipient must add one first. No order was created.');
+  }
+  const [limit, balance, buying] = [stroops(line.limit), stroops(line.balance), stroops(line.buying_liabilities)];
+  if (limit === null || balance === null || buying === null) throw unknown();
+  if (limit - balance - buying < micros * 10n) {
+    throw new BridgeError('TRUSTLINE_LIMIT', 'The USDC trustline of this Stellar account has no room for this amount. The recipient must raise its limit first. No order was created.');
+  }
+}
+
+// ---------------------------------------------------------------- order state
+
+type State = 'awaiting_payment' | 'processing' | 'completed' | 'expired' | 'bounced' | 'refunded' | 'needs_review' | 'unknown';
+
+const PROCESSING = new Set(['payment_payin_completed', 'payment_bridging', 'payment_payout_started']);
+const CONTACT = `Contact ${SUPPORT.email} with the rozoPaymentId.`;
+
+/** State and advice of an order. Money that arrived is read the same way as in payment_status. */
+export function bridgeState(o: Record<string, any>, nowMs: number): { state: State; guidance: string } {
+  const status = o.status;
+  if (status === 'payment_payout_completed' || status === 'payment_completed') return { state: 'completed', guidance: 'Done: the recipient has been paid. Nothing more to send.' };
+  if (status === 'payment_bounced') return { state: 'bounced', guidance: BOUNCED_GUIDANCE };
+  if (status === 'payment_refunded') return { state: 'refunded', guidance: REFUNDED_GUIDANCE };
+  if (fundsSeen(o)) return { state: 'processing', guidance: FUNDS_SEEN_GUIDANCE };
+  const unsettled = unsettledPayin(o);
+  // Never a top-up, also when the API allows one: the deposit address is not validated again here.
+  if (unsettled?.kind === 'underpaid') {
+    return { state: 'needs_review', guidance: `The amount received was short: ${unsettled.received} of ${unsettled.expected} ${unsettled.currency ?? ''}. Do NOT send more, do NOT pay again and do not create a new order. ${CONTACT}` };
+  }
+  if (unsettled) return { state: 'needs_review', guidance: unsettledGuidance(unsettled) };
+  if (status === 'payment_payout_review') {
+    return { state: 'needs_review', guidance: `The payment arrived and the payout waits for a check by the ROZO team. The money is safe. Do NOT pay again. ${CONTACT}` };
+  }
+  if (PROCESSING.has(status)) return { state: 'processing', guidance: 'Payment received; paying the recipient. Do NOT pay again; poll again in about 15 seconds.' };
+  if (status === 'payment_unpaid' || status === 'payment_started' || status === 'payment_expired') {
+    if (moneyDetected(obj(o.source), status)) return { state: 'processing', guidance: 'Funds detected. Do NOT pay again; poll again in about 15 seconds.' };
+    if (status === 'payment_expired' || Date.parse(String(o.expiresAt)) <= nowMs) {
+      return { state: 'expired', guidance: `Expired, no payment seen. Do not pay this order. If nothing was sent, get a new bridge_quote. If a payment was sent, do NOT pay again. ${CONTACT}` };
+    }
+    return { state: 'awaiting_payment', guidance: 'No payment seen yet. If it was already sent, wait and poll again in about 15 seconds; do not send it twice.' };
+  }
+  return { state: 'unknown', guidance: `The state of this order could not be read. Do NOT pay again. ${CONTACT}` };
+}
+
+type MemoType = 'text' | 'id' | 'hash' | 'return';
+
+/**
+ * The deposit memo exactly as the API gave it, null when there is none, 'unusable' when it cannot be sent as it is.
+ * The API names no memo type for its Stellar deposits; Rozo's own payers sign those as text, so that is the default.
+ */
+export function depositMemo(family: AddressFamily, src: Record<string, any>): { memo: string; type: MemoType | null } | null | 'unusable' {
+  const memo: unknown = src.receiverMemo;
+  if (memo === undefined || memo === null || memo === '') return family === 'stellar' ? 'unusable' : null;
+  // An EVM token transfer cannot carry a memo. Invisible characters and outer spaces get lost when copied.
+  if (family === 'evm' || typeof memo !== 'string' || memo !== memo.trim() || /(?! )[\p{C}\p{Z}]/u.test(memo)) return 'unusable';
+  if (family !== 'stellar') return { memo, type: null };
+  // A type field that is present must be a string: String(['id']) would read as a valid type.
+  const rawType: unknown = src.receiverMemoType;
+  if (rawType !== undefined && rawType !== null && typeof rawType !== 'string') return 'unusable';
+  const type = (rawType ?? 'text').toLowerCase().replace(/^memo_/, '');
+  const usable =
+    type === 'text' ? new TextEncoder().encode(memo).length <= 28
+    : type === 'id' ? /^(0|[1-9]\d{0,19})$/.test(memo) && BigInt(memo) < 2n ** 64n
+    : type === 'hash' || type === 'return' ? /^[0-9a-f]{64}$/i.test(memo)
+    : false;
+  return usable ? { memo, type: type as MemoType } : 'unusable';
+}
+
+/** The deposit instruction of an order that is exactly the confirmed payment and can still be paid. */
+function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: string, replayed: boolean, nowMs: number): ToolResult {
+  const base = { rozoPaymentId: o.id as string, quoteId, replayed, support: SUPPORT };
+  const price = priceOf(o, p);
+  const src = obj(o.source);
+  if (!price || src.receiverAddressContract) {
+    return fail('ORDER_MISMATCH', `The order does not match what the user confirmed. ${DO_NOT_REPEAT}`, base);
+  }
+  const { state, guidance } = bridgeState(o, nowMs);
+  if (state !== 'awaiting_payment') return fail('ORDER_NOT_PAYABLE', `This quote already has an order and it cannot be paid now. ${guidance}`, { ...base, state });
+  if (price.send !== send) {
+    return fail(
+      'PRICE_CHANGED',
+      'The price changed while the order was being created, so it is not what the user confirmed. Do NOT pay it. That unpaid order is left to expire and costs nothing. Quote again and ask the user to confirm the new quote.',
+      // No order id: it can be turned into a pay page link.
+      { quoteId },
+    );
+  }
+  const from = chainOf(p.from);
+  const to = chainOf(p.to);
+  const address = str(src.receiverAddress);
+  const memoOf = depositMemo(from.family, src);
+  const expiresMs = Date.parse(String(o.expiresAt));
+  // A Solana deposit address may be a program derived one; a Stellar one is shared, so it is useless without its memo.
+  const valid = address && (from.family === 'solana' ? solanaBytes(address) : canonicalAddress(from.family, address));
+  if (!valid || !Number.isFinite(expiresMs) || memoOf === 'unusable') {
+    return fail('DEPOSIT_INCOMPLETE', `The order carries no complete and usable deposit instruction. Do not pay it. ${DO_NOT_REPEAT}`, base);
+  }
+  if (isBlacklisted(address)) return fail('BLACKLIST_HIT', 'The deposit address matches a known compromised address. Do NOT send anything.', base);
+  const memo = memoOf?.memo ?? null;
+  const memoType = memoOf?.type ?? null;
+  const amount = fromMicros(send);
+  const expiresAt = new Date(expiresMs).toISOString();
+  return ok({
+    ...base,
+    state,
+    deposit: { chain: from.label, chainId: from.id, token: p.token, tokenAddress: sourceContract(p), address, amount, memo, ...(memoType ? { memoType } : {}), expiresAt },
+    recipient: { chain: to.label, chainId: to.id, token: 'USDC', address: p.address, amount: fromMicros(p.amount) },
+    fee: { token: p.token, amount: fromMicros(price.fee), includedInDeposit: true },
+    payPage: PAY_PAGE + o.id,
+    instructions: [
+      `Pay ONCE, from the user's own wallet, before ${expiresAt}: either on payPage, or by sending EXACTLY ${amount} ${p.token} on ${from.label} to deposit.address${memo ? ` with deposit.memo${memoType ? ` as a memo of type ${memoType}` : ''}` : ''}. Never both.`,
+      ...(memo ? ['The memo is required: a payment without it is not matched to this order.'] : []),
+      'Another chain, another token or a second payment needs manual handling. This server never holds keys or funds.',
+      'Then poll bridge_status with rozoPaymentId.',
+    ],
+  });
+}
+
+// ---------------------------------------------------------------- tools
+
+const chainList = (keys: BridgeChain[]): string => keys.map((k) => chainOf(k).label).join(', ');
+const planSchema = {
+  destinationChain: z.enum(CHAIN_KEYS).describe('Chain where the recipient gets USDC. An EVM address does not tell the chain: ask the user.'),
+  destinationAddress: z.string().max(80).describe('The recipient\'s wallet address on destinationChain, exactly as the user gave it.'),
+  amount: z.string().max(24).describe('USDC the recipient gets, exactly, as a decimal string such as "5" or "12.50" (0.01 to 10000).'),
+  sourceChain: z.enum(CHAIN_KEYS).describe('Chain the user pays from.'),
+  sourceToken: z.enum(['USDC', 'USDT']).describe('Token the user pays with. USDT only where bridge_supported lists it.'),
+  destinationToken: z.string().max(16).optional().describe('Token the recipient gets: only "USDC" (the default). If the user asked for another token, pass it: it is refused.'),
+};
+
+export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike; now?: () => number; forward?: ClientForward }): void {
+  const f = withClientIp(ctx.fetchFn, ctx.forward ?? null);
+  const now = ctx.now ?? (() => Date.now());
+
+  server.registerTool(
+    'bridge_supported',
+    {
+      title: 'Supported bridge routes',
+      description:
+        'Which chains and tokens can I bridge from, and on which chains can the recipient get USDC? Live list: USDC or USDT in, USDC out only. ' +
+        'Also returns the amount limits. Read-only, creates nothing.',
+      inputSchema: {},
+      annotations: { title: 'Supported bridge routes', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async () => {
+      try {
+        const res = await callOrNull(f, 'GET', `${INTENTS_BASE}/payments/supported`);
+        if (!res) throw new BridgeError('BRIDGE_UNAVAILABLE', UNAVAILABLE);
+        if (res.status !== 200) throw refusal(res);
+        if (!Array.isArray(res.json?.data)) throw new BridgeError('BRIDGE_UNAVAILABLE', UNAVAILABLE);
+        const rows: Record<string, any>[] = res.json.data.map(obj);
+        const live = (k: BridgeChain, token: string, field: 'providers' | 'destinationProviders') =>
+          rows.some((r) => String(r.chainId) === chainOf(k).id && r.tokenSymbol === token && Array.isArray(r[field]) && r[field].length > 0);
+        const row = (k: BridgeChain) => ({ chain: k, name: chainOf(k).label, chainId: chainOf(k).id });
+        return ok({
+          sources: CHAIN_KEYS.map((k) => ({ ...row(k), tokens: (['USDC', 'USDT'] as const).filter((t) => (t === 'USDC' || chainOf(k).usdt) && live(k, t, 'providers')) })).filter((r) => r.tokens.length > 0),
+          destinations: CHAIN_KEYS.filter((k) => live(k, 'USDC', 'destinationProviders')).map((k) => ({ ...row(k), tokens: ['USDC'] })),
+          limits: { minAmount: fromMicros(BRIDGE_MIN_MICROS), maxAmount: fromMicros(BRIDGE_MAX_MICROS), unit: 'USDC received' },
+          notes: `Fees come only from bridge_quote. A Stellar recipient needs a USDC trustline. ${NO_MEMO}`,
+        });
+      } catch (err) {
+        return fromError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'bridge_quote',
+    {
+      title: 'Quote a bridge payment',
+      description:
+        'What do I have to send so that this address gets exactly this much USDC on that chain? Returns the amount to send, the fee inside it, and a quoteId valid for 5 minutes. ' +
+        `Pay with USDC on ${chainList(CHAIN_KEYS)}, or USDT on ${chainList(CHAIN_KEYS.filter((k) => chainOf(k).usdt))}; the recipient always gets USDC. ` +
+        'Read-only: no order, no deposit address. Show the whole quote to the user before bridge_create_order. ' +
+        DESTINATION_LIMIT,
+      inputSchema: planSchema,
+      annotations: { title: 'Quote a bridge payment', readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    async (input) => {
+      try {
+        const p = planFrom(input);
+        if (p.to === 'stellar') await requireTrustline(f, p.address, p.amount);
+        const price = await readQuote(f, p);
+        const expiresMs = now() + BRIDGE_QUOTE_TTL_MS;
+        return ok({
+          quoteId: await newQuoteId(p, price.send, expiresMs),
+          expiresAt: new Date(expiresMs).toISOString(),
+          send: { chain: chainOf(p.from).label, chainId: chainOf(p.from).id, token: p.token, amount: fromMicros(price.send) },
+          fee: { token: p.token, amount: fromMicros(price.fee), includedInSend: true },
+          recipient: { chain: chainOf(p.to).label, chainId: chainOf(p.to).id, token: 'USDC', address: p.address, amount: fromMicros(p.amount) },
+          etaSeconds: price.eta,
+          next:
+            'Show the user the full destination address, chain, amount, the amount to send and the fee, and ask them to confirm. ' +
+            'Only after an explicit yes call bridge_create_order with the same inputs, sendAmount = send.amount and this quoteId, before expiresAt. ' +
+            `A transfer cannot be undone.${p.to === 'stellar' ? ` ${NO_MEMO}` : ''}`,
+        });
+      } catch (err) {
+        return fromError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'bridge_create_order',
+    {
+      title: 'Create a bridge order (after user confirmation)',
+      description:
+        'Turn a confirmed bridge_quote into one payable order. Call this ONLY after showing the quote to the user and getting their explicit confirmation of the destination address, chain and amount. ' +
+        'Create only one order per user request. Returns the deposit address, the exact amount, the memo if any, the expiry, rozoPaymentId and a hosted pay page. ' +
+        'The user pays once from their own wallet; this server never holds keys or funds, and an unpaid order expires at no cost. ' +
+        'Never retry on a timeout or an unknown outcome, and never take a new quote then, without first checking bridge_status with the same quoteId. One quoteId can only ever make one order. ' +
+        'quoteId only catches accidental changes since the quote; it does not prove that the user confirmed anything. ' +
+        DESTINATION_LIMIT,
+      inputSchema: {
+        ...planSchema,
+        sendAmount: z.string().max(24).describe('send.amount of the quote the user confirmed.'),
+        quoteId: z.string().max(128).describe('quoteId of that same quote.'),
+      },
+      annotations: { title: 'Create a bridge order', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ sendAmount, quoteId: rawQuoteId, ...input }) => {
+      try {
+        const p = planFrom(input);
+        const quoteId = rawQuoteId.trim();
+        const parts = QUOTE_ID_RE.exec(quoteId);
+        if (!parts) return fail('BAD_QUOTE_ID', 'quoteId must be the value returned by bridge_quote. Nothing was created.');
+        const send = toMicros(sendAmount.trim());
+        if (send === null || (await quoteDigest(p, send, parts[1]!, parts[2]!)) !== parts[3]) {
+          return fail('QUOTE_CHANGED', 'These values are not the ones of this quote. Nothing was created. Use exactly the quoted values, or quote again and ask the user to confirm the new quote.');
+        }
+        const orderId = await bridgeOrderId(quoteId);
+        const statusUnavailable = () =>
+          fail('STATUS_UNAVAILABLE', 'This quote already has an order, but its status is not available right now. Do not pay and do not take a new quote; check bridge_status with the same quoteId in a minute.', { quoteId });
+
+        // The order of this quote may exist already (repeated call, lost answer): it is returned, also past the quote time.
+        const existing = await readOrder(f, { orderId });
+        if (existing === null) return fail('BRIDGE_UNAVAILABLE', `${UNAVAILABLE} This call created nothing. Keep the same quoteId and check bridge_status with it first.`, { quoteId });
+        if (existing !== 'none') {
+          const shown = orderResult(existing, p, send, quoteId, true, now());
+          if (shown.isError || p.to !== 'stellar') return shown;
+          try {
+            await requireTrustline(f, p.address, p.amount);
+          } catch (err) {
+            if (!(err instanceof BridgeError)) throw err;
+            return fail(err.code, 'This quote already has an unpaid order, but the recipient cannot be confirmed as able to receive this USDC now. Do NOT pay it. Check the USDC trustline and its limit, then call this again with the same quoteId.', { rozoPaymentId: existing.id, quoteId });
+          }
+          // The payment may have arrived during that wait: decide on a fresh read, with nothing awaited after it.
+          const latest = await readOrder(f, { orderId });
+          if (latest === null || latest === 'none') return statusUnavailable();
+          return orderResult(latest, p, send, quoteId, true, now());
+        }
+
+        const expired = () => parseInt(parts[1]!, 36) <= now();
+        const refuseExpired = () => fail('QUOTE_EXPIRED', 'This quote has expired and has no order. Nothing was created. Quote again and ask the user to confirm the new quote.');
+        if (expired()) return refuseExpired();
+        const [fresh] = await Promise.all([readQuote(f, p), p.to === 'stellar' ? requireTrustline(f, p.address, p.amount) : null]);
+        // Again: a slow answer must not carry an expired quote through.
+        if (expired()) return refuseExpired();
+        if (fresh.send !== send) return fail('PRICE_CHANGED', 'The price has changed since this quote. Nothing was created. Quote again and ask the user to confirm the new quote.');
+
+        const res = await callOrNull(f, 'POST', `${INTENTS_BASE}/payments`, requestBody(p, orderId));
+        if ((res?.status === 200 || res?.status === 201) && UUID_RE.test(String(res.json?.id)) && res.json.orderId === orderId) {
+          if (res.status === 201) return orderResult(res.json, p, send, quoteId, false, now());
+          // 200 is a snapshot of an order that existed already: it may be paid by now, so only a fresh read decides.
+          const current = await readOrder(f, { id: res.json.id }).catch(() => null);
+          if (current === null || current === 'none' || current.orderId !== orderId) return statusUnavailable();
+          return orderResult(current, p, send, quoteId, true, now());
+        }
+        // A clear refusal created nothing. Everything else is settled by one read, never by a second create.
+        if (res && [400, 401, 403, 404, 422, 429].includes(res.status)) throw refusal(res);
+        const made = await readOrder(f, { orderId }).catch(() => null);
+        if (made !== null && made !== 'none') return orderResult(made, p, send, quoteId, true, now());
+        return fail(
+          'OUTCOME_UNKNOWN',
+          'It is not known whether the order was created. Do not pay anything and do not take a new quote. Wait about 30 seconds, then call bridge_status with this quoteId.',
+          { quoteId, httpStatus: res?.status ?? null, support: SUPPORT },
+        );
+      } catch (err) {
+        return fromError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'bridge_status',
+    {
+      title: 'Bridge order status',
+      description:
+        'Did my bridge payment arrive, and has the recipient been paid? Pass rozoPaymentId, or quoteId when bridge_create_order gave no clear answer. ' +
+        'Only for orders made with bridge_create_order; use payment_status for others. Read-only.',
+      inputSchema: {
+        rozoPaymentId: z.string().max(64).optional().describe('rozoPaymentId from bridge_create_order.'),
+        quoteId: z.string().max(128).optional().describe('quoteId from bridge_quote (use instead of rozoPaymentId).'),
+      },
+      annotations: { title: 'Bridge order status', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ rozoPaymentId, quoteId: rawQuoteId }) => {
+      try {
+        if ((rozoPaymentId === undefined) === (rawQuoteId === undefined)) return fail('INVALID_INPUT', 'Pass either rozoPaymentId or quoteId.');
+        const id = rozoPaymentId?.trim().toLowerCase();
+        const quoteId = rawQuoteId?.trim();
+        if (id !== undefined && !UUID_RE.test(id)) return fail('BAD_ROZO_PAYMENT_ID', 'rozoPaymentId must be a UUID.');
+        if (quoteId !== undefined && !QUOTE_ID_RE.test(quoteId)) return fail('BAD_QUOTE_ID', 'quoteId must be the value returned by bridge_quote.');
+        const o = await readOrder(f, id !== undefined ? { id } : { orderId: await bridgeOrderId(quoteId!) });
+        if (o === null) return fail('STATUS_UNAVAILABLE', 'The order status is not available right now. Do not pay again; retry in a minute.');
+        if (o === 'none') {
+          return quoteId !== undefined
+            ? fail('NO_ORDER', 'This quote has no order. If bridge_create_order was called less than 30 seconds ago, check once more. After that it is safe to call it again with the SAME quoteId and values: one quoteId can only make one order.')
+            : fail('ORDER_NOT_FOUND', 'No order has this rozoPaymentId. Check the id. Do not pay again.');
+        }
+        if (o.appId !== BRIDGE_APP_ID || !String(o.orderId).startsWith(ORDER_PREFIX)) {
+          return fail('NOT_A_BRIDGE_ORDER', 'This order was not made with bridge_create_order. Use payment_status.');
+        }
+        const src = obj(o.source);
+        const dst = obj(o.destination);
+        const { state, guidance } = bridgeState(o, now());
+        const refund = str(o.refundStatus, 32);
+        return ok({
+          rozoPaymentId: o.id,
+          status: str(o.status, 40),
+          state,
+          expiresAt: str(o.expiresAt, 40),
+          payin: { chainId: str(src.chainId, 16), token: str(src.tokenSymbol, 16), expected: str(src.amount, 40), received: str(src.amountReceived, 40), txHash: str(src.txHash) },
+          payout: { chainId: str(dst.chainId, 16), token: str(dst.tokenSymbol, 16), amount: str(dst.amount, 40), txHash: str(dst.txHash) },
+          ...(refund && refund !== 'none' ? { refund: { status: refund, txHash: str(o.refundTxHash) } } : {}),
+          guidance:
+            state === 'awaiting_payment'
+              ? `${guidance} To see the deposit instruction again, call bridge_create_order with the same quoteId and values: it returns this same order.`
+              : guidance,
+          support: SUPPORT,
+        });
+      } catch (err) {
+        return fromError(err);
+      }
+    },
+  );
+}

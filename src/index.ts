@@ -38,6 +38,9 @@ export interface Env {
   /** "1" / "true" registers the six gift card purchase tools (gift_*). Unset = hidden (beta, by
    *  invitation). The Router side has its own switches; this flag is not set in wrangler.toml. */
   EXPOSE_GIFT_TOOLS?: string;
+  /** "1" / "true" registers the four bridge tools (bridge_supported, bridge_quote, bridge_create_order,
+   *  bridge_status). Unset = hidden (beta); this flag is not set in wrangler.toml. */
+  EXPOSE_BRIDGE_TOOLS?: string;
 }
 
 function flagOn(v: string | undefined): boolean {
@@ -55,6 +58,10 @@ export function agentCheckoutToolsEnabled(env: Env): boolean {
 
 export function giftToolsEnabled(env: Env): boolean {
   return flagOn(env.EXPOSE_GIFT_TOOLS);
+}
+
+export function bridgeToolsEnabled(env: Env): boolean {
+  return flagOn(env.EXPOSE_BRIDGE_TOOLS);
 }
 
 export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch, env: Env = {}): Promise<Response> {
@@ -79,6 +86,7 @@ export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch,
     acCredential: agentCheckout ? acCredentialFromRequest(request) : { state: 'missing' },
     gift,
     giftCredential: gift ? giftCredentialFromRequest(request) : { state: 'missing' },
+    bridge: bridgeToolsEnabled(env),
   });
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,

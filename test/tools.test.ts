@@ -866,3 +866,89 @@ describe('payment_options service lookup', () => {
     for (const s of ['po', 'Namecheap']) expect((await call(s)).body.error.code).toBe('UNKNOWN_SERVICE');
   });
 });
+
+describe('payment_status: money the order status does not show', () => {
+  const FUTURE = new Date(Date.now() + 3600_000).toISOString();
+  const PAST = new Date(Date.now() - 3600_000).toISOString();
+  const source = { chainId: '900', tokenSymbol: 'USDT', receiverAddress: 'dep', amount: '5.12', amountReceived: null, txHash: null };
+  const earlierPayment = { detected: true, chainId: '56', chainName: 'BNB Chain' };
+  const short = { direction: 'underpay', expectedAmount: '5.12', receivedAmount: '3', remainingAmount: '2.12', excessAmount: '0', currency: 'USDT', canTopUp: true };
+  const status = async (payment: any, env: Env = {}) =>
+    JSON.parse((await rpc('tools/call', { name: 'payment_status', arguments: { rozoPaymentId: ID } }, mockFetch({ payment }).fn, 'test-chan', env)).result.content[0].text);
+  const invitesPayment = /awaiting deposit|unfunded|create a fresh|nothing was lost|sending exactly|completes it/i;
+
+  it('earlierPayment: funds seen, never pay or create again, whatever the bridge flag', async () => {
+    for (const env of [{}, { EXPOSE_BRIDGE_TOOLS: '1' }]) {
+      for (const over of [
+        { status: 'payment_unpaid', expiresAt: FUTURE },
+        { status: 'payment_unpaid', expiresAt: FUTURE, amountMismatch: short },
+        { status: 'payment_expired', expiresAt: PAST },
+        { status: 'payment_expired', expiresAt: PAST, appId: 'rozoAgent', orderId: 'mcp_b_x' },
+      ]) {
+        const p = await status({ ...over, source, earlierPayment }, env);
+        expect(p.moneyDetected).toBe(true);
+        expect(p.guidance).toMatch(/already seen for this order\. Do NOT pay again and do not create a replacement order\. Contact ROZO support \(hi@rozo\.ai\) with the order id/);
+        expect(p.guidance).not.toMatch(invitesPayment);
+        expect(p.unsettledPayin?.canTopUp ?? false).toBe(false);
+      }
+    }
+  });
+
+  it('a settled invoice wins over earlierPayment and keeps its text', async () => {
+    const settledStatus = async (payment: any) => {
+      const { fn } = mockFetch({ payment });
+      const router = (async (url: string, init?: RequestInit) =>
+        url.startsWith(`${MPP_BASE}/invoice-status`)
+          ? new Response(JSON.stringify({ coinbase: { settled: true, status: 'COMPLETED' } }), { status: 200 })
+          : fn(url, init)) as unknown as typeof fetch;
+      return JSON.parse((await rpc('tools/call', { name: 'payment_status', arguments: { rozoPaymentId: ID } }, router)).result.content[0].text);
+    };
+    const DONE = 'Done: the Coinbase invoice is settled.';
+    for (const over of [{ status: 'payment_unpaid', expiresAt: FUTURE }, { status: 'payment_expired', expiresAt: PAST }]) {
+      expect((await settledStatus({ ...over, source })).guidance).toBe(DONE);
+      const p = await settledStatus({ ...over, source, earlierPayment });
+      expect(p).toMatchObject({ coinbaseSettled: true, moneyDetected: true, guidance: `${DONE} Do NOT pay again.` });
+      expect((await settledStatus({ ...over, source, earlierPayment, amountMismatch: short })).guidance).toBe(
+        `${DONE} Nothing more to send, although this order itself received a different amount. Do NOT pay again.`,
+      );
+    }
+  });
+
+  it('without a detected earlierPayment nothing changes', async () => {
+    for (const e of [undefined, null, {}, { detected: false }]) {
+      expect((await status({ status: 'payment_unpaid', expiresAt: FUTURE, source, earlierPayment: e })).guidance).toBe('Awaiting deposit. Poll again in about 10 seconds.');
+      expect((await status({ status: 'payment_expired', expiresAt: PAST, source, earlierPayment: e })).guidance).toBe('Expired unfunded. Nothing was lost; create a fresh order if needed.');
+    }
+  });
+
+  it('refunded, with or without a recorded pay-in: do not pay again, no replacement before the refund arrives', async () => {
+    for (const payin of [{}, { txHash: 'abc123', amountReceived: '5.12' }]) {
+      const p = await status({ status: 'payment_refunded', refundStatus: 'sent', expiresAt: PAST, source: { ...source, ...payin } });
+      expect(p.moneyDetected).toBe(true);
+      expect(p.guidance).toMatch(/was refunded\. Do NOT pay again.*do not create a replacement order until the refund has arrived/);
+      expect(p.guidance).not.toMatch(invitesPayment);
+      expect(p.guidance).not.toMatch(/poll again/i);
+    }
+  });
+
+  it('create_deposit_order: a reused order on which funds were seen gives no deposit instruction', async () => {
+    const create = async (over: object) => {
+      const payment = { status: 'payment_unpaid', expiresAt: FUTURE, source: { ...source, receiverAddress: DEPOSIT }, ...over };
+      const out = await rpc('tools/call', { name: 'create_deposit_order', arguments: { url: LINK, chainId: '900', tokenSymbol: 'USDT' } }, mockFetch({ payment }).fn);
+      return { isError: Boolean(out.result.isError), text: out.result.content[0].text as string };
+    };
+    const plain = await create({});
+    expect(plain.isError).toBe(false);
+    expect(plain.text).toContain(DEPOSIT);
+    for (const over of [{ earlierPayment }, { status: 'payment_expired', earlierPayment }]) {
+      const { isError, text } = await create(over);
+      const p = JSON.parse(text);
+      expect(isError).toBe(true);
+      expect(p.error.code).toBe('ORDER_ALREADY_FUNDED');
+      expect(p.error.message).toMatch(/already seen for this order\. Do NOT pay again and do not create a replacement order\. Contact ROZO support/);
+      expect(p.rozoPaymentId).toBe(ID);
+      expect(p.deposit).toBeUndefined();
+      expect(text).not.toContain(DEPOSIT);
+    }
+  });
+});

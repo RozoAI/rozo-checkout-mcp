@@ -1,9 +1,12 @@
 /**
- * Compromised / attacker addresses. Mirrors @rozoai/checkout blacklist.json
- * (sync 2026-08-08) plus later entries from the operator's security table.
+ * Compromised / attacker addresses: @rozoai/checkout blacklist.json plus the operator's security table.
+ * Synced 2026-12-25, 113 entries in total: 22 in ADDRESSES and 91 in HASHED.
+ * By owner decision, additions are stored only as hashes: add to HASHED, never to ADDRESSES.
  * A deposit address that matches is never returned to the caller.
  */
-const ADDRESSES = [
+import { sha256Hex } from './sha256';
+
+export const ADDRESSES = [
   'GD2UZOA5RFWILHTPQL6CDTLIT6XPEGZQXJX4NWQC7ZU7DCEXK5NSQ2GH',
   '0x8FE7155119d2975780c9e19B07dD98393965Bc2a',
   '0xa9E3Da13EF5eADFC6EcB2BB6BDddE95016B567dB',
@@ -28,13 +31,116 @@ const ADDRESSES = [
   'GD5TX5OAMDJ4JMGJSANBGKVL2YIPRGHVIZWD2KQYLIJRJNAMIQVSGERI',
 ];
 
+/** Lowercase hex SHA-256 of the normalized address (see norm), sorted. */
+export const HASHED = [
+  '03293d38c0944e78c7175044e11c4173be3bdedf1ff22655bbe3c4eaa6a376ea',
+  '06dbe24e90942817decd2ef9d0bd6a01203f8dd9736ffc750e25889860c457f6',
+  '13d2e42f2873ced727ac225af2665becd8bf9f12e65212d9ff3c56fe3e32864f',
+  '160a68469b5a92c94f3f8053645070be2f7e6a024c89ce4797687ad1fa686744',
+  '1719eec9383d0ea1138ed34f576e0c7c78f637541473f0d2f29d9b3238592a1a',
+  '1a7557b4d4828c3db663d7b6844f0d787f946f5dcd867b5fa86f90230ef7dea2',
+  '1ce6482072bf74f6444b7cc312d525a1592ca7762376cf80a4dd39649f9602ce',
+  '2662900f6b595787d418c0a0efb499e68f21e3dcd071c9676259c5faa5e1f23f',
+  '26ea8ea81410e25c85f8dbe159cdc445b8c86762b2dcc5e4e99330cf125ad3fa',
+  '28517186fe1a836c1d2bcdefc019818bb2984abdbf724918923dd52b232fc4e4',
+  '28949d22b8979ae587b772bdd86c2f182cfa3764812ee991da90db6e4c5685e4',
+  '28d964b3338d7928b660aac457afce3a38ef3cec4ca696a66bfcab4c0e0b1ddc',
+  '2d4d3607013109e7841b07eb18225128255c491b21152195ced2699ce8a2df9c',
+  '316868be32514fc101f9daa8bb1b1b83ed2f94530bf156dc8c2562fc62bd36b5',
+  '3398e44ab6657ccee39d8eeb7424dfb3a64ec51764de4012f3bfc126895dc535',
+  '35936327a2a2c9066ff2a4e8cb4be42aec544f52ed99182c87f052e4b943f5cc',
+  '398f2c863e9abb0fb2d424bbcca23a75cedea59130c086c435da85e171470c23',
+  '3aafafca381b58efc5fc2f99c2607c8e5dae335b0cba942ea71a3d040a1c0399',
+  '44fb25719d1cf08a8bbe482fab6acada0feb25690b476516fe96bf23f9cd5114',
+  '4f601deaba67e59f8eb8b2c48301eeeca5ced4bb565a79ae58527fd5a258e0b5',
+  '50335743991902f5f39d312b34176332b89cabd69d5a5d8bf4466cc28f50877f',
+  '50f3f53fd9649b53d68e820ea52748ed8b1a538b493e4af6af9ffd20b5a7e165',
+  '519e351541f916cfc8b5c0acbcffff9db7ed096f5f21d06170c90ad2b6cc1a8c',
+  '5420edaf35bfeeceba0625c544c843d11f0ce720a3b95f2a16b53aa90d3ae6f3',
+  '5775cd06bcff2271a7e7782b89bae1a1f2e37eac9e7ddd4a1dfc9b5afa31c228',
+  '58042d3ae66aa982bfb4d7ad67b6fdb8bd172cbd622d428a7a252298f980dd99',
+  '5b2bc4a5240496454452d50e8a36a556de4dcdeeb5cea962e90849201cdfd46d',
+  '5ec113af62cea4dbf32de22193ac06ada372e70ac0338e9e3eece2a826aad541',
+  '5fe24cbfdd15880534c356af62bf9a33c419f86b4c936230ac973b41e519c380',
+  '6093f85add8cb4b3d2835eb5fca5f6d7a0c83fae9b529caccf8fbdbb1348a5fb',
+  '649088a0b1bee670de5d007780a2a2f3cea763116ad916db1577c8c188836d9d',
+  '6689a4d981856ffeccd07ff2f7a5dc1eaac3b865aab7413611e2ffc675afb3f0',
+  '68b0142431b3c517bea27b26664ce8c36422f0ad1e0eaf73b19caee0902b7a4b',
+  '68bdd90f6f5edf6f568abe48b267d9b88beb8f5c9605b6c0202d303e0b00f3f6',
+  '6d56ad89548cf7abbfaae321188cc3a3aebdf4075b8655322e689a2640454ecb',
+  '771ec43db91a4f1a9fdfb8ef1265359dde031a19d1876a74fc5aa24fe62a6079',
+  '7a0ff484e2e7ce6845b471b483758a34fd8c873525e346a43d7a87c01d6d43c7',
+  '7c097ffb6ed83a8c2834c2ca298b98296b169ad98c7d56c598c2cbc1b29f1a95',
+  '7dcc88a5915fd3bb011664a4b7337265bdd5a7221e4e405ac31a9c82cdf8e4cd',
+  '7ea778713a85bed6197c032c8efaf7ad8e70fae8fb1992ef80eef0fce0f80dcd',
+  '7ecb6114cdb853406393111d66cf256a399e334b1be8f040a773d800631c88d9',
+  '7ee752e82edcfc9ccd2bc57417a8ae99d9a431cfeac6c459baaa29c43135dfdb',
+  '7fd91dcf0f4ef236223d6e8f76c571337c584b170028e635e3930ed2d9f194d0',
+  '82975582151f55c2d340df1710939356879be5220d09f4f5dc1e15d8251c879d',
+  '8315d0721fefdc72704698e61d64c30629ee981b6a04aab1bd70a721936d836f',
+  '8ab61be195de10e8f72cbd6330b0db77acf13f079068d0fd5f5593ab2cd9da12',
+  '8f1f4a7da353b4da5e27c22e030661ad91cc3d38bb09979198114f8c291beb2f',
+  '93180caec3dba8782077e24844949521d055cb70f4fddc6603edfc27fa1a13de',
+  '944838cd6d53a1b8455a848b0f2cc70aef3c8c52f2fb3470d99c41c6fc267b1e',
+  '9666359f3b20a5d8e75a76c4dddc109ae6ea75ce054a29c2b9e0fac2f4c1a21b',
+  '9efa23e7811996e9b97a7928dd33a5f7f425092d3181839527b44fcab9e3d933',
+  'a183b58c613bab3476b030876bf54b1956c37b9b28be098c613901351684004e',
+  'a61e1bfb6d51184a87b92997238123ea0e1482e40b4286349c9a78abc4448190',
+  'a831f5afdb1543622f9c2feeb1df22ac111ba96655a64c1e4c8abe9b5449f500',
+  'add71c72517cc32bf03776fa058d1cc2cdb6b79dbd3fbddfe4b861b7d82ca99b',
+  'af16539e99587a96da85093c69b341b958926ef73588c34ecf7bddc4b1b1a4ee',
+  'b00805e9af2f8eb748a7cd0a947b40ed6853e1a26d62e7b65229da750d61495a',
+  'b10dc513daed4d3c97968506e443905e5489c2b26c9b2c836cae8a017aaf35c3',
+  'b69ca816680f61e9622f19d2c7d1a3f8f292e901d0de4f4e6c0d3b94bf084696',
+  'b78f32966c7aa744d8bc444ddb619b62e17fd21369a8d9263e44cfabce17bef6',
+  'b83302f4d86966a20fd46271842294cd25604b8e79ad0b68e0190d6671b4036f',
+  'bb952620c6c06ecb923b1dfa12b86e6db612df5e76e778d589d5a8a3ad64b36c',
+  'beeffc644b26dacb8f34593e232fc938a0f7b010c163ee4441564987944538a8',
+  'c03fcaea4c37f3b832918312b3bb11adc3b9ca92cdc1622bcfa05f588b0263e1',
+  'c179dfd5a3d46242f4f3576f3de4d0834d783a4a8ef74043b082d7c7d1449ae9',
+  'c2a7dbc9d71f7a185f0eb748cfbde2fcaaa79a58d70afb08073da1366aa1b943',
+  'cddb985df991e0e0171a202dfadf8e5aeab8c203660e5ba455fa163b933b3d78',
+  'ce19a260ddd9b1154b183483d743158a4cc1c96367502a6b1cea0c83f04ff5e8',
+  'd0117498c6254a6b52298417fba4fbc74f821e77d68c99b87558f02985597198',
+  'd2b2f79dddc7e681421db980062ec0154cf8a40604968bfc73f18a9d1dae70ff',
+  'd2ccdaabb21586e86594ae59e00a0da10a4d056040b01d6f772ee6becd447adb',
+  'd65473f136dfe13e3aed84b22bdcd77542b3ee5ad313dcdd96057d81f7982e6a',
+  'd80b7a2c4986371057e8d76d161aafd63a7fbd012e3c59c4852a992832e4d5bc',
+  'dc4d173199b76f44e4a2f984e444fb5edd68aea8e798a8ebc4eecb58dfa38d6c',
+  'dea3e6028814cec1cb89fd4d9ad4af7b5acbf35e6d49c99d3b1bf2f2af397815',
+  'e13d0e53c9d2c3ced4240ead807a9a7d77e4e9cdbe22c6902632de46b37b4bfd',
+  'e192903ed53babe7f69d261575327f7fffd4418b93de4a7994eb25dc11e3fdf4',
+  'e1e22aac262f5cf1e62950f7493c2896763d042b0d97d4745f23d3768613868d',
+  'e29c952d1d4e002cfa844adceb9dc092cd80bce48ef2c88e317d6e93f3958dc4',
+  'e30b31544f49ee257e9021a574cbefa835ccbe06777074d913ae504df101a01e',
+  'e55bfd29d6d39b3b8372891f19fd1f9f39d2066b0f515b6ad8e134abe5d64b94',
+  'e8c0e65f8b1907ac09a23c3429918dfae85f92734837192422201f34c2b71f21',
+  'eab26c9ef72df0d1a876cb55190b86a36539db6d690bdee2de1eed548cc81f19',
+  'ec356b09f90f6b71eb09670cc36f9adbb9b6be33f03c68011159156cc8857ab0',
+  'f15b304c435978c2af0010de0ba9fc457c0a07caeb66c4ee3033cd9687aa1c7f',
+  'f557e52787dd9873b78c1d6d8196df6f80f78b5fdf3c0358f74e092a300dcd2b',
+  'f5e119dab01f8b635d44e07e0411d98b1ad285485c0765293c4d232d33bb07ad',
+  'f6e4b0c74bbdd51e5eee64f02db6bcf0574ad894e1926a75598d418df0668dbd',
+  'f7b2a0a2af0a8092a7f233d1d5eb9225b7935fc852b2d6ea35635e100f55e17f',
+  'f84c7c832d82b5dcd0e6428f3696b46e798d0fb0c813a1cf78e75a473b822c97',
+  'fd543e9f514b6ea03d43c00ef5f8ea0b564b6d8e7c11a95bfd112e52eeb539eb',
+];
+
 function norm(a: string): string {
   const t = a.trim();
-  return /^0x[0-9a-fA-F]{40}$/.test(t) ? t.toLowerCase() : t;
+  // The prefix is matched in either case too: "0X…" is the same EVM address.
+  return /^0x[0-9a-f]{40}$/i.test(t) ? t.toLowerCase() : t;
 }
 
-const INDEX = new Set(ADDRESSES.map(norm));
-
-export function isBlacklisted(address: unknown): boolean {
-  return typeof address === 'string' && address.trim() !== '' && INDEX.has(norm(address));
+/** Matches an address against a plaintext list and a list of hashes. */
+export function blacklistMatcher(plain: readonly string[], hashed: readonly string[]): (address: unknown) => boolean {
+  const index = new Set(plain.map(norm));
+  const hashes = new Set(hashed);
+  return (address) => {
+    if (typeof address !== 'string' || address.trim() === '') return false;
+    const n = norm(address);
+    return index.has(n) || hashes.has(sha256Hex(n));
+  };
 }
+
+export const isBlacklisted: (address: unknown) => boolean = blacklistMatcher(ADDRESSES, HASHED);

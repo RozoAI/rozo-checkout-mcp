@@ -219,6 +219,34 @@ and the server instructions do not mention them. The Router API has its own swit
 - Enabling them is a manual deploy like any other (`npx wrangler deploy --var EXPOSE_GIFT_TOOLS:true`, owner
   approved); the deploy process is unchanged.
 
+### Bridge (beta, hidden)
+
+Four tools that offer the bridge of the rozo.ai chat (Scan & Pay): the user pays USDC or USDT on one chain and the
+recipient gets an exact amount of USDC on another. They are registered only when the Worker variable
+`EXPOSE_BRIDGE_TOOLS` is `1` or `true`; it is not set in `wrangler.toml`, so `tools/list` does not show them and the
+server instructions do not mention them.
+
+| Tool | Input | What it does |
+| --- | --- | --- |
+| `bridge_supported` | none | `GET /payments/supported`, limited to the routes below, plus the amount limits. |
+| `bridge_quote` | `{ destinationChain, destinationAddress, amount, sourceChain, sourceToken, destinationToken? }` | `POST /payments?dryrun=true` (stores nothing): the amount to send, the fee and a `quoteId` valid for 5 minutes. |
+| `bridge_create_order` | the same, plus `{ sendAmount, quoteId }` | `POST /payments`, only after the user confirmed the quote: deposit address, exact amount, memo, expiry, `rozoPaymentId` and pay page. |
+| `bridge_status` | `{ rozoPaymentId }` or `{ quoteId }` | Order state and what to do next. |
+
+- The recipient gets USDC on Base, Solana, Ethereum, Arbitrum, BNB Chain, Polygon, HyperEVM or Stellar, 0.01 to 10,000
+  per order. No USDT payout. The payer uses USDC on those chains, or USDT on Solana, Ethereum, Arbitrum, BNB Chain or
+  Polygon.
+- Calls run keyless as the Intents app `rozoAgent`, the same as the chat, with the caller IP forwarded like the Stellar
+  wallet tools.
+- Address format and checksum, blacklist, amount and route are checked before any network call. A Stellar recipient
+  must have an authorized USDC trustline with room for the amount (read from Horizon at quote and at create).
+- One `quoteId` makes at most one order: the order is looked up before it is created. After an unknown outcome, call
+  `bridge_status` with the same `quoteId`. It is an unkeyed digest that catches accidental changes, not a security token:
+  the user is protected by checking destination, chain and amount and by paying from their own wallet.
+- The price is read again before the create. The API cannot bind it, so if it still moves in between, the order is not
+  shown for payment and expires unpaid.
+- No recipient memo is supported, so do not use it for exchange deposits that need one.
+
 ### Stellar wallet tools
 
 Fund a Stellar address with USDC (and optionally XLM) from one stablecoin payment. Keyless: calls `payment-api /funding/*` as the public app, rate limited per IP. The server never asks for or holds a Stellar secret key or an EVM key: your own wallet pays the deposit and signs the Stellar transaction.
@@ -479,7 +507,7 @@ Deployment needs owner approval and is not automated here (merging does not depl
 pins the Cloudflare account that owns the `rozo.ai` zone and the `mcp.rozo.ai` custom domain route, so a
 deploy is `npx wrangler deploy` from a clean checkout of `main`.
 
-Worker secret `ROZO_PROXY_SECRET` (optional): lets `/funding/*` calls forward the caller IP so keyless
+Worker secret `ROZO_PROXY_SECRET` (optional): lets `/funding/*` and bridge calls forward the caller IP so keyless
 users are not one user (`src/client-ip.ts`). Its value is the MCP-only Supabase secret
 `ROZO_PROXY_SECRET_MCP`, not the shared proxy secret of intentapiv4/apiv2. It rotates independently, in two
 places: `supabase secrets set ROZO_PROXY_SECRET_MCP` (rozo-intents-api) and
