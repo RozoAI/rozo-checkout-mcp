@@ -538,7 +538,7 @@ describe('idempotency_key that looks like a credential', () => {
     for (const k of bad) {
       const out = await call('gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: k }, fn);
       expect(out.isError).toBe(true);
-      expect(out.payload.error.code).toBe('BAD_VALUE');
+      expect(out.payload.error.code).toBe(k.startsWith('key-ac_') ? 'BAD_VALUE' : 'CREDENTIAL_IN_ARGUMENT');
       expect(out.payload.idempotency_key).toBeUndefined();
       expect(out.raw).not.toContain(k);
       expect(out.raw).not.toMatch(/gb_live_[A-Za-z0-9_-]{8}/i);
@@ -1049,5 +1049,123 @@ describe('results are an allowlist of documented fields', () => {
       expect(out.summary).toMatch(/More products exist: refine the query\.$/);
       expect(out.raw).not.toMatch(/ABCD-EFGH|gb_/);
     }
+  });
+});
+
+describe('a credential in any tool argument is refused before any request', () => {
+  const VALID: Record<string, Record<string, unknown>> = {
+    gift_catalog_search: { query: 'netflix', country: 'US', limit: 5, cursor: '0' },
+    gift_product_detail: { product_id: 'netflix-usa' },
+    gift_quote: { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', face_amount: '25', chainId: '8453', tokenSymbol: 'USDC' },
+    gift_create_order: { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'key-00000001' },
+    gift_order_status: { order_id: BRANDS[0]!.orderId },
+    gift_list_orders: {},
+  };
+
+  it('covers every argument of every tool, in every form, with the same text and no echo', async () => {
+    const { fn, calls } = router();
+    const tools = (await list(ON, fn)).filter((t) => String(t.name).startsWith('gift_'));
+    expect(tools.map((t) => t.name).sort()).toEqual(GIFT_TOOLS);
+    const split = `${GB.slice(0, 20)}\u200b ${GB.slice(20)}`;
+    for (const tool of tools) {
+      const args = Object.keys(tool.inputSchema.properties ?? {});
+      // A new argument has to be added here, and is then checked like the others.
+      expect(args.sort()).toEqual(Object.keys(VALID[tool.name]!).sort());
+      for (const arg of args) {
+        for (const value of [GB, GB2, AK, AC, `x${GB}`, `see ${GB} please`, GB.toUpperCase(), split]) {
+          const res = await handleMcp(mcpRequest('tools/call', { name: tool.name, arguments: { ...VALID[tool.name], [arg]: value } }, HDR), fn, ON);
+          const raw = await res.text();
+          expect(JSON.parse(raw).result.isError, `${tool.name}.${arg}`).toBe(true);
+          expect(raw, `${tool.name}.${arg}`).toMatch(/must never be pasted into the chat .* revoke it now, create a new one/);
+          for (const x of [GB, GB2, AK, AC, GB.slice(0, 20), GB.toUpperCase()]) expect(raw).not.toContain(x);
+        }
+      }
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('an argument no tool has is never sent', async () => {
+    const { fn, calls } = router();
+    await handleMcp(mcpRequest('tools/call', { name: 'gift_list_orders', arguments: { note: GB2, [GB2]: 1 } }, HDR), fn, ON);
+    expect(JSON.stringify(calls)).not.toContain(GB2);
+  });
+
+  it('tools/list and the chainId error do not publish the internal chain ids', async () => {
+    const { fn } = router();
+    expect(JSON.stringify(await list(ON, fn))).not.toMatch(/\b5042\b|\b42220\b/);
+    const { face_amount: _omit, ...q } = VALID.gift_quote!;
+    expect((await call('gift_quote', { ...q, chainId: '2' }, fn)).raw).not.toMatch(/\b5042\b|\b42220\b/);
+  });
+
+  it('chainId, tokenSymbol, package_id and query outside the contract are refused without a call', async () => {
+    const { fn, calls } = router();
+    const { face_amount: _omit, ...q } = VALID.gift_quote!;
+    for (const bad of [{ chainId: '2' }, { chainId: 2 }, { chainId: 'base' }, { chainId: ' 8453' }, { tokenSymbol: 'US DC' }, { tokenSymbol: '' }, { package_id: 'a\nb' }, { package_id: 'x'.repeat(257) }]) {
+      const res = await handleMcp(mcpRequest('tools/call', { name: 'gift_quote', arguments: { ...q, ...bad } }, HDR), fn, ON);
+      expect(((await res.json()) as any).result.isError, JSON.stringify(bad)).toBe(true);
+    }
+    expect((await call('gift_catalog_search', { query: 'a/b?c=1' }, fn)).payload.error.code).toBe('BAD_VALUE');
+    expect(calls).toHaveLength(0);
+    expect((await call('gift_catalog_search', { query: "Dunkin' D&B" }, fn)).isError).toBe(false);
+  });
+
+  it('a provided but invalid cursor is an error, never the first page', async () => {
+    const { fn, calls } = router();
+    for (const cursor of ['', ' ', '\t', ' 50', '50 ']) {
+      const out = await call('gift_catalog_search', { cursor }, fn);
+      expect(out.payload.error).toEqual({ code: 'BAD_VALUE', message: expect.stringMatching(/cursor must be the next_cursor/) });
+    }
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('an amount is shown complete or not at all', () => {
+  const b = BRANDS[0]!;
+  const Q = { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' };
+  const askQuote = (extra: Record<string, unknown>) => call('gift_quote', Q, fixed({ status: 200, json: { ...quote(b), ...extra } }).fn);
+  const askOrder = (extra: Record<string, unknown>) => call('gift_order_status', { order_id: b.orderId }, fixed({ status: 200, json: { ...unpaid(b), ...extra } }).fn);
+  const usdc = (amount: unknown) => ({ amount, currency: 'USDC' });
+  /** `whole` integer digits and `frac` decimals, with a recognizable end. */
+  const long = (whole: number, frac: number) => `${'9'.repeat(whole)}.${'1'.repeat(frac - 1)}7`;
+
+  it('every amount field is complete at 40, 41 and 49 characters, in quotes and orders', async () => {
+    for (const amount of [long(21, 18), long(22, 18), long(30, 18)]) {
+      expect([40, 41, 49]).toContain(amount.length);
+      const quoted = await askQuote({ face: usdc(amount), total: usdc(amount), service_fee: usdc(amount), network_fee: usdc(amount), source_estimate: usdc(amount) });
+      expect(quoted.summary.split(`${amount} USDC`)).toHaveLength(6);
+      expect(quoted.summary).toMatch(/explicit confirmation/);
+      const ordered = await askOrder({ face: usdc(amount), total: usdc(amount), service_fee: usdc(amount), network_fee: usdc(amount) });
+      expect(ordered.summary.split(`${amount} USDC`)).toHaveLength(5);
+      expect(ordered.summary).toContain('pay exactly');
+    }
+  });
+
+  const BAD = [long(31, 18), long(30, 19), 30.5, null, undefined, '1e3', ''].map(usdc).concat(['30.5', null, { amount: '1', currency: 'US DC' }] as any[]);
+  it.each(['face', 'total', 'service_fee', 'network_fee', 'source_estimate'])('a quote whose %s is not exact cannot be confirmed or ordered', async (field) => {
+    for (const bad of BAD) {
+      const out = await askQuote({ [field]: bad });
+      expect(out.payload).toMatchObject({ status: 'not_orderable', reason: 'amount_not_exact', quote_id: null });
+      expect(out.summary).toMatch(/do NOT ask the user to confirm it and do not order it/);
+      expect(out.raw).not.toMatch(/999999|explicit confirmation/);
+      expect(out.raw).not.toContain(b.quoteId);
+    }
+  });
+
+  it.each(['face', 'total', 'service_fee', 'network_fee'])('an order whose %s is not exact shows no payment instruction', async (field) => {
+    for (const bad of BAD) {
+      const out = await askOrder({ [field]: bad });
+      expect(out.payload.next_action).toEqual({ type: 'do_not_pay', reason: 'instruction_invalid' });
+      expect(out.raw).not.toMatch(/999999|pay exactly|receiverAddress/);
+    }
+  });
+
+  it('long names and ids are complete too', async () => {
+    const product_id = 'p'.repeat(127) + 'z', package_id = `${product_id}<&>${'1'.repeat(124)}z`, brand = 'B'.repeat(199) + 'z';
+    const item = { ...catalogItem(product_id, brand), packages: [{ package_id, face_amount: '123456789.99' }] };
+    const out = await call('gift_product_detail', { product_id }, fixed({ status: 200, json: item }).fn);
+    expect(package_id).toHaveLength(256);
+    for (const x of [product_id, package_id, brand, '123456789.99 USD']) expect(out.summary).toContain(x);
+    const o = await askOrder({ brand, package_id });
+    expect(o.summary).toContain(`${brand} ${package_id}, face`);
   });
 });

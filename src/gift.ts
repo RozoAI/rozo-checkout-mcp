@@ -53,6 +53,13 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const PRODUCT_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
 /** The Router's face_amount format: a plain decimal, at most 9 integer digits and 2 decimals. */
 const FACE_RE = /^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/;
+const CURSOR_HELP = 'cursor must be the next_cursor of the previous page, unchanged. Leave it out for the first page.';
+/** The Router's query characters. */
+const QUERY_RE = /^[\p{L}\p{N} ._'&-]*$/u;
+/** Chains the Router can take a gift payment from (all switches on). The product's purchase_schema says which are open.
+ *  Checked in the handler only and never listed in a schema or message: some chain ids are kept out of tools/list. */
+const SOURCE_CHAINS: ReadonlySet<string> = new Set(['1', '56', '137', '900', '1500', '1600', '5042', '8453', '9133', '42161', '42220', '728126428', 'lightning']);
+const CHAIN_HELP = 'chainId must be one of the source chain ids listed in the purchase_schema of gift_product_detail.';
 const PRODUCT_ID_HELP = 'product_id must be 1 to 128 lowercase letters, digits, dashes and underscores, as returned by gift_catalog_search, for example "netflix-usa".';
 /** The Router's catalog cursor: a page offset as a string (purchase-api.ts openCatalogList). */
 const CURSOR_RE = /^(?:0|[1-9]\d{0,4})$/;
@@ -86,11 +93,10 @@ type ToolResult = {
 };
 
 /** Strip control characters and anything that looks like a credential. */
-function clean(v: unknown, max = 300): string {
+function clean(v: unknown): string {
   return String(v ?? '')
     .replace(/[\p{Cc}\p{Cf}]/gu, ' ')
-    .replace(CREDENTIAL_SHAPES, (m) => `${m.slice(0, 2)}_<redacted>`)
-    .slice(0, max);
+    .replace(CREDENTIAL_SHAPES, (m) => `${m.slice(0, 2)}_<redacted>`);
 }
 
 /**
@@ -121,6 +127,26 @@ export function scrub(v: unknown, depth = 0, underClaim = false): unknown {
   return v;
 }
 
+/** Fixed answer for a credential in a tool argument. The value is never repeated and nothing is sent. */
+export const CREDENTIAL_IN_ARGUMENT =
+  'An argument of this call looks like a credential, so nothing was sent. A credential must never be pasted into the chat or a tool argument. ' +
+  'Tell the user to treat it as exposed: revoke it now, create a new one, and set it only as a header on this MCP connector.';
+
+/**
+ * A credential shape anywhere in a tool argument: any string or key, at any
+ * depth and in any letter case, also when split by spaces or invisible characters.
+ */
+export function holdsCredential(v: unknown): boolean {
+  if (typeof v === 'string') return CREDENTIAL_IN_TEXT.test(v) || CREDENTIAL_IN_TEXT.test(v.replace(/[\p{Cc}\p{Cf}\s]/gu, ''));
+  if (Array.isArray(v)) return v.some(holdsCredential);
+  return !!v && typeof v === 'object' && Object.entries(v).some(([k, x]) => holdsCredential(k) || holdsCredential(x));
+}
+
+/** Schema error text: an argument the schema refuses never reaches the shared guard, but gets the same answer. */
+const argError = (help?: string) => ({ error: (issue: { input?: unknown }) => (holdsCredential(issue.input) ? CREDENTIAL_IN_ARGUMENT : help) });
+/** A string argument of at most `max` characters. */
+const arg = (max: number, help?: string) => z.string(argError(help)).max(max, argError(help));
+
 /** An anchored validation pattern -> its unanchored body, so masking uses exactly the issued shape. */
 const body = (re: RegExp) => re.source.replace(/^\^/, '').replace(/\$$/, '');
 
@@ -133,6 +159,7 @@ const body = (re: RegExp) => re.source.replace(/^\^/, '').replace(/\$$/, '');
  * the bare "gb_live_..." in help text are left untouched.
  */
 const CREDENTIAL_SHAPES = new RegExp(`${body(TOKEN_RE)}|${body(AC_CREDENTIAL_RE)}|${body(AK_KEY_RE)}`, 'g');
+const CREDENTIAL_IN_TEXT = new RegExp(CREDENTIAL_SHAPES.source, 'i');
 
 /** Mask credential-shaped substrings without truncating (summaries can be long). */
 export function maskCredentials(text: string): string {
@@ -307,12 +334,13 @@ function fromThrown(kind: Kind, extra: Record<string, unknown> = {}): ToolResult
   return fail('OUTCOME_UNKNOWN', kind === 'create' ? UNKNOWN_CREATE : UNKNOWN_READ, extra);
 }
 
-function s(v: unknown, max = 200): string {
-  return typeof v === 'string' || typeof v === 'number' ? clean(v, max) : '?';
+/** A value of a response view, complete ("?" when it was dropped). Never cut here: the views bound every length. */
+function s(v: unknown): string {
+  return typeof v === 'string' || typeof v === 'number' ? clean(v) : '?';
 }
 
 function money(m: any): string {
-  return m && typeof m === 'object' ? `${s(m.amount, 40)} ${s(m.currency, 16)}` : '?';
+  return m && typeof m === 'object' ? `${s(m.amount)} ${s(m.currency)}` : '?';
 }
 
 const CHAIN_NAMES: Record<string, string> = {
@@ -320,7 +348,7 @@ const CHAIN_NAMES: Record<string, string> = {
 };
 
 function chainLabel(id: unknown): string {
-  const k = s(id, 20);
+  const k = s(id);
   return CHAIN_NAMES[k] ? `${CHAIN_NAMES[k]} (chainId ${k})` : `chainId ${k}`;
 }
 
@@ -361,7 +389,13 @@ const decimal = match(DECIMAL_RE), face = match(FACE_RE), time = match(ISO_RE), 
 const uuid = match(UUID_RE), productId = match(PRODUCT_RE), packageId = label(256);
 /** Reason codes are fixed words, for example quote_expired; digits are refused so nothing code-like passes. */
 const reasonCode = match(/^[a-z]+(?:_[a-z]+)*$/);
-const amountOf = fields({ amount: orNull(decimal), currency: symbol, bps: count });
+const amountFields = fields({ amount: orNull(decimal), currency: symbol, bps: count });
+/** An amount that is present but unusable stays visible as {}, so amountsComplete refuses it instead of missing it. */
+const amountOf: Shape = (v) => amountFields(v) ?? {};
+/** Every amount the user has to confirm is there and exact. Optional ones count only when the Router sent them. */
+const amountsComplete = (x: any): boolean =>
+  ['face', 'total', 'service_fee'].every((k) => x[k]) &&
+  ['face', 'total', 'service_fee', 'network_fee', 'source_estimate'].every((k) => x[k] === undefined || (typeof x[k].amount === 'string' && typeof x[k].currency === 'string'));
 const sourceOf = fields({ chainId: chain, tokenSymbol: symbol });
 const rangeOf = fields({ min: face, max: face, step: face, currency: symbol });
 
@@ -391,10 +425,17 @@ const detailView = fields({
     }),
   }),
 });
-const quoteView = fields({
+const quoteFields = fields({
   quote_id: orNull(uuid), status: oneOf('payable', 'indicative'), reason: reasonCode, product_id: productId, package_id: orNull(packageId), amount_type: oneOf('custom'),
   face: amountOf, supplier: amountOf, service_fee: amountOf, network_fee: amountOf, total: amountOf, source: sourceOf, source_estimate: amountOf, expires_at: orNull(time),
 });
+/** A payable quote whose id, source or any amount is not exact cannot be confirmed: it loses its quote_id. */
+function quoteView(raw: unknown): Record<string, any> | undefined {
+  const q = quoteFields(raw);
+  if (!q || q.status !== 'payable') return q;
+  const complete = q.quote_id && q.source?.chainId && q.source.tokenSymbol && amountsComplete(q);
+  return complete ? q : { ...q, status: 'not_orderable', reason: 'amount_not_exact', quote_id: null };
+}
 /** Every order field except next_action, which has its own rules (see orderView). */
 const orderFields = fields({
   order_id: uuid, product_id: productId, brand: label(200), country: match(/^[A-Z]{2}$/), package_id: orNull(packageId), amount_type: oneOf('custom'),
@@ -427,7 +468,7 @@ function errorView(json: any): Record<string, any> {
  * or would be altered by output cleaning: such a value is never shown.
  */
 function exact(v: unknown): string | null {
-  return typeof v === 'string' && v !== '' && !/\s/.test(v) && clean(v, v.length) === v ? v : null;
+  return typeof v === 'string' && v !== '' && !/\s/.test(v) && clean(v) === v ? v : null;
 }
 
 /** The payment fields this server understands. Any other one may matter for the payment, so its presence blocks it. */
@@ -474,7 +515,7 @@ function nextActionView(o: any, nowMs: number): Record<string, unknown> | undefi
   const na = o.next_action;
   if (na?.type === 'pay') {
     const reason = notPayable(o) ?? (time(na.pay_by) !== undefined && Date.parse(na.pay_by) <= nowMs ? 'expired' : null);
-    const payment = reason ? null : paymentOf(na);
+    const payment = reason || !amountsComplete(orderFields(o)) ? null : paymentOf(na);
     return payment ? { type: 'pay', payment, pay_by: na.pay_by } : { type: 'do_not_pay', reason: reason ?? 'instruction_invalid' };
   }
   if (na?.type === 'open_owner_claim_page') {
@@ -495,9 +536,9 @@ const ordersView = (raw: unknown, nowMs: number) => fields({ orders: list((o) =>
 /** One-paragraph summary of an order, from orderView output only (never from a raw Router order). */
 function summarizeOrder(o: any): string {
   const head =
-    `Order ${s(o?.order_id, 64)} (${s(o?.brand, 40)} ${choiceText(o)}, face ${money(o?.face)}, total ${money(o?.total)}${feeText(o)}): ` +
-    `payment_status ${s(o?.payment_status, 40)}; payout ${s(o?.payout?.status, 40)}; supplier_settlement ${s(o?.supplier_settlement?.status, 40)}; ` +
-    `fulfillment_status ${s(o?.fulfillment_status, 40)}.`;
+    `Order ${s(o?.order_id)} (${s(o?.brand)} ${choiceText(o)}, face ${money(o?.face)}, total ${money(o?.total)}${feeText(o)}): ` +
+    `payment_status ${s(o?.payment_status)}; payout ${s(o?.payout?.status)}; supplier_settlement ${s(o?.supplier_settlement?.status)}; ` +
+    `fulfillment_status ${s(o?.fulfillment_status)}.`;
   if (o?.payment_detected === true) return `${head} ${PAYMENT_SEEN}`;
   return `${head} ${nextActionText(o?.next_action)}`;
 }
@@ -550,7 +591,7 @@ function nextActionText(na: any): string {
 
 /** The chosen package, or "custom amount" (the Router then sends package_id null, amount_type "custom"). */
 function choiceText(x: any): string {
-  return x?.amount_type === 'custom' ? 'custom amount' : s(x?.package_id, 256);
+  return x?.amount_type === 'custom' ? 'custom amount' : s(x?.package_id);
 }
 
 /** A face amount as whole hundredths (no floats), or null when it is not in the Router's format. */
@@ -575,23 +616,26 @@ function outsideRange(face: string, detail: any): ToolResult | null {
 }
 
 function rangeText(r: any): string {
-  return `from ${s(r?.min, 20)} to ${s(r?.max, 20)} ${s(r?.currency, 8)} in steps of ${s(r?.step, 20)}`;
+  return `from ${s(r?.min)} to ${s(r?.max)} ${s(r?.currency)} in steps of ${s(r?.step)}`;
 }
 
 function summarizeQuote(q: any): string {
-  const base = `Quote for ${s(q?.product_id, 128)} ${choiceText(q)}: face ${money(q?.face)}, total ${money(q?.total)}${feeText(q)}${q?.source_estimate ? `; estimated amount to send ${money(q.source_estimate)}` : ''}; source ${s(q?.source?.tokenSymbol, 16)} on ${chainLabel(q?.source?.chainId)}.`;
-  if (q?.status === 'payable' && q.quote_id) {
+  const base = `Quote for ${s(q?.product_id)} ${choiceText(q)}: face ${money(q?.face)}, total ${money(q?.total)}${feeText(q)}${q?.source_estimate ? `; estimated amount to send ${money(q.source_estimate)}` : ''}; source ${s(q?.source?.tokenSymbol)} on ${chainLabel(q?.source?.chainId)}.`;
+  if (q?.status === 'not_orderable') {
+    return `Quote for ${s(q.product_id)}: it cannot be shown exactly here, so do NOT ask the user to confirm it and do not order it. Try gift_quote again later, or the user can buy on the Rozo website.`;
+  }
+  if (q?.status === 'payable') {
     return (
-      `${base} Payable quote_id ${s(q?.quote_id, 64)}, expires at ${s(q?.expires_at, 40)}. ` +
+      `${base} Payable quote_id ${s(q?.quote_id)}, expires at ${s(q?.expires_at)}. ` +
       'Show these amounts and every fee to the user and get explicit confirmation before calling gift_create_order. ' +
       'total is not the amount to send: the exact source amount (with network and bridge fee) appears in next_action.payment.amount after the order is created; show it to the user before they pay.'
     );
   }
-  return `${base} Indicative only (status ${s(q?.status, 20)}${q?.reason ? `, reason ${s(q.reason, 64)}` : ''}): it cannot be ordered.`;
+  return `${base} Indicative only (status ${s(q?.status)}${q?.reason ? `, reason ${s(q.reason)}` : ''}): it cannot be ordered.`;
 }
 
 function catalogLine(i: any): string {
-  return `${s(i?.brand, 40)} (${s(i?.product_id, 128)}, ${s(i?.country, 8)}, ${s(i?.face_currency, 8)}, ${s(i?.purchase_status, 20)}, inventory ${s(i?.inventory_status, 20)})`;
+  return `${s(i?.brand)} (${s(i?.product_id)}, ${s(i?.country)}, ${s(i?.face_currency)}, ${s(i?.purchase_status)}, inventory ${s(i?.inventory_status)})`;
 }
 
 export interface GiftContext {
@@ -610,6 +654,12 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     if (ctx.credential.state === 'ok') return ctx.credential.value;
     return ctx.credential.state === 'malformed' ? fail('GIFT_CREDENTIAL_MALFORMED', MALFORMED) : fail('GIFT_CREDENTIAL_REQUIRED', CREDENTIAL_REQUIRED);
   };
+
+  /** The only way a gift tool is registered: the credential guard runs before every handler, for every argument. */
+  const tool = ((name: string, config: any, handler: (args: any, extra: any) => Promise<ToolResult>) =>
+    (server.registerTool as any).call(server, name, config, async (args: any, extra: any) =>
+      holdsCredential(args) ? fail('CREDENTIAL_IN_ARGUMENT', CREDENTIAL_IN_ARGUMENT) : handler(args, extra),
+    )) as unknown as typeof server.registerTool;
 
   /** A read (or quote) call: 2xx JSON object -> summary + the documented server fields. */
   async function read(path: string, cred: string | null, view: (raw: unknown) => Record<string, any> | undefined, summarize: (j: any, raw: any) => string, method: 'GET' | 'POST' = 'GET', body?: unknown): Promise<ToolResult> {
@@ -630,7 +680,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     }
   }
 
-  server.registerTool(
+  tool(
     'gift_catalog_search',
     {
       title: 'Search gift cards',
@@ -640,10 +690,10 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'Works anonymously when the catalog is public; otherwise uses the buyer credential set on the MCP connection. ' +
         'purchase_status "buyable" means it can be quoted and ordered; "browse_only" means not purchasable now.',
       inputSchema: {
-        query: z.string().max(64).optional().describe('Brand or product words, for example "netflix" or "openai".'),
-        country: z.string().max(2).optional().describe('ISO 3166-1 alpha-2 country, for example "US".'),
-        limit: z.number().int().min(1).max(100).optional().describe('Page size, 1 to 100 (default 50).'),
-        cursor: z.string().max(5).optional().describe('next_cursor of the previous page, with the same query, country and limit.'),
+        query: arg(64).optional().describe('Brand or product words, for example "netflix" or "openai".'),
+        country: arg(2).optional().describe('ISO 3166-1 alpha-2 country, for example "US".'),
+        limit: z.number(argError()).int().min(1).max(100).optional().describe('Page size, 1 to 100 (default 50).'),
+        cursor: arg(5, CURSOR_HELP).optional().describe('next_cursor of the previous page, with the same query, country and limit.'),
       },
       annotations: { title: 'Search gift cards', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -651,6 +701,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       const gate = optionalCred();
       if ('content' in gate) return gate;
       const qs = new URLSearchParams();
+      if (query && !QUERY_RE.test(query)) return fail('BAD_VALUE', 'query may contain only letters, digits, spaces and . _ - \' &.');
       if (query && query.trim()) qs.set('query', query.trim());
       if (country && country.trim()) {
         const c = country.trim().toUpperCase();
@@ -658,10 +709,9 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         qs.set('country', c);
       }
       if (limit !== undefined) qs.set('limit', String(limit));
-      const page = (cursor ?? '').trim();
-      if (page) {
-        if (!CURSOR_RE.test(page)) return fail('BAD_VALUE', 'cursor must be the next_cursor of the previous page, unchanged.');
-        qs.set('cursor', page);
+      if (cursor !== undefined) {
+        if (!CURSOR_RE.test(cursor)) return fail('BAD_VALUE', CURSOR_HELP);
+        qs.set('cursor', cursor);
       }
       const q = qs.toString();
       return read(`/v1/catalog${q ? `?${q}` : ''}`, gate.cred, catalogView, (j, raw) => {
@@ -672,12 +722,12 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
           : raw.next_cursor !== null && raw.next_cursor !== undefined ? ' More products exist: refine the query.' : '';
         return items.length
           ? `${items.length}${of} gift card product(s): ${items.map(catalogLine).join('; ')}. Use gift_product_detail for packages.${more}`
-          : `No gift card products ${page ? 'on this page' : 'match'}.`;
+          : `No gift card products ${cursor ? 'on this page' : 'match'}.`;
       });
     },
   );
 
-  server.registerTool(
+  tool(
     'gift_product_detail',
     {
       title: 'Gift card packages',
@@ -685,7 +735,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'Live packages (face amounts), the custom amount range when the product has one, and the purchase schema (accepted package_id values and payment sources) of one gift card product. ' +
         'Use this, not gift_quote, to browse and compare face amounts. Works without a credential when the catalog is public. Read only.',
       inputSchema: {
-        product_id: z.string().max(128).describe('product_id from gift_catalog_search, for example "netflix-usa".'),
+        product_id: arg(128).describe('product_id from gift_catalog_search, for example "netflix-usa".'),
       },
       annotations: { title: 'Gift card packages', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -697,15 +747,15 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       return read(`/v1/catalog/${encodeURIComponent(id)}`, gate.cred, detailView, (j) => {
         const pk = Array.isArray(j.packages) ? j.packages : [];
         return (
-          `${catalogLine(j)}. Packages: ${pk.map((p: any) => `${s(p?.package_id, 256)} (face ${s(p?.face_amount, 20)} ${s(j.face_currency, 8)})`).join(', ') || 'none'}. ` +
-          (j.range ? `Custom face_amount ${rangeText(j.range)}. ` : '') +
+          `${catalogLine(j)}. Packages: ${pk.map((p: any) => `${s(p?.package_id)} (face ${s(p?.face_amount)} ${s(j.face_currency)})`).join(', ') || 'none'}. ` +
+          (j.range?.min && j.range.max && j.range.step ? `Custom face_amount ${rangeText(j.range)}. ` : '') +
           'Use purchase_schema for accepted payment sources, then gift_quote.'
         );
       });
     },
   );
 
-  server.registerTool(
+  tool(
     'gift_quote',
     {
       title: 'Quote a gift card',
@@ -716,15 +766,13 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'status "payable" returns a quote_id that can be ordered before expires_at, after the user confirms the amounts. ' +
         'status "indicative" is a price estimate only and cannot be ordered. Nothing is paid by this call.',
       inputSchema: {
-        product_id: z.string().max(128).describe('For example "netflix-usa".'),
-        package_id: z.string().max(256).optional().describe('package_id from gift_product_detail, for example "netflix-usa<&>30". Send either this or face_amount, not both.'),
-        face_amount: z
-          .string({ error: 'face_amount must be a decimal string such as "25" or "25.50", not a number.' })
-          .max(20)
+        product_id: arg(128).describe('For example "netflix-usa".'),
+        package_id: arg(256).optional().describe('package_id from gift_product_detail, for example "netflix-usa<&>30". Send either this or face_amount, not both.'),
+        face_amount: arg(20, 'face_amount must be a decimal string such as "25" or "25.50", not a number.')
           .optional()
           .describe('Custom card value in the card currency, as a decimal string with at most 2 decimals, for example "25" or "25.50". Only when gift_product_detail shows a range (min, max, step). Send instead of package_id.'),
-        chainId: z.union([z.string().max(20), z.number().int()]).describe('Source chain id as listed in purchase_schema, for example "8453" (Base) or "1500" (Stellar).'),
-        tokenSymbol: z.string().max(16).describe('Source token, for example "USDC".'),
+        chainId: z.union([z.string().regex(CHAIN_RE, argError(CHAIN_HELP)), z.number().int()], argError(CHAIN_HELP)).describe('Source chain id as listed in purchase_schema, for example "8453" (Base) or "1500" (Stellar).'),
+        tokenSymbol: arg(16).regex(SYMBOL_RE, argError('tokenSymbol must be 1 to 16 letters and digits, for example "USDC".')).describe('Source token, for example "USDC".'),
       },
       annotations: { title: 'Quote a gift card', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
@@ -736,6 +784,8 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       // Exactly one by presence; an empty string counts as sent and is then an invalid value.
       if ((package_id === undefined) === (face_amount === undefined)) return fail('BAD_VALUE', INPUT_REASONS.send_exactly_one!);
       const pkg = package_id?.trim();
+      if (!SOURCE_CHAINS.has(String(chainId))) return fail('BAD_VALUE', CHAIN_HELP);
+      if (pkg !== undefined && /[\p{Cc}\p{Cf}]/u.test(pkg)) return fail('BAD_VALUE', 'package_id must be exactly as returned by gift_product_detail.');
       if (pkg === '') return fail('BAD_VALUE', 'package_id must not be empty; use a package_id from gift_product_detail.');
       const face = face_amount;
       if (face !== undefined) {
@@ -746,12 +796,12 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         const refused = detail?.status === 200 ? outsideRange(face, detailView(detail.json)) : null;
         if (refused) return refused;
       }
-      const body = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId).trim(), tokenSymbol: tokenSymbol.trim() } };
+      const body = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId), tokenSymbol } };
       return read('/v1/quotes', cred, quoteView, summarizeQuote, 'POST', body);
     },
   );
 
-  server.registerTool(
+  tool(
     'gift_create_order',
     {
       title: 'Order a gift card (after user confirmation)',
@@ -762,8 +812,8 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'never retry with a different key. The result holds the payment instruction (next_action.payment); a next_action of type do_not_pay means the order must not be paid. The user pays it once from their own wallet. ' +
         'The card code is never returned here; when ready, only the original buyer claims it on the owner claim page with their Passkey.',
       inputSchema: {
-        quote_id: z.string().max(64).describe('quote_id of a payable quote from gift_quote.'),
-        idempotency_key: z.string().max(128).describe('One UUID per purchase confirmation (8 to 128 chars of A-Z a-z 0-9 _ -, never containing gb_, ak_ or ac_). Reuse it unchanged on retries.'),
+        quote_id: arg(64).describe('quote_id of a payable quote from gift_quote.'),
+        idempotency_key: arg(128).describe('One UUID per purchase confirmation (8 to 128 chars of A-Z a-z 0-9 _ -, never containing gb_, ak_ or ac_). Reuse it unchanged on retries.'),
       },
       annotations: { title: 'Order a gift card', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -798,14 +848,14 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     },
   );
 
-  server.registerTool(
+  tool(
     'gift_order_status',
     {
       title: 'Gift card order status',
       description:
         'Read one gift card order: payment_status, payout, supplier_settlement and fulfillment_status (four separate stages) and next_action. Read only. ' +
         'Needs the buyer credential on the MCP connection. Never returns the card code.',
-      inputSchema: { order_id: z.string().max(64).describe('order_id from gift_create_order or gift_list_orders.') },
+      inputSchema: { order_id: arg(64).describe('order_id from gift_create_order or gift_list_orders.') },
       annotations: { title: 'Gift card order status', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async ({ order_id }) => {
@@ -817,7 +867,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     },
   );
 
-  server.registerTool(
+  tool(
     'gift_list_orders',
     {
       title: 'My gift card orders',

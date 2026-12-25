@@ -200,6 +200,10 @@ and the server instructions do not mention them. The Router API has its own swit
   and every field is valid: amount as an exact decimal string, address and memo complete at any length, no unknown
   field. Otherwise `next_action` is `{ type: "do_not_pay", reason }`. The Router's fees are listed and nothing is added
   up here; the amount to send is only `next_action.payment.amount`.
+- A quote or order amount (face, total, fees, estimate) is shown complete or not at all. A payable quote with an
+  amount that is not exact becomes `status: "not_orderable"` without a `quote_id`.
+- Every tool refuses a call whose arguments contain a credential shape (`gb_live_`, `ak_`, `ac_`) before any request
+  (`CREDENTIAL_IN_ARGUMENT`), and asks the user to revoke that credential and create a new one.
 - No tool can claim or reveal a card code. Only documented fields are returned; as a second layer,
   card material keys (`pin`, `card_code`, `claim_code`, `redemption_code`, `ack_token`, `secret`, `delivery`) are
   removed at any depth and credential shapes are masked.
