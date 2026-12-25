@@ -4,10 +4,10 @@
 // the real surface of this checkout. No network, read-only git.
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { changelogProblem, releases } from './changelog.mjs';
 
 const base = process.argv[2] ?? 'HEAD^1';
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
-const hasHeading = (changelog, version) => changelog.split('\n').some((l) => l.startsWith(`## [${version}]`));
 
 // Throws, and so fails the check, when the base commit is not there (a clone that is too shallow).
 const commit = git('rev-parse', '--verify', `${base}^{commit}`).trim();
@@ -26,8 +26,9 @@ if (beforeText === null) {
   } else {
     const problems = [];
     if (before.version === now.version) problems.push(`the version is still ${now.version}: change package.json and src/version.ts`);
-    if (!hasHeading(readFileSync('CHANGELOG.md', 'utf8'), now.version)) problems.push(`CHANGELOG.md has no heading for ${now.version}`);
-    if (hasHeading(atBase('CHANGELOG.md') ?? '', now.version)) problems.push(`CHANGELOG.md had a heading for ${now.version} before this change: use a new version`);
+    const problem = changelogProblem(readFileSync('CHANGELOG.md', 'utf8'), now.version);
+    if (problem) problems.push(problem);
+    if (releases(atBase('CHANGELOG.md') ?? '').some((r) => r.version === now.version)) problems.push(`CHANGELOG.md had a heading for ${now.version} before this change: use a new version`);
     if (problems.length > 0) {
       console.error(`FAIL: the public tool surface changed, but ${problems.join('; ')}.`);
       process.exit(1);

@@ -243,7 +243,7 @@ describe('advice for an order that must not be paid', () => {
 
   it('an order that is not the quoted one: bridge_status by quoteId says do not pay it, by id that it cannot tell', async () => {
     const twists: Record<string, (o: any) => void> = {
-      recipient: (o) => (o.destination = { ...o.destination, receiverAddress: o.destination.receiverAddress === G ? stellar(8) : EVM_DEPOSIT }),
+      recipient: (o) => (o.destination = { ...o.destination, receiverAddress: o.destination.receiverAddress === G ? stellar(8) : '0x' + 'ef'.repeat(20) }),
       price: (o) => Object.assign(o.source, { amount: '5.06', fee: '0.06' }),
       amount: (o) => { o.source.amount = '6.05'; o.destination = { ...o.destination, amount: '6' }; },
     };
@@ -257,7 +257,7 @@ describe('advice for an order that must not be paid', () => {
       const byId = await call('bridge_status', { rozoPaymentId: ORDER_ID }, b.fn, on('1000'));
       expect(byId.p.guidance.startsWith(NOT_COMPARED)).toBe(true);
       expect(byId.p.guidance).toContain(`If bridge_create_order answered PRICE_CHANGED or ORDER_MISMATCH for this order, it ${DEAD.replace('This order ', '')}`);
-      for (const { text } of [out, byQuote]) if (what !== 'recipient') hidden(text);
+      for (const { text } of [out, byQuote, byId]) hidden(text);
     }
   });
 

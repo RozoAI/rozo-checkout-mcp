@@ -581,8 +581,9 @@ spends a balance) and `payment_instructions` (the answer can carry what to pay o
 `x402`, `agent_checkout`), as booleans. No configuration value is returned.
 
 `surface.snapshot.json` records the same tool list for the committed `wrangler.toml`. CI fails when it is not the real one,
-and when it changed without a new version and a `CHANGELOG.md` heading for it. For a deliberate change: bump `package.json`
-and `src/version.ts`, add the heading, then `npm run surface:update`.
+and when it changed without a new version that is the newest release in `CHANGELOG.md` (`## [1.2.3] - 2026-01-31` and some
+text). For a deliberate change: bump `package.json` and `src/version.ts`, add the release, then `npm run surface:update`. The
+test knows only the kinds of line that `wrangler.toml` has today; a new kind is added in `test/surface.test.ts`.
 
 ## How to change the order cap
 
