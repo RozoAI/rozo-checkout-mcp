@@ -33,6 +33,8 @@ text change the patch version. "Hidden" tools are not registered on the public s
   suggested only if nothing was sent. Only an open unpaid order, and a checkout order whose open invoice and order both
   allow it, still ask for money; otherwise `canTopUp` is `false`, and `remaining` and, with no money seen, `expected` are `null`.
 - `payment_status` reads an order with one of the two marks of a bridge order by the bridge rules.
+- `payment_status` by id and by link decide on the same reading of both upstream answers: a payment that only the router has
+  seen stops every request for money, and a Payment Session is settled only once captured.
 - Gift order tools (hidden): clearer warnings for an order on a chain not offered here, an expired quote and a repeated create.
 - Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
 

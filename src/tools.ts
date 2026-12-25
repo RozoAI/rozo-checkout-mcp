@@ -32,6 +32,7 @@ import {
   bridgeMoneyDetected,
   bridgeState,
   checkoutAdvice,
+  checkoutState,
   fundsSeen,
   isBridgeOrder,
   moneyDetected,
@@ -363,7 +364,7 @@ async function createAlphaOrder(api: Api, now: () => number, link: ParsedLink, r
 }
 
 /** payment_status for a TRON / TON (or any) order tracked by its Coinbase link. */
-async function statusByLink(api: Api, link: ParsedLink): Promise<ToolResult> {
+async function statusByLink(api: Api, now: () => number, link: ParsedLink): Promise<ToolResult> {
   const st = await api.invoiceStatusByLink(link.linkId);
   // No answer here may be followed by a payment: the order itself, with its amount and expiry, is not read.
   const no = (text: string, settling = false) => noPayment(text, { ref: 'linkId', settling });
@@ -379,30 +380,24 @@ async function statusByLink(api: Api, link: ParsedLink): Promise<ToolResult> {
     return fail(`HTTP_${st.status}`, no('Payment status is unavailable right now. Do not pay again; retry in a minute.', true), { linkId: link.linkId });
   }
   const d = st.json;
-  const phase = alphaStatusPhase(d, link.linkId);
   if (typeof d.pl_id !== 'string' || canonicalLinkId(d.pl_id) !== canonicalLinkId(link.linkId)) {
     return fail('STATUS_MISMATCH', no('The status answer is for a different link. Do not pay again; retry in a minute.', true), { linkId: link.linkId });
   }
+  // The same decision as by id. Without the order there is no amount or expiry, so it never asks for money.
+  const state = checkoutState(null, d, link.linkId);
+  const { phase, guidance } = checkoutAdvice(state, now());
   const rp = typeof d.rozo_payment_id === 'string' && /^[0-9a-f-]{36}$/i.test(d.rozo_payment_id) ? d.rozo_payment_id.toLowerCase() : null;
   return ok({
     linkId: link.linkId,
     rozoPaymentId: rp,
-    phase: phase || 'pending',
-    settled: phase === 'settled',
+    phase,
+    settled: state.settled,
     payinConfirmed: d.payin?.confirmed === true,
-    // The same reading as phase: a Payment Session is settled only once captured.
-    coinbaseSettled: d.coinbase ? phase === 'settled' : null,
-    coinbaseStatus: str(d.coinbase?.status),
-    routerState: str(d.routerState?.status),
+    coinbaseSettled: d.coinbase ? state.settled : null,
+    coinbaseStatus: state.invoiceStatus,
+    routerState: state.routerState,
     support: SUPPORT,
-    guidance:
-      phase === 'settled'
-        ? no('Done: the Coinbase invoice is settled.', true)
-        : phase === 'review'
-          ? no('The payment needs manual review. Do NOT pay again; contact ROZO support.')
-          : phase === 'paid'
-            ? no('Payment received; settling the invoice. Do NOT pay again; poll again in about 30 seconds.', true)
-            : no('No confirmed payment yet. If you already sent it, wait and poll again in about 30 seconds; do not pay again.', true),
+    guidance,
   });
 }
 
@@ -741,8 +736,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     },
     async ({ rozoPaymentId, url }) => {
       try {
-        if (url !== undefined && rozoPaymentId !== undefined) return fail('INVALID_INPUT', 'Pass either rozoPaymentId or url, not both.');
-        if (url !== undefined) return await statusByLink(ctx.api, parseCoinbaseLink(url));
+        if (url !== undefined && rozoPaymentId !== undefined) throw new InputError('INVALID_INPUT', 'Pass either rozoPaymentId or url, not both.');
+        if (url !== undefined) return await statusByLink(ctx.api, now, parseCoinbaseLink(url));
         const id = assertRozoPaymentId(rozoPaymentId);
         const payment = await ctx.api.getPayment(id);
         // A bridge order pays a wallet, not an invoice: the bridge rules decide, and they never ask for a top-up.
@@ -755,31 +750,32 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         }
         const source = payment?.source ?? {};
         const status = str(payment?.status);
-        const unsettled = bridge ? null : unsettledPayin(payment);
+        const state = checkoutState(payment, router);
         // The one decision on what may be sent: the text and the fields below both follow it.
         const advice = bridge
           ? {
               guidance: bridge.state === 'awaiting_payment' ? bridge.guidance : noPayment(bridge.guidance, { settling: bridge.state === 'completed' || bridge.state === 'processing' }),
-              pay: null,
+              pay: bridge.state === 'awaiting_payment' ? 'deposit' : null,
               moneyDetected: bridgeMoneyDetected(payment),
+              unsettled: null,
             }
-          : checkoutAdvice(payment, router, now());
-        const hideExpected = bridge ? bridge.state === 'started_unconfirmed' : advice.pay === null && !advice.moneyDetected;
+          : checkoutAdvice(state, now());
+        const { unsettled } = advice;
         return ok({
           rozoPaymentId: id,
           status,
           ...(bridge ? { state: bridge.state } : {}),
           moneyDetected: advice.moneyDetected,
-          coinbaseSettled: router ? router.coinbase?.settled === true : null,
-          coinbaseStatus: str(router?.coinbase?.status),
-          routerState: str(typeof router?.routerState === 'string' ? router.routerState : router?.routerState?.status),
+          coinbaseSettled: router ? state.settled : null,
+          coinbaseStatus: state.invoiceStatus,
+          routerState: state.routerState,
           expiresAt: str(payment?.expiresAt),
           // Native orders only: end of the price lock (the order stays open longer).
           quoteExpiresAt: str(payment?.quoteExpiresAt),
           payin: {
             chainId: str(source.chainId),
             tokenSymbol: str(source.tokenSymbol),
-            expected: hideExpected ? null : str(source.amount),
+            expected: advice.pay === null && !advice.moneyDetected ? null : str(source.amount),
             amountUnit: str(source.amountUnit),
             received: str(source.amountReceived),
             txHash: str(source.txHash, 200),
@@ -792,7 +788,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           guidance: advice.guidance,
         });
       } catch (err) {
-        if (err instanceof InputError) return fromError(err);
+        if (err instanceof InputError) return fail(err.code, noPayment(err.message, { ref: 'rozoPaymentId or payment link', settling: true }));
         // A fixed text: an upstream message may suggest a new order.
         const missing = err instanceof UpstreamError && err.httpStatus === 404;
         const text = missing ? 'No order was found for this id. Check the id.' : 'Payment status is unavailable right now. Do not pay again; retry in a minute.';

@@ -320,7 +320,7 @@ describe('money that did not settle the order (2026-12-16)', () => {
   });
   it('an open stablecoin order says the difference completes it', async () => {
     const p = await status({ appId: 'merchant_openrouter', orderId: 'pl_01TEST', status: 'payment_unpaid', expiresAt: new Date(Date.now() + 3600_000).toISOString(), source: { chainId: '8453', tokenSymbol: 'USDC' }, amountMismatch: { ...under, currency: 'USDC', canTopUp: true } });
-    expect(p.guidance).toMatch(/exactly the missing amount to the same address, network and token/);
+    expect(p.guidance).toMatch(/exactly the missing amount once to the same address, network and token/);
   });
   it('overpaid, late, held and custody-only states all say do not pay again', async () => {
     const over = { direction: 'overpay', expectedAmount: '5', receivedAmount: '6', excessAmount: '1', currency: 'USDT' };
