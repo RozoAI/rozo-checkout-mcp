@@ -7,12 +7,13 @@
  *
  *   GET  /v1/catalog?query=&country=       anonymous when the catalog is public, else buyer credential
  *   GET  /v1/catalog/{product_id}          same
- *   POST /v1/quotes   { product_id, package_id, source: { chainId, tokenSymbol } }
+ *   POST /v1/quotes   { product_id, package_id | face_amount, source: { chainId, tokenSymbol } }
+ *        face_amount (decimal string) only for products whose detail has a `range`
  *   POST /v1/orders   { quote_id, payment_method: "wallet", delivery: { channel: "chat" } }
  *        Idempotency-Key: ^[A-Za-z0-9_-]{8,128}$ (required)
  *   GET  /v1/orders, GET /v1/orders/{order_id}
  *   Authorization: Bearer gb_live_<43 chars>   (revocable buyer delegation credential)
- *   Errors: JSON { error: CODE, reason?, fields?, allowed? }. While the API is
+ *   Errors: JSON { error: CODE, reason?, message?, fields?, allowed? }. While the API is
  *   dark the Worker answers its ordinary text 404 (no JSON error code).
  *
  * Credential rule: the delegation credential comes ONLY from the MCP
@@ -46,7 +47,11 @@ const IDEMPOTENCY_RE = /^[A-Za-z0-9_-]{8,128}$/;
 /** Refused anywhere in an idempotency key (case-insensitive) so a misplaced credential is never sent or echoed. */
 const KEY_LOOKS_LIKE_CREDENTIAL = /(?:gb|ak|ac)_/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const PRODUCT_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+/** The Router's own product id rule. */
+const PRODUCT_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/;
+/** The Router's face_amount format: a plain decimal, at most 9 integer digits and 2 decimals. */
+const FACE_RE = /^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/;
+const PRODUCT_ID_HELP = 'product_id must be 1 to 128 lowercase letters, digits, dashes and underscores, as returned by gift_catalog_search, for example "netflix-usa".';
 const CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 
 /** Keys that carry card material or secrets; removed from every result at any depth. */
@@ -153,14 +158,15 @@ function fail(code: string, message: string, extra: Record<string, unknown> = {}
 }
 
 export const CREDENTIAL_REQUIRED =
-  'This tool needs your Rozo gift buyer credential (gb_live_...). Sign in on the Rozo gift card web page, create an agent credential ' +
-  '(delegation) from that signed-in session, then set it on this MCP connector as header "X-Rozo-Gift-Buyer-Token: gb_live_..." ' +
-  '(or "Authorization: Bearer gb_live_..."). It is shown once, can be revoked there at any time, and must never be pasted into the chat or a tool argument. ' +
+  'This tool needs your Rozo gift buyer credential (gb_live_...). Sign in with Rozo Wallet (Passkey) on the Rozo gift page, open the "Connect an agent" panel ' +
+  'and create a credential from that signed-in session, then set it on this MCP connector as header "X-Rozo-Gift-Buyer-Token: gb_live_..." ' +
+  '(or "Authorization: Bearer gb_live_..."). It is shown once, can be revoked at any time, and must never be pasted into the chat or a tool argument. ' +
+  'It can quote, order and read orders, but never claim: card codes are claimable only on the owner\'s Passkey page. ' +
   'The web session token itself cannot be used here: it is signed for one single request and expires within 60 seconds.';
 export const MALFORMED =
   'The gift buyer credential configured on this MCP connection is malformed (it starts with gb_live_ followed by 43 characters). ' +
   'Only a delegation credential (gb_live_...) works here: the Rozo web session token is signed for one single request and expires within ' +
-  '60 seconds, so it cannot be configured on an MCP connection. Ask the user to create a delegation credential and check the connector configuration. ' +
+  '60 seconds, so it cannot be configured on an MCP connection. Ask the user to create a credential in the "Connect an agent" panel on the Rozo gift page and check the connector configuration. ' +
   'Never paste it into the chat.';
 export const NOT_AVAILABLE =
   'Gift purchases are unavailable through this MCP connection. Check availability in Rozo chat at https://rozo.ai/chat?beta=wallet.';
@@ -175,9 +181,40 @@ const ERROR_MESSAGES: Record<string, string> = {
   QUOTE_ALREADY_ORDERED: 'This quote already has an order. Check gift_list_orders instead of ordering again.',
   REQUOTE_REQUIRED: 'This quote can no longer be ordered (see reason). Get a new quote with gift_quote and ask the user to confirm it again.',
   ORDER_LIMIT_REACHED: 'The order limit for this buyer has been reached.',
-  RATE_LIMITED: 'Too many requests. Wait retry_after seconds before trying again.',
+  DELEGATION_QUOTA_REACHED: 'Gift card purchases through connected assistants have reached today\'s limit.',
+  RATE_LIMITED: 'Too many requests.',
   PURCHASE_PAUSED: 'New gift card purchases are paused (see reason). Existing orders keep their status and claim.',
 };
+
+/** PURCHASE_PAUSED reason: this channel has no daily quota configured, so it is closed for everyone. */
+const DELEGATION_CLOSED = 'delegation_quota_unconfigured';
+const DELEGATION_CLOSED_MESSAGE = 'Gift card purchases through connected assistants are not open right now.';
+
+/** INPUT_REQUIRED reasons of a quote -> what to change. */
+const INPUT_REASONS: Record<string, string> = {
+  format: 'face_amount must be a plain positive decimal with at most 2 decimals (whole numbers for currencies without decimals).',
+  below_min: 'face_amount is below the minimum for this product; see allowed.',
+  above_max: 'face_amount is above the maximum for this product; see allowed.',
+  off_grid: 'face_amount is not on this product\'s step (min + n * step); see allowed.',
+  no_range: 'This product does not take a custom amount; choose one of the allowed face amounts or a package_id from gift_product_detail.',
+  send_exactly_one: 'Send exactly one of package_id and face_amount.',
+};
+
+/** The message for a mapped Router error. Only the two buyer-facing Router messages are passed through. */
+function errorMessage(code: string, raw: any): string {
+  const reason = typeof raw?.reason === 'string' ? raw.reason : '';
+  const buyerText = typeof raw?.message === 'string' ? clean(raw.message).trim() : '';
+  if (code === 'DELEGATION_QUOTA_REACHED') return buyerText || ERROR_MESSAGES[code]!;
+  if (code === 'PURCHASE_PAUSED' && reason === DELEGATION_CLOSED) return buyerText || DELEGATION_CLOSED_MESSAGE;
+  if (code === 'INPUT_REQUIRED') {
+    if (Object.hasOwn(INPUT_REASONS, reason)) return INPUT_REASONS[reason]!;
+    // Custom amounts switched off: the Router does not know face_amount and asks for the package.
+    if (!reason && !raw?.allowed && Array.isArray(raw?.fields) && raw.fields.length === 1 && raw.fields[0] === 'package_id') {
+      return 'A package_id is required: custom amounts are not accepted right now. Choose a package from gift_product_detail.';
+    }
+  }
+  return ERROR_MESSAGES[code] ?? `The gift purchase API refused the request (${code}).`;
+}
 
 const UNKNOWN_CREATE =
   'The outcome is UNKNOWN: the order may already exist. Retry gift_create_order with the SAME quote_id and the SAME idempotency_key ' +
@@ -265,8 +302,8 @@ function fromResponse(kind: Kind, res: GiftResponse, extra: Record<string, unkno
     // Undocumented failure: for an order POST the order may have been recorded.
     return fail('OUTCOME_UNKNOWN', kind === 'create' ? UNKNOWN_CREATE : UNKNOWN_READ, { ...more, ...(code ? { cause: code } : {}) });
   }
-  if (code === 'UNAUTHENTICATED') return fail(code, ERROR_MESSAGES.UNAUTHENTICATED!, more);
-  return fail(code, ERROR_MESSAGES[code] ?? `The gift purchase API refused the request (${code}).`, more);
+  const wait = res.status !== 429 ? '' : typeof more.retry_after === 'number' ? ` Wait ${more.retry_after} seconds before trying again.` : ' Wait before trying again.';
+  return fail(code, errorMessage(code, raw) + wait, more);
 }
 
 function fromThrown(kind: Kind, extra: Record<string, unknown> = {}): ToolResult {
@@ -293,7 +330,7 @@ function chainLabel(id: unknown): string {
 /** One-paragraph summary of an order: the four stages and the next action, from server fields only. */
 export function summarizeOrder(o: any): string {
   const head =
-    `Order ${s(o?.order_id, 64)} (${s(o?.brand, 40)} ${s(o?.package_id, 80)}, face ${money(o?.face)}, total ${money(o?.total)}): ` +
+    `Order ${s(o?.order_id, 64)} (${s(o?.brand, 40)} ${choiceText(o)}, face ${money(o?.face)}, total ${money(o?.total)}): ` +
     `payment_status ${s(o?.payment_status, 40)}; payout ${s(o?.payout?.status, 40)}; supplier_settlement ${s(o?.supplier_settlement?.status, 40)}; ` +
     `fulfillment_status ${s(o?.fulfillment_status, 40)}.`;
   return `${head} ${nextActionText(o?.next_action)}`;
@@ -325,8 +362,38 @@ function nextActionText(na: any): string {
   return 'Next: check again later with gift_order_status; do not assume it was paid.';
 }
 
+/** The chosen package, or "custom amount" (the Router then sends package_id null, amount_type "custom"). */
+function choiceText(x: any): string {
+  return x?.amount_type === 'custom' ? 'custom amount' : s(x?.package_id, 256);
+}
+
+/** A face amount in hundredths, or null when it is not in the Router's format. */
+function hundredths(v: unknown): number | null {
+  if (typeof v !== 'string' || !FACE_RE.test(v)) return null;
+  const [whole, frac = ''] = v.split('.');
+  return Number(whole) * 100 + Number(frac.padEnd(2, '0'));
+}
+
+/**
+ * Refuse a custom amount outside the min and max of the product detail. null =
+ * go on: in range, equal to a package face amount (the Router sells that
+ * package), or no usable range here, in which case the Router decides.
+ */
+function outsideRange(face: string, detail: any): ToolResult | null {
+  const range = detail?.range;
+  const v = hundredths(face), min = hundredths(range?.min), max = hundredths(range?.max);
+  if (v === null || min === null || max === null || (v >= min && v <= max)) return null;
+  const packages = Array.isArray(detail.packages) ? detail.packages : [];
+  if (packages.some((p: any) => hundredths(p?.face_amount) === v)) return null;
+  return fail('BAD_VALUE', `face_amount must be ${rangeText(range)}. No quote was requested.`, { range });
+}
+
+function rangeText(r: any): string {
+  return `from ${s(r?.min, 20)} to ${s(r?.max, 20)} ${s(r?.currency, 8)} in steps of ${s(r?.step, 20)}`;
+}
+
 function summarizeQuote(q: any): string {
-  const base = `Quote for ${s(q?.product_id, 64)} ${s(q?.package_id, 80)}: face ${money(q?.face)}, total ${money(q?.total)} (includes service fee ${money(q?.service_fee)}), source ${s(q?.source?.tokenSymbol, 16)} on ${chainLabel(q?.source?.chainId)}.`;
+  const base = `Quote for ${s(q?.product_id, 128)} ${choiceText(q)}: face ${money(q?.face)}, total ${money(q?.total)} (includes service fee ${money(q?.service_fee)}), source ${s(q?.source?.tokenSymbol, 16)} on ${chainLabel(q?.source?.chainId)}.`;
   if (q?.status === 'payable') {
     return (
       `${base} Payable quote_id ${s(q?.quote_id, 64)}, expires at ${s(q?.expires_at, 40)}. ` +
@@ -338,7 +405,7 @@ function summarizeQuote(q: any): string {
 }
 
 function catalogLine(i: any): string {
-  return `${s(i?.brand, 40)} (${s(i?.product_id, 64)}, ${s(i?.country, 8)}, ${s(i?.face_currency, 8)}, ${s(i?.purchase_status, 20)}, inventory ${s(i?.inventory_status, 20)})`;
+  return `${s(i?.brand, 40)} (${s(i?.product_id, 128)}, ${s(i?.country, 8)}, ${s(i?.face_currency, 8)}, ${s(i?.purchase_status, 20)}, inventory ${s(i?.inventory_status, 20)})`;
 }
 
 export interface GiftContext {
@@ -384,11 +451,12 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     {
       title: 'Search gift cards',
       description:
-        'Search the current gift catalog for Netflix, Steam or GrabFood by country. Read only. ' +
+        'Search gift cards from the catalog, for example Netflix or OpenAI/ChatGPT in the US. Availability comes only from this result; do not assume a brand is sold. Read only. ' +
+        'Pass country: most products are listed only for a given country, up to 50 per answer, so narrow with query. ' +
         'Works anonymously when the catalog is public; otherwise uses the buyer credential set on the MCP connection. ' +
         'purchase_status "buyable" means it can be quoted and ordered; "browse_only" means not purchasable now.',
       inputSchema: {
-        query: z.string().max(64).optional().describe('Brand or product words, for example "netflix" or "steam".'),
+        query: z.string().max(64).optional().describe('Brand or product words, for example "netflix" or "openai".'),
         country: z.string().max(2).optional().describe('ISO 3166-1 alpha-2 country, for example "US".'),
       },
       annotations: { title: 'Search gift cards', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -418,9 +486,10 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     {
       title: 'Gift card packages',
       description:
-        'Live packages (face amounts) and the purchase schema (accepted package_id values and payment sources) of one gift card product. Read only.',
+        'Live packages (face amounts), the custom amount range when the product has one, and the purchase schema (accepted package_id values and payment sources) of one gift card product. ' +
+        'Use this, not gift_quote, to browse and compare face amounts. Works without a credential when the catalog is public. Read only.',
       inputSchema: {
-        product_id: z.string().max(64).describe('product_id from gift_catalog_search, for example "netflix-usa" or "steam-usa".'),
+        product_id: z.string().max(128).describe('product_id from gift_catalog_search, for example "netflix-usa".'),
       },
       annotations: { title: 'Gift card packages', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -428,11 +497,12 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       const gate = optionalCred();
       if ('content' in gate) return gate;
       const id = product_id.trim();
-      if (!PRODUCT_RE.test(id)) return fail('BAD_VALUE', 'product_id must be lowercase letters, digits and dashes, for example "netflix-usa".');
+      if (!PRODUCT_RE.test(id)) return fail('BAD_VALUE', PRODUCT_ID_HELP);
       return read(`/v1/catalog/${encodeURIComponent(id)}`, gate.cred, (j) => {
         const pk = Array.isArray(j.packages) ? j.packages : [];
         return (
-          `${catalogLine(j)}. Packages: ${pk.map((p: any) => `${s(p?.package_id, 80)} (face ${s(p?.face_amount, 20)} ${s(j.face_currency, 8)})`).join(', ') || 'none'}. ` +
+          `${catalogLine(j)}. Packages: ${pk.map((p: any) => `${s(p?.package_id, 256)} (face ${s(p?.face_amount, 20)} ${s(j.face_currency, 8)})`).join(', ') || 'none'}. ` +
+          (j.range ? `Custom face_amount ${rangeText(j.range)}. ` : '') +
           'Use purchase_schema for accepted payment sources, then gift_quote.'
         );
       });
@@ -444,21 +514,40 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     {
       title: 'Quote a gift card',
       description:
-        'Price one package for one payment source (chainId and tokenSymbol, see the product purchase_schema). Needs the buyer credential on the MCP connection. ' +
+        'Price one package, or one custom face_amount, for one payment source (chainId and tokenSymbol, see the product purchase_schema). Needs the buyer credential on the MCP connection. ' +
+        'Each payable quote reserves a real supplier invoice and counts toward daily limits: request exactly one quote, only after the user has chosen the product, amount and payment source. ' +
+        'Never quote speculatively or to compare prices; browse with gift_product_detail. ' +
         'status "payable" returns a quote_id that can be ordered before expires_at, after the user confirms the amounts. ' +
         'status "indicative" is a price estimate only and cannot be ordered. Nothing is paid by this call.',
       inputSchema: {
-        product_id: z.string().max(64).describe('For example "netflix-usa".'),
-        package_id: z.string().max(128).describe('package_id from gift_product_detail, for example "netflix-usa<&>30".'),
+        product_id: z.string().max(128).describe('For example "netflix-usa".'),
+        package_id: z.string().max(256).optional().describe('package_id from gift_product_detail, for example "netflix-usa<&>30". Send either this or face_amount, not both.'),
+        face_amount: z
+          .union([z.string().max(20), z.number()])
+          .optional()
+          .describe('Custom card value in the card currency, for example "25". Only when gift_product_detail shows a range (min, max, step). Send instead of package_id.'),
         chainId: z.union([z.string().max(20), z.number().int()]).describe('Source chain id as listed in purchase_schema, for example "8453" (Base) or "1500" (Stellar).'),
         tokenSymbol: z.string().max(16).describe('Source token, for example "USDC".'),
       },
       annotations: { title: 'Quote a gift card', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    async ({ product_id, package_id, chainId, tokenSymbol }) => {
+    async ({ product_id, package_id, face_amount, chainId, tokenSymbol }) => {
       const cred = requiredCred();
       if (typeof cred !== 'string') return cred;
-      const body = { product_id: product_id.trim(), package_id: package_id.trim(), source: { chainId: String(chainId).trim(), tokenSymbol: tokenSymbol.trim() } };
+      const id = product_id.trim();
+      if (!PRODUCT_RE.test(id)) return fail('BAD_VALUE', PRODUCT_ID_HELP);
+      const pkg = (package_id ?? '').trim();
+      const face = String(face_amount ?? '').trim();
+      if (!pkg === !face) return fail('BAD_VALUE', INPUT_REASONS.send_exactly_one!);
+      if (face) {
+        if (!hundredths(face)) return fail('BAD_VALUE', INPUT_REASONS.format!);
+        // Check the range first, so an impossible amount never reaches the quote endpoint.
+        const detail = await giftCall(ctx.fetchFn, 'GET', `/v1/catalog/${encodeURIComponent(id)}`, cred).catch(() => null);
+        if (detail && (detail.status === 401 || detail.status === 429)) return fromResponse('read', detail);
+        const refused = detail?.status === 200 ? outsideRange(face, detail.json) : null;
+        if (refused) return refused;
+      }
+      const body = { product_id: id, ...(face ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId).trim(), tokenSymbol: tokenSymbol.trim() } };
       return read('/v1/quotes', cred, summarizeQuote, 'POST', body);
     },
   );

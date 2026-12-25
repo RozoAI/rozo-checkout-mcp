@@ -637,3 +637,175 @@ describe('web session token is refused by design', () => {
     expect(calls).toHaveLength(0);
   });
 });
+
+describe('current purchase API: ids, custom amounts, quota errors, descriptions', () => {
+  const RANGE = { min: '15', max: '250', step: '5', currency: 'USD' };
+  const openai = (range: unknown = RANGE) => ({
+    ...catalogItem('openai-usa', 'OpenAI (US only)'),
+    packages: [{ package_id: 'openai-usa<&>10', face_amount: '10' }, { package_id: 'openai-usa<&>20', face_amount: '20' }],
+    ...(range ? { range } : {}),
+    purchase_schema: { type: 'object', required: ['product_id', 'source'], oneOf: [{ required: ['package_id'] }, { required: ['face_amount'] }] },
+  });
+  const customQuote = { ...quote(BRANDS[0]!), product_id: 'openai-usa', package_id: null, amount_type: 'custom', face: { amount: '25', currency: 'USD' }, total: { amount: '25', currency: 'USDC' } };
+  const SRC = { chainId: '8453', tokenSymbol: 'USDC' };
+  const ARGS = { product_id: 'openai-usa', face_amount: '25', ...SRC };
+  const shop = (detailReply: Reply, quoteReply: Reply = { status: 200, json: customQuote }) => mockFetch((c) => (c.method === 'GET' ? detailReply : quoteReply));
+  const posts = (calls: Call[]) => calls.filter((c) => c.method === 'POST');
+
+  it('product ids follow the Router rule: up to 128 chars, underscore allowed', async () => {
+    for (const id of ['a_b-c1', '1' + 'x'.repeat(127)]) {
+      const { fn, calls } = fixed({ status: 200, json: { ...openai(), product_id: id } });
+      const out = await call('gift_product_detail', { product_id: id }, fn);
+      expect(out.isError).toBe(false);
+      expect(out.summary).toContain(id);
+      expect(calls[0]!.url).toBe(`${GIFT_ORIGIN}/v1/catalog/${id}`);
+    }
+    const { fn, calls } = router();
+    for (const id of ['_a', '-a', 'Netflix', 'a b', 'a/b', '']) {
+      expect((await call('gift_product_detail', { product_id: id }, fn)).payload.error.code).toBe('BAD_VALUE');
+      expect((await call('gift_quote', { ...ARGS, product_id: id }, fn)).payload.error.code).toBe('BAD_VALUE');
+    }
+    expect((await call('gift_product_detail', { product_id: 'x'.repeat(129) }, fn)).isError).toBe(true);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('gift_product_detail shows the custom range', async () => {
+    const out = await call('gift_product_detail', { product_id: 'openai-usa' }, fixed({ status: 200, json: openai() }).fn);
+    expect(out.payload).toEqual(openai());
+    expect(out.summary).toContain('Custom face_amount from 15 to 250 USD in steps of 5');
+  });
+
+  it('gift_quote sends face_amount instead of package_id, as a string', async () => {
+    for (const face_amount of ['25', 25]) {
+      const { fn, calls } = shop({ status: 200, json: openai() });
+      const out = await call('gift_quote', { ...ARGS, face_amount }, fn);
+      expect(out.isError).toBe(false);
+      expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([`GET ${GIFT_ORIGIN}/v1/catalog/openai-usa`, `POST ${GIFT_ORIGIN}/v1/quotes`]);
+      expect(calls[1]!.body).toEqual({ product_id: 'openai-usa', face_amount: '25', source: SRC });
+      expect(out.payload).toEqual(customQuote);
+      expect(out.summary).toContain('Quote for openai-usa custom amount: face 25 USD');
+    }
+  });
+
+  it('an order for a custom amount is summarized without a package', async () => {
+    const order = { ...unpaid(BRANDS[0]!), package_id: null, amount_type: 'custom' };
+    const out = await call('gift_order_status', { order_id: BRANDS[0]!.orderId }, fixed({ status: 200, json: order }).fn);
+    expect(out.summary).toContain('(Netflix custom amount, face 30 USD');
+  });
+
+  it('refuses an amount outside min and max without a quote; a package value passes', async () => {
+    for (const face_amount of ['14.99', '250.01', '5']) {
+      const { fn, calls } = shop({ status: 200, json: openai() });
+      const out = await call('gift_quote', { ...ARGS, face_amount }, fn);
+      expect(out.payload.error.code).toBe('BAD_VALUE');
+      expect(out.payload.error.message).toContain('from 15 to 250 USD in steps of 5');
+      expect(out.payload.range).toEqual(RANGE);
+      expect(posts(calls)).toHaveLength(0);
+    }
+    for (const face_amount of ['10', '15', '250']) {
+      const { fn, calls } = shop({ status: 200, json: openai() });
+      await call('gift_quote', { ...ARGS, face_amount }, fn);
+      expect(posts(calls)).toHaveLength(1);
+    }
+  });
+
+  it('passes through when the range is not available and explains the Router reason', async () => {
+    for (const d of ['throw', { status: 500, text: 'x' }, { status: 200, json: openai(null) }, { status: 200, json: null }] as Reply[]) {
+      const { fn, calls } = shop(d, { status: 422, json: { error: 'INPUT_REQUIRED', fields: ['face_amount'], reason: 'no_range', allowed: { face_amount: ['10', '20'] } } });
+      const out = await call('gift_quote', ARGS, fn);
+      expect(posts(calls)).toHaveLength(1);
+      expect(out.payload.error).toEqual({ code: 'INPUT_REQUIRED', message: expect.stringMatching(/does not take a custom amount/) });
+      expect(out.payload).toMatchObject({ reason: 'no_range', allowed: { face_amount: ['10', '20'] } });
+    }
+    for (const [reason, text] of [['below_min', /below the minimum/], ['above_max', /above the maximum/], ['off_grid', /min \+ n \* step/], ['format', /plain positive decimal/]] as const) {
+      const { fn } = shop({ status: 200, json: openai() }, { status: 422, json: { error: 'INPUT_REQUIRED', fields: ['face_amount'], reason } });
+      expect((await call('gift_quote', ARGS, fn)).payload.error.message).toMatch(text);
+    }
+    // Custom amounts off at the Router: face_amount is unknown there and package_id is missing.
+    const off = shop({ status: 200, json: openai(null) }, { status: 422, json: { error: 'INPUT_REQUIRED', fields: ['package_id'] } });
+    expect((await call('gift_quote', ARGS, off.fn)).payload.error.message).toMatch(/custom amounts are not accepted right now/);
+  });
+
+  it('a 401 or 429 on the range check stops before the quote', async () => {
+    for (const [status, error] of [[401, 'UNAUTHENTICATED'], [429, 'RATE_LIMITED']] as const) {
+      const { fn, calls } = shop({ status, json: { error } });
+      expect((await call('gift_quote', ARGS, fn)).payload.error.code).toBe(error);
+      expect(posts(calls)).toHaveLength(0);
+    }
+  });
+
+  it('needs exactly one of package_id and face_amount, and a plain amount', async () => {
+    const { fn, calls } = router();
+    const { face_amount: _omit, ...none } = ARGS;
+    for (const args of [none, { ...ARGS, package_id: 'openai-usa<&>20' }, { ...none, package_id: ' ' }]) {
+      const out = await call('gift_quote', args, fn);
+      expect(out.payload.error).toEqual({ code: 'BAD_VALUE', message: 'Send exactly one of package_id and face_amount.' });
+    }
+    for (const face_amount of ['0', '-5', '1e3', '25.001', '$25', '025', 0]) {
+      expect((await call('gift_quote', { ...ARGS, face_amount }, fn)).payload.error.message).toMatch(/plain positive decimal/);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  const QUOTA = 'Gift card purchases through connected assistants have reached today\'s limit. Try again after 00:00 UTC, or buy on the Rozo website.';
+  const POSTS = [
+    ['gift_quote', { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', ...SRC }],
+    ['gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'key-00000001' }],
+  ] as const;
+
+  it.each(POSTS)('%s: DELEGATION_QUOTA_REACHED shows the Router message and the wait, once', async (name, args) => {
+    const { fn, calls } = fixed({ status: 429, json: { error: 'DELEGATION_QUOTA_REACHED', reason: 'daily_order_limit', message: QUOTA }, headers: { 'retry-after': '3600' } });
+    const out = await call(name, args, fn);
+    expect(out.payload.error).toEqual({ code: 'DELEGATION_QUOTA_REACHED', message: `${QUOTA} Wait 3600 seconds before trying again.` });
+    expect(out.payload).toMatchObject({ reason: 'daily_order_limit', retry_after: 3600, httpStatus: 429 });
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each(POSTS)('%s: PURCHASE_PAUSED delegation_quota_unconfigured says the channel is closed, once', async (name, args) => {
+    const message = 'Gift card purchases through connected assistants are not open right now. You can buy on the Rozo website.';
+    const { fn, calls } = fixed({ status: 503, json: { error: 'PURCHASE_PAUSED', reason: 'delegation_quota_unconfigured', message } });
+    const out = await call(name, args, fn);
+    expect(out.payload.error).toEqual({ code: 'PURCHASE_PAUSED', message });
+    expect(out.payload.reason).toBe('delegation_quota_unconfigured');
+    expect(calls).toHaveLength(1);
+    const bare = await call(name, args, fixed({ status: 503, json: { error: 'PURCHASE_PAUSED', reason: 'delegation_quota_unconfigured' } }).fn);
+    expect(bare.payload.error.message).toMatch(/not open right now/);
+  });
+
+  it('a passed-through message is masked, and other codes never show the Router message', async () => {
+    const quota = await call('gift_list_orders', {}, fixed({ status: 429, json: { error: 'DELEGATION_QUOTA_REACHED', message: `limit ${GB}` } }).fn);
+    expect(quota.raw).not.toContain(GB);
+    expect(quota.payload.error.message).toBe('limit gb_<redacted> Wait before trying again.');
+    const other = await call('gift_list_orders', {}, fixed({ status: 409, json: { error: 'REQUOTE_REQUIRED', message: 'code ABCD-EFGH' } }).fn);
+    expect(other.raw).not.toContain('ABCD-EFGH');
+  });
+
+  it('RATE_LIMITED repeats Retry-After in the message', async () => {
+    const out = await call('gift_list_orders', {}, fixed({ status: 429, json: { error: 'RATE_LIMITED' }, headers: { 'retry-after': '60' } }).fn);
+    expect(out.payload.error.message).toBe('Too many requests. Wait 60 seconds before trying again.');
+  });
+
+  it('gift_product_detail without a credential returns the help text when the catalog is not public', async () => {
+    const { fn, calls } = fixed({ status: 401, json: { error: 'UNAUTHENTICATED' } });
+    const out = await call('gift_product_detail', { product_id: 'netflix-usa' }, fn, {});
+    expect(calls[0]!.headers.authorization).toBeUndefined();
+    expect(out.payload.error.code).toBe('GIFT_CREDENTIAL_REQUIRED');
+    expect(out.payload.error.message).toMatch(/not public/);
+    expect(out.payload.error.message).toMatch(/"Connect an agent" panel/);
+    expect(out.payload.error.message).toMatch(/never be pasted into the chat/);
+    expect(out.payload.error.message).toMatch(/only on the owner's Passkey page/);
+  });
+
+  it('descriptions are product-neutral and warn against speculative quotes; so do the instructions', async () => {
+    const { fn } = router();
+    const tools = (await list(ON, fn)).filter((t) => String(t.name).startsWith('gift_'));
+    expect(JSON.stringify(tools)).not.toMatch(/GrabFood|Steam/i);
+    expect(tools.find((t) => t.name === 'gift_catalog_search').description).toMatch(/for example Netflix or OpenAI\/ChatGPT in the US/);
+    const q = tools.find((t) => t.name === 'gift_quote');
+    expect(q.description).toMatch(/reserves a real supplier invoice/);
+    expect(q.description).toMatch(/Never quote speculatively/);
+    expect(q.inputSchema.required.sort()).toEqual(['chainId', 'product_id', 'tokenSymbol']);
+    const res = await handleMcp(mcpRequest('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } }), fn, ON);
+    expect(((await res.json()) as any).result.instructions).toMatch(/never quote speculatively/);
+  });
+});
