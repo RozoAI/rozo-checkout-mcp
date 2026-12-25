@@ -3,7 +3,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { srcFromRequestUrl } from './attribution';
 import { buildServer } from './server';
 import { clientForwardFrom } from './client-ip';
-import { agentKeyFromRequest, X402_KEY_HEADER } from './x402';
+import { agentKeyFromRequest, bodyHoldsCredential, X402_KEY_HEADER } from './x402';
 import { acCredentialFromRequest } from './agent-checkout';
 import { giftCredentialFromRequest } from './gift';
 import { SERVER_NAME, VERSION } from './version';
@@ -96,6 +96,7 @@ export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch,
     forward: clientForwardFrom(request, env.ROZO_PROXY_SECRET),
     x402,
     agentKey: x402 ? agentKeyFromRequest(request) : { state: 'missing' },
+    credentialInBody: x402 ? await bodyHoldsCredential(request) : false,
     agentCheckout,
     acCredential: agentCheckout ? acCredentialFromRequest(request) : { state: 'missing' },
     gift,

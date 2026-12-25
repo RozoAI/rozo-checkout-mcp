@@ -117,6 +117,19 @@ describe('x402 agent key: header only', () => {
     }
   });
 
+  it.each(TOOLS)('%s refuses a key under a name the schema parser drops', async (name, args) => {
+    const json = JSON.stringify(args);
+    const bodies = [`${json.slice(0, -1)},"__proto__":"${KEY}"}`, `${json.slice(0, -1)},"__proto__":{"agentKey":"${KEY}"}}`];
+    if (name === 'x402_sign') bodies.push(json.replace('"scheme"', `"__proto__":{"k":"${KEY}"},"scheme"`));
+    for (const b of bodies) {
+      const { fn, calls } = upstream();
+      const body = await raw(name, JSON.parse(b), fn, { [HEADER]: KEY2 });
+      expect(code(body), b).toBe('CREDENTIAL_IN_ARGUMENT');
+      expect(body).not.toContain(KEY);
+      expect(calls).toHaveLength(0);
+    }
+  });
+
   it.each(TOOLS)('%s refuses an agentKey argument of any value and points to the header', async (name, args) => {
     for (const v of ['', 'ak_short', 'my-secret-value', 1, null]) {
       const { fn, calls } = upstream();

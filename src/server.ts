@@ -11,7 +11,7 @@ import type { ClientForward } from './client-ip';
 import { SERVER_NAME, VERSION } from './version';
 import { ORDER_CAP_USD, capCreditsText, capInvoiceText } from './coins';
 
-export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () => number; agentKey?: AgentKey; forward?: ClientForward; x402?: boolean; agentCheckout?: boolean; acCredential?: AcCredential; gift?: boolean; giftOrders?: boolean; giftCredential?: GiftCredential; bridge?: boolean; bridgeMaxOrderUsd?: unknown }): McpServer {
+export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () => number; agentKey?: AgentKey; credentialInBody?: boolean; forward?: ClientForward; x402?: boolean; agentCheckout?: boolean; acCredential?: AcCredential; gift?: boolean; giftOrders?: boolean; giftCredential?: GiftCredential; bridge?: boolean; bridgeMaxOrderUsd?: unknown }): McpServer {
   const x402 = opts.x402 === true;
   const agentCheckout = opts.agentCheckout === true;
   const gift = opts.gift === true;
@@ -44,7 +44,7 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
     },
   );
   registerTools(server, { api: makeApi(opts.fetchFn), src: opts.src, now: opts.now, fetchFn: opts.fetchFn });
-  if (x402) registerX402Tools(server, { fetchFn: opts.fetchFn, agentKey: opts.agentKey ?? { state: 'missing' } });
+  if (x402) registerX402Tools(server, { fetchFn: opts.fetchFn, agentKey: opts.agentKey ?? { state: 'missing' }, credentialInBody: opts.credentialInBody === true });
   if (agentCheckout) registerAgentCheckoutTools(server, { fetchFn: opts.fetchFn, credential: opts.acCredential ?? { state: 'missing' } });
   if (gift) registerGiftTools(server, { fetchFn: opts.fetchFn, credential: opts.giftCredential ?? { state: 'missing' }, now: opts.now, orders: opts.giftOrders === true });
   registerUpiTools(server, { fetchFn: opts.fetchFn, src: opts.src, now: opts.now });

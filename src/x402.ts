@@ -202,6 +202,17 @@ export interface X402Context {
   fetchFn: FetchLike;
   /** Agent key from the MCP connection's headers. */
   agentKey: AgentKey;
+  /** The request body as sent holds a credential (bodyHoldsCredential). */
+  credentialInBody: boolean;
+}
+
+/** Checks the body as sent: the schema parser silently drops a property named "__proto__", so the guard on parsed arguments cannot see it. */
+export async function bodyHoldsCredential(request: Request): Promise<boolean> {
+  try {
+    return holdsCredential(await request.clone().json());
+  } catch {
+    return false; // not JSON: the transport refuses it
+  }
 }
 
 /**
@@ -266,7 +277,7 @@ export function registerX402Tools(server: McpServer, ctx: X402Context): void {
    */
   const tool = ((name: string, config: any, handler: (args: any, extra: any) => Promise<ToolResult>) =>
     (server.registerTool as any).call(server, name, { ...config, inputSchema: strictInput(config.inputSchema) }, async (args: any, extra: any) =>
-      holdsCredential(args) ? fail('CREDENTIAL_IN_ARGUMENT', KEY_IN_ARGUMENT) : handler(args, extra),
+      ctx.credentialInBody || holdsCredential(args) ? fail('CREDENTIAL_IN_ARGUMENT', KEY_IN_ARGUMENT) : handler(args, extra),
     )) as unknown as typeof server.registerTool;
 
   tool(
