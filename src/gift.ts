@@ -311,7 +311,7 @@ const MANUAL_HANDLING = `A payment that is too low, too high, late or in the wro
 const STELLAR_TERMS =
   'Paying with USDC on Stellar: the text memo of the payment instruction is required, and a payment without it or with a wrong one may need manual handling. ' +
   "Pay only from the user's own Stellar account (an address that starts with G), not from a contract wallet (C...) or an exchange. Pay only once; there is no automatic refund. ";
-/** The public terms of buying, for the server instructions. withBridge: the bridge tools are registered too; withStellar: USDC on Stellar is taken too. */
+/** The public terms of buying, for the server instructions. withBridge: the bridge tools are registered too, with Stellar to Base open; withStellar: USDC on Stellar is taken too. */
 export const giftOrderTerms = (withBridge: boolean, withStellar: boolean): string =>
   `Payable with at most: ${payableWith(withStellar ? OFFERED_WITH_STELLAR : OFFERED)}; the product's purchase_schema says which are open. ${withStellar ? 'XLM' : 'Stellar'}, TON, TRON, Lightning and native ETH, BNB and POL are not offered for gift cards here. ` +
   (withStellar ? STELLAR_TERMS : '') +

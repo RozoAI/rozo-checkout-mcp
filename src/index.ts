@@ -53,6 +53,9 @@ export interface Env {
   /** Largest bridge order in USD, fee included, as a plain decimal string (from 0.01 to 10000). Required with
    *  EXPOSE_BRIDGE_TOOLS: without a valid value nothing can be quoted or ordered. No default; set in wrangler.toml. */
   BRIDGE_MAX_ORDER_USD?: string;
+  /** The open bridge routes, as comma separated names such as "base-stellar,stellar-base" (bridge-routes.ts). It is
+   *  the whole list: a default route that it does not name is closed. Unset = those two. Unknown names open nothing. */
+  BRIDGE_ROUTES?: string;
 }
 
 function flagOn(v: string | undefined): boolean {
@@ -112,6 +115,7 @@ export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch,
     giftCredential: gift ? giftCredentialFromRequest(request) : { state: 'missing' },
     bridge: bridgeToolsEnabled(env),
     bridgeMaxOrderUsd: env.BRIDGE_MAX_ORDER_USD,
+    bridgeRoutes: env.BRIDGE_ROUTES,
   });
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,

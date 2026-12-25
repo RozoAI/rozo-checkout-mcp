@@ -286,6 +286,12 @@ missing or invalid, `bridge_supported`, `bridge_quote` and `bridge_create_order`
 trying again does not help, an order made before must not be paid, and a new quote is needed once the server is
 configured. The limit bounds the amount to send, fee included, and so the amount received too.
 
+`BRIDGE_ROUTES` says which routes are open. It is not set in `wrangler.toml`, so exactly two are: `base-stellar` and
+`stellar-base`. The code has more USDC routes to and from Stellar (`src/bridge-routes.ts`); they are closed, and refused like
+any other pair. A route is opened only after a verified real payment, by a manual, owner-approved deploy. When set, the
+variable is the whole list, as comma separated names: a route that it does not name is closed, the two default ones included.
+Blank counts as not set. An unknown name opens nothing and is ignored, so a list without any known name closes every route.
+
 | Tool | Input | What it does |
 | --- | --- | --- |
 | `bridge_supported` | none | `GET /payments/supported`, limited to the routes below, plus the amount limits. |
@@ -293,10 +299,10 @@ configured. The limit bounds the amount to send, fee included, and so the amount
 | `bridge_create_order` | the same, plus `{ sendAmount, quoteId }` | `POST /payments`, only after the user confirmed the quote: deposit address, exact amount, memo, expiry, `rozoPaymentId` and pay page. |
 | `bridge_status` | `{ rozoPaymentId }` or `{ quoteId }` | Order state and what to do next. `payment_status` gives the same state for a bridge order, also when the flag is off, and the same advice except for an unpaid order (see below). |
 
-- Only the routes in `src/bridge-routes.ts` are quoted or ordered: USDC from Base to Stellar and USDC from Stellar to
-  Base. Anything else is refused before any network call: `UNSUPPORTED_SOURCE` for USDT on a chain where it is never
+- Only open routes are quoted or ordered: USDC from Base to Stellar and USDC from Stellar to Base (see `BRIDGE_ROUTES`
+  above). Anything else is refused before any network call: `UNSUPPORTED_SOURCE` for USDT on a chain where it is never
   accepted, `UNSUPPORTED_PAYOUT_TOKEN` for a payout token other than USDC, `UNSUPPORTED_ROUTE` for every other pair. Each
-  route needs a verified real payment before it is added.
+  route needs a verified real payment before it is opened.
 - `bridge_status` reads any bridge order, whatever the route table and the order limit. For an unpaid order that they do
   not allow, it says that the order cannot be paid through this server and must not be paid. For any other unpaid order it
   depends on the input: with the `quoteId` the order is compared with the quote (recipient, chains, token, amount and

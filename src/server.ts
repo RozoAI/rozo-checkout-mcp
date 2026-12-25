@@ -7,6 +7,7 @@ import { registerAgentCheckoutTools, type AcCredential } from './agent-checkout'
 import { GIFT_CONNECT_HELP, giftOrderTerms, registerGiftTools, type GiftCredential } from './gift';
 import { registerUpiTools } from './upi';
 import { bridgeTerms, registerBridgeTools } from './bridge';
+import { openRoutes, routeName } from './bridge-routes';
 import type { ClientForward } from './client-ip';
 import { SERVER_NAME, VERSION } from './version';
 import { ORDER_CAP_USD, capCreditsText, capInvoiceText } from './coins';
@@ -61,11 +62,14 @@ export const TOOL_CAPABILITIES: Readonly<Record<string, readonly Capability[]>> 
   stellar_wallet_submit_signed: ['create_order'],
 };
 
-export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () => number; agentKey?: AgentKey; forward?: ClientForward; x402?: boolean; agentCheckout?: boolean; acCredential?: AcCredential; gift?: boolean; giftOrders?: boolean; giftStellar?: boolean; giftCredential?: GiftCredential; bridge?: boolean; bridgeMaxOrderUsd?: unknown }): McpServer {
+export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () => number; agentKey?: AgentKey; forward?: ClientForward; x402?: boolean; agentCheckout?: boolean; acCredential?: AcCredential; gift?: boolean; giftOrders?: boolean; giftStellar?: boolean; giftCredential?: GiftCredential; bridge?: boolean; bridgeMaxOrderUsd?: unknown; bridgeRoutes?: unknown }): McpServer {
   const x402 = opts.x402 === true;
   const agentCheckout = opts.agentCheckout === true;
   const gift = opts.gift === true;
   const bridge = opts.bridge === true;
+  const routes = openRoutes(opts.bridgeRoutes);
+  // The gift card terms offer this one route by name.
+  const stellarToBase = bridge && routes.some((r) => routeName(r) === 'stellar-base');
   const server = new McpServer(
     { name: SERVER_NAME, version: VERSION, title: 'Rozo Checkout' },
     {
@@ -82,13 +86,13 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
           : '') +
         (gift
           ? (opts.giftOrders === true
-            ? 'Gift cards (beta): gift_catalog_search -> gift_product_detail (browse amounts here) -> the user chooses -> gift_quote once per confirmed choice (each payable quote reserves a real supplier invoice; never quote speculatively) -> show the payable quote and get the user\'s explicit confirmation -> gift_create_order (one new idempotency_key per confirmation, reused on retries) -> the user pays next_action.payment once -> gift_order_status. Card codes are claimed only by the original buyer on the claim page with their Passkey; no tool reveals them. ' + giftOrderTerms(bridge, opts.giftStellar === true)
+            ? 'Gift cards (beta): gift_catalog_search -> gift_product_detail (browse amounts here) -> the user chooses -> gift_quote once per confirmed choice (each payable quote reserves a real supplier invoice; never quote speculatively) -> show the payable quote and get the user\'s explicit confirmation -> gift_create_order (one new idempotency_key per confirmation, reused on retries) -> the user pays next_action.payment once -> gift_order_status. Card codes are claimed only by the original buyer on the claim page with their Passkey; no tool reveals them. ' + giftOrderTerms(stellarToBase, opts.giftStellar === true)
             : 'Gift cards (beta, read only): gift_catalog_search -> gift_product_detail (packages and amounts). Buying is not available through this connector; to buy, the user continues on the Rozo website. ') +
             GIFT_CONNECT_HELP
           : '') +
         (bridge
           ? 'Bridge (beta): bridge_supported -> bridge_quote -> show the quote and get the user\'s explicit confirmation of destination address, chain and amount -> bridge_create_order once -> the user pays once from their own wallet -> bridge_status. ' +
-            bridgeTerms(opts.bridgeMaxOrderUsd) +
+            bridgeTerms(opts.bridgeMaxOrderUsd, routes) +
             ' After an unknown outcome check bridge_status with the same quoteId before anything else. '
           : '') +
         'UPI (payers in India only): upi_create_checkout takes the payment link and returns a mugglelink.com checkout page; the payer signs in and pays there by UPI. Use one method per invoice, never UPI and a deposit order together. ' +
@@ -100,7 +104,7 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
   if (agentCheckout) registerAgentCheckoutTools(server, { fetchFn: opts.fetchFn, credential: opts.acCredential ?? { state: 'missing' } });
   if (gift) registerGiftTools(server, { fetchFn: opts.fetchFn, credential: opts.giftCredential ?? { state: 'missing' }, now: opts.now, orders: opts.giftOrders === true, stellar: opts.giftStellar === true });
   registerUpiTools(server, { fetchFn: opts.fetchFn, src: opts.src, now: opts.now });
-  if (bridge) registerBridgeTools(server, { fetchFn: opts.fetchFn, now: opts.now, forward: opts.forward ?? null, maxOrderUsd: opts.bridgeMaxOrderUsd });
+  if (bridge) registerBridgeTools(server, { fetchFn: opts.fetchFn, now: opts.now, forward: opts.forward ?? null, maxOrderUsd: opts.bridgeMaxOrderUsd, routes });
   registerFundingTools(server,{ fetchFn: opts.fetchFn, now: opts.now, forward: opts.forward ?? null });
   return server;
 }

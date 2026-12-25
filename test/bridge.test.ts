@@ -12,7 +12,10 @@ import { ACCEPTED_DEPOSIT_TOKENS } from '../src/funding';
 
 // These tests cover every chain and token the code knows, so the route table is replaced by all pairs. The real table and
 // the order limit are tested in bridge-limits.test.ts.
-vi.mock('../src/bridge-routes', () => ({ BRIDGE_ROUTES: [] }));
+vi.mock('../src/bridge-routes', async (original) => {
+  const BRIDGE_ROUTES: BridgeRoute[] = [];
+  return { ...(await original<typeof import('../src/bridge-routes')>()), BRIDGE_ROUTES, openRoutes: () => BRIDGE_ROUTES };
+});
 for (const [from, a] of Object.entries(BRIDGE_CHAINS)) {
   for (const [to, b] of Object.entries(BRIDGE_CHAINS)) {
     for (const fromToken of [a.usdc, ...('usdt' in a ? [a.usdt] : [])]) (BRIDGE_ROUTES as BridgeRoute[]).push({ from, fromToken, to, toToken: b.usdc } as BridgeRoute);
