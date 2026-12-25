@@ -197,7 +197,7 @@ To use them:
 
 1. Open https://rozo.ai/connect-agent, sign in with a Rozo Wallet Passkey and create a buyer token. It is shown once.
 2. Set it in your MCP client as the request header `X-Rozo-Gift-Buyer-Token`. The client must support custom request
-   headers; one that does not cannot use these tools.
+   headers, or a bearer token (`Authorization: Bearer gb_live_...`); one with neither cannot use these tools.
 3. Never paste the token into a chat, including the chat with your agent.
 
 Without a token the tools answer with this setup guidance. A token works until its 30 days are over or you revoke it

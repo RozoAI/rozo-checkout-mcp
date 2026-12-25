@@ -301,11 +301,11 @@ export const giftOrderTerms = (withBridge: boolean): string =>
 const CONNECT_AGENT_URL = 'https://rozo.ai/connect-agent';
 /** How to connect, for the server instructions. */
 export const GIFT_CONNECT_HELP =
-  `The gift card tools need a buyer credential, sent as the request header X-Rozo-Gift-Buyer-Token: the user creates it at ${CONNECT_AGENT_URL}, signed in with a Rozo Wallet Passkey, and sets it on the connection, so the MCP client must support custom request headers. ` +
+  `The gift card tools need a buyer credential, sent as the request header X-Rozo-Gift-Buyer-Token: the user creates it at ${CONNECT_AGENT_URL}, signed in with a Rozo Wallet Passkey, and sets it on the connection, so the MCP client must support custom request headers or a bearer token. ` +
   'It is never a tool argument; never ask the user to paste it into the chat. Without it they answer with these setup steps. ';
 const credentialHelp = (scope: string): string =>
   `This tool needs your Rozo gift buyer credential (gb_live_...). Open ${CONNECT_AGENT_URL}, sign in with Rozo Wallet (Passkey) and create one in the "Connect an agent" panel, ` +
-  'then set it on this MCP connector as header "X-Rozo-Gift-Buyer-Token: gb_live_..." (or "Authorization: Bearer gb_live_..."); the MCP client must support custom request headers. ' +
+  'then set it on this MCP connector as header "X-Rozo-Gift-Buyer-Token: gb_live_..." (or "Authorization: Bearer gb_live_..."); the MCP client must support custom request headers or a bearer token. ' +
   'It is shown once and must never be pasted into the chat or a tool argument. It works until its 30 days are over or it is revoked on that page; signing out of rozo.ai or signing in with another wallet does not stop it. ' +
   scope +
   'The web session token itself cannot be used here: it is signed for one single request and expires within 60 seconds.';

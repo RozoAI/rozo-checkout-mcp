@@ -23,8 +23,8 @@ text change the patch version. "Hidden" tools are not registered on the public s
 ### Changed
 
 - Gift order tools: a payment instruction is shown only when the order matches the product, total, chain and
-  token the user confirmed (new arguments of `gift_create_order` and `gift_order_status`), its amount fits the total and
-  the payment window has more than two minutes left.
+  token the user confirmed (new arguments of `gift_create_order` and `gift_order_status`), a stablecoin amount fits the total
+  (SOL has no price to compare with: the user confirms that amount) and the payment window has more than two minutes left.
 - Gift order tools: `gift_list_orders` and a repeated `gift_create_order` never show an order as unpaid, expired or
   ready to claim; `gift_order_status` has the live state.
 - Gift order tools: a custom amount is checked against range and step before a quote, and an unreadable quote or
@@ -43,7 +43,7 @@ text change the patch version. "Hidden" tools are not registered on the public s
 ### Changed
 
 - Gift card tools: the setup guidance names https://rozo.ai/connect-agent, the need for a client with custom request
-  headers, and how long a token works.
+  headers or a bearer token, and how long a token works.
 
 ## [0.8.0] - 2026-12-25
 
