@@ -10,7 +10,7 @@ import { tokenDecimals } from '../src/coins';
 
 const GB = 'gb_live_' + 'Ab-' + 'c'.repeat(20) + '_' + 'D'.repeat(19); // synthetic, 43 chars after the prefix
 const GB2 = 'gb_live_' + 'Q'.repeat(20) + '_-' + 'z'.repeat(21);
-const AK = 'ak_testkey_' + '1234567890'.repeat(2); // synthetic, 28 chars after the prefix
+const AK = 'ak_testkey_' + '1234567890'.repeat(4).slice(0, 35); // synthetic, 43 chars after the prefix
 const AC = 'ac_test_' + 'A'.repeat(20) + '_-' + 'b'.repeat(21);
 const WRAPPED_SOL = 'So11111111111111111111111111111111111111112'; // the public wrapped SOL mint
 const SOL_DEPOSIT = '5'.repeat(43); // synthetic, 32 bytes, stands in for a deposit address

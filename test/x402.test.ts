@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { handleMcp } from '../src/index';
 import { X402_BASE, NETWORK_BASE, NETWORK_SOLANA, USDC_ASSET } from '../src/x402';
 
-const KEY = 'ak_test_0123456789abcdef';
+const KEY = 'ak_' + 'test_0123456789abcdef'.padEnd(43, 'Z'); // synthetic, issued shape
 const IDEM = '11111111-2222-4333-8444-555555555555';
 const SELLER = '0x1111111111111111111111111111111111111111';
 const SOL_DEPOSIT = '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin';
@@ -93,7 +93,7 @@ describe('x402_sign', () => {
   it('accepts v1 short names for Base; v1 uses X-PAYMENT', async () => {
     const { fn } = mockFetch({ 'POST /sign': () => reply({ paymentSignature: 'S' }) });
     const v1 = { ...baseReq, network: 'base', amount: undefined, maxAmountRequired: '500' };
-    const out = await call('x402_sign', { accepts: [v1], budget: '1', idempotencyKey: IDEM, x402Version: 1, agentKey: KEY }, fn);
+    const out = await call('x402_sign', { accepts: [v1], budget: '1', idempotencyKey: IDEM, x402Version: 1 }, fn, KEY);
     expect(out.isError).toBe(false);
     expect(out.payload.headerName).toBe('X-PAYMENT');
   });
@@ -104,7 +104,7 @@ describe('x402_sign', () => {
       { ...baseReq, network: NETWORK_SOLANA, asset: USDC_ASSET[NETWORK_SOLANA], payTo: SOL_DEPOSIT },
       { ...baseReq, network: 'solana', asset: USDC_ASSET[NETWORK_SOLANA], payTo: SOL_DEPOSIT, amount: undefined, maxAmountRequired: '500' },
     ]) {
-      const out = await call('x402_sign', { accepts: [sol], budget: '1', idempotencyKey: IDEM, agentKey: KEY }, fn);
+      const out = await call('x402_sign', { accepts: [sol], budget: '1', idempotencyKey: IDEM }, fn, KEY);
       expect(out.isError).toBe(true);
       expect(out.payload.error.code).toBe('X402_UNSUPPORTED');
       expect(out.payload.error.message).toMatch(/Solana payment leg is coming later/);
@@ -131,7 +131,7 @@ describe('x402_sign', () => {
     const badPay = await call('x402_sign', { accepts: [{ ...baseReq, payTo: 'not-an-address' }], budget: '1', idempotencyKey: IDEM }, fn, KEY);
     expect(badPay.payload.error.code).toBe('X402_UNSUPPORTED');
     const echo = await call('x402_sign', { accepts: [{ ...baseReq, asset: KEY }], budget: '1', idempotencyKey: IDEM }, fn, KEY);
-    expect(echo.payload.error.code).toBe('X402_UNSUPPORTED');
+    expect(echo.payload.error.code).toBe('X402_ARGUMENTS_REFUSED');
     expect(echo.text).not.toContain(KEY);
     expect(calls).toHaveLength(0);
   });
@@ -200,18 +200,21 @@ describe('router response shapes', () => {
 });
 
 describe('x402_topup', () => {
-  it('creates a key when none is given, returns it once, and sends {amount, token, chain}', async () => {
+  it('sends {amount, token, chain} with the connection key; without one it creates no key and calls nothing', async () => {
     const { fn, calls } = mockFetch({
-      'POST /keys': () => reply({ key: 'ak_new_9876543210fedcba' }),
+      'POST /keys': () => reply({ key: KEY }),
       'POST /topup': () => reply({ orderId: 'ord_1', depositAddress: SOL_DEPOSIT, payAmount: '20', creditUsd: '19.80', token: 'USDT', chain: '900' }),
     });
-    const out = await call('x402_topup', { amount: '20', token: 'usdt', chain: '900' }, fn);
+    const none = await call('x402_topup', { amount: '20', token: 'usdt', chain: '900' }, fn);
+    expect(none.payload.error.code).toBe('X402_NO_KEY');
+    expect(calls).toHaveLength(0);
+    const out = await call('x402_topup', { amount: '20', token: 'usdt', chain: '900' }, fn, KEY);
     expect(out.isError).toBe(false);
-    expect(out.payload.agentKey).toBe('ak_new_9876543210fedcba');
+    expect(out.payload.agentKey).toBeUndefined();
     expect(out.payload.deposit.address).toBe(SOL_DEPOSIT);
-    const topup = calls.find((c) => c.url.endsWith('/topup'))!;
-    expect(topup.body).toEqual({ amount: '20', token: 'USDT', chain: '900', source: { chainId: '900', tokenSymbol: 'USDT' } });
-    expect(topup.headers.authorization).toBe('Bearer ak_new_9876543210fedcba');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.body).toEqual({ amount: '20', token: 'USDT', chain: '900', source: { chainId: '900', tokenSymbol: 'USDT' } });
+    expect(calls[0]!.headers.authorization).toBe(`Bearer ${KEY}`);
   });
 
   it('states the 1% fee and shows only the credited amount the API returns', async () => {
@@ -235,7 +238,7 @@ describe('x402_topup', () => {
     expect(out.isError).toBe(false);
     expect(calls.some((c) => c.url.endsWith('/keys'))).toBe(false);
     expect(out.text).not.toContain(KEY);
-    expect(out.payload.agentKeyMasked).toBe('ak_...cdef');
+    expect(out.text).not.toContain('ak_');
   });
 
   it('refuses native coins and BTC locally with a pointer to ROZO Checkout, without calling Rozo', async () => {
