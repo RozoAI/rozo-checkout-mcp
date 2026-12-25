@@ -79,8 +79,8 @@ const version = async (env: Env) => (await (await worker.fetch(new Request('http
 afterEach(() => vi.unstubAllGlobals());
 
 describe('the committed configuration', () => {
-  it('sets the bridge flag with its limit and the two gift card flags, and nothing else', () => {
-    expect(COMMITTED).toEqual({ EXPOSE_BRIDGE_TOOLS: 'true', BRIDGE_MAX_ORDER_USD: '10000', EXPOSE_GIFT_TOOLS: 'true', EXPOSE_GIFT_ORDER_TOOLS: 'true' });
+  it('sets the bridge flag with its limit and the three gift card flags, and nothing else', () => {
+    expect(COMMITTED).toEqual({ EXPOSE_BRIDGE_TOOLS: 'true', BRIDGE_MAX_ORDER_USD: '10000', EXPOSE_GIFT_TOOLS: 'true', EXPOSE_GIFT_ORDER_TOOLS: 'true', EXPOSE_GIFT_STELLAR: 'true' });
   });
 
   it('shows the 20 tools of 0.9.0 with unchanged input schemas, plus the four gift order tools', async () => {
@@ -93,7 +93,7 @@ describe('the committed configuration', () => {
 
     const v = await version(COMMITTED);
     expect(v.tools.map((t: any) => t.name)).toEqual(names);
-    expect(v.flags).toEqual({ bridge: true, gift_catalog: true, gift_orders: true, gift_stellar: false, x402: false, agent_checkout: false });
+    expect(v.flags).toEqual({ bridge: true, gift_catalog: true, gift_orders: true, gift_stellar: true, x402: false, agent_checkout: false });
     const old = v.tools.filter((t: any) => !ORDER_TOOLS.includes(t.name));
     expect(Object.fromEntries(old.map((t: any) => [t.name, t.inputSchemaSha256]))).toEqual(schemas);
   });
@@ -114,12 +114,27 @@ describe('the committed configuration', () => {
     const calls = vi.fn();
     vi.stubGlobal('fetch', calls);
     const { EXPOSE_GIFT_ORDER_TOOLS: _orders, ...catalog } = COMMITTED;
-    expect((await version(catalog)).flags).toMatchObject({ gift_catalog: true, gift_orders: false });
+    expect((await version(catalog)).flags).toMatchObject({ gift_catalog: true, gift_orders: false, gift_stellar: false });
     for (const name of ORDER_TOOLS) {
       const out = await rpc(catalog, 'tools/call', { name, arguments: {} }, { 'x-rozo-gift-buyer-token': TOKEN });
       expect([name, out.isError, out.content[0].text]).toEqual([name, true, expect.stringMatching(/not found/)]);
     }
     expect(calls).not.toHaveBeenCalled();
+  });
+
+  it('without the Stellar flag (rollback) Stellar is refused before anything is sent, and the tools and schemas stay', async () => {
+    const calls = vi.fn();
+    vi.stubGlobal('fetch', calls);
+    const { EXPOSE_GIFT_STELLAR: _stellar, ...rollback } = COMMITTED;
+    const [now, was] = [await version(COMMITTED), await version(rollback)];
+    expect(was.flags).toEqual({ ...now.flags, gift_stellar: false });
+    const schemas = (v: any) => v.tools.map((t: any) => [t.name, t.inputSchemaSha256]);
+    expect(schemas(was)).toEqual(schemas(now));
+    const args = { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', chainId: '1500', tokenSymbol: 'USDC' };
+    const out = await rpc(rollback, 'tools/call', { name: 'gift_quote', arguments: args }, { 'x-rozo-gift-buyer-token': TOKEN });
+    expect(out.isError).toBe(true);
+    expect(calls).not.toHaveBeenCalled();
+    expect(await instructionsOf(rollback)).toContain('Stellar, TON, TRON, Lightning and native ETH, BNB and POL are not offered');
   });
 
   it('gift order tools without a token: how to set one up, and nothing is sent', async () => {
@@ -206,8 +221,9 @@ describe('public wording', () => {
     const instructions = await instructionsOf(COMMITTED);
     for (const part of SETUP) expect(instructions).toContain(part);
     // From the table in src/gift.ts, so a change there shows up here.
-    expect(instructions).toContain('USDC or USDT on Ethereum; USDC or USDT on BNB Chain; USDC or USDT on Polygon; USDC on Base; USDC or USDT on Arbitrum; USDC, USDT or SOL on Solana; the product');
-    const TERMS = ['Stellar, TON, TRON, Lightning and native ETH, BNB and POL', 'too low, too high, late or in the wrong asset', 'no automatic refund', 'https://gift.rozo.ai', 'never receives the card code'];
+    expect(instructions).toContain('USDC or USDT on Ethereum; USDC or USDT on BNB Chain; USDC or USDT on Polygon; USDC on Base; USDC or USDT on Arbitrum; USDC, USDT or SOL on Solana; USDC on Stellar; the product');
+    const STELLAR = ['a payment without it or with a wrong one may need manual handling', 'an address that starts with G', 'not from a contract wallet (C...) or an exchange', 'Pay only once; there is no automatic refund'];
+    const TERMS = [...STELLAR, 'XLM, TON, TRON, Lightning and native ETH, BNB and POL', 'too low, too high, late or in the wrong asset', 'no automatic refund', 'https://gift.rozo.ai', 'never receives the card code'];
     for (const part of TERMS) expect(instructions).toContain(part);
     expect(instructions).not.toContain('Buying is not available');
     // The way through the bridge is named only while the bridge is on.
@@ -216,7 +232,8 @@ describe('public wording', () => {
     expect(await instructionsOf(noBridge)).not.toMatch(/bridge/i);
     for (const file of ['README.md', 'public/llms.txt']) {
       expect([file, /^(<{7}|={7}|>{7})|not available through this server yet/m.test(read(file))]).toEqual([file, false]);
-      for (const part of [...SETUP.slice(0, 2), ...TERMS]) expect([file, read(file).replace(/\s+/g, ' ').includes(part)]).toEqual([file, true]);
+      expect([file, /(?<!on )\bStellar, TON\b/.test(read(file))]).toEqual([file, false]);
+      for (const part of [...SETUP.slice(0, 2), ...TERMS, 'to the returned G address with the returned text memo of 8 digits']) expect([file, read(file).replace(/\s+/g, ' ').includes(part)]).toEqual([file, true]);
     }
   });
 

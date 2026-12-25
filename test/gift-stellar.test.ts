@@ -453,6 +453,33 @@ describe('wording with the flag on', () => {
     expect((await status(order, { ...STATUS, ...base })).summary).toContain('total above is only what the order settles');
   });
 
+  it('an order without a payment instruction does not name its chain: the network fee is an amount only, whatever chain the caller names', async () => {
+    const base = { chainId: '8453', tokenSymbol: 'USDC' };
+    const NEUTRAL = /network_fee 0\.05 USDC\)/;
+    for (const extra of [{ next_action: WAIT }, { payment_detected: true, next_action: WAIT }, { payment_status: 'expired', next_action: { type: 'requote' } }]) {
+      const json = orderBody({ ...FEES, ...extra });
+      const texts = [(await call('gift_list_orders', {}, api({ status: 200, json: { orders: [json] } }).fn)).summary];
+      for (const named of [SOURCE, base]) {
+        texts.push((await status(json, { ...STATUS, ...named })).summary);
+        for (const code of [200, 201]) texts.push((await call('gift_create_order', { ...CREATE, ...named }, api((m) => ({ status: m === 'POST' ? code : 200, json })).fn)).summary);
+      }
+      for (const text of texts) {
+        expect(text).toMatch(NEUTRAL);
+        expect(text).not.toMatch(GENERIC);
+        expect(text).not.toMatch(/exactly the total|no fee is added/);
+      }
+    }
+  });
+
+  it('an indicative quote that leaves out its source keeps the Stellar texts, from what was asked', async () => {
+    const json = { ...quoteBody({ stellarWallet: true }), ...FEES, source_estimate: usdc('30.55'), status: 'indicative', reason: 'purchase_paused', quote_id: null };
+    const { summary, payload } = await call('gift_quote', QUOTE, api({ status: 200, json }).fn);
+    expect(payload.status).toBe('indicative');
+    expect(summary).toContain('Indicative only');
+    expect(summary).not.toMatch(GENERIC);
+    expect(summary).not.toContain('network_fee');
+  });
+
   it('instructions and the quote and create descriptions have the terms; only those tools change, and no schema', async () => {
     const env: Env = { ...ON, EXPOSE_BRIDGE_TOOLS: 'true', BRIDGE_MAX_ORDER_USD: '10000' };
     const { EXPOSE_GIFT_STELLAR: _s, ...off } = env;

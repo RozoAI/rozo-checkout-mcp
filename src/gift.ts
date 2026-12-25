@@ -517,11 +517,13 @@ function chainLabel(id: unknown): string {
   return chain ? `${chain.name} (chainId ${k})` : `chainId ${k}`;
 }
 
-/** The Router's fees, with its own amounts; nothing is added up here. On Stellar nothing is added to the total: see amountFitsTotal. */
-function feeText(x: any, stellar: boolean): string {
+/** How a network fee is described: added on top of the total, nothing added (Stellar, see amountFitsTotal), or, when the paying chain is not known, the amount alone. */
+type FeeSide = 'added' | 'none' | 'unknown';
+/** The Router's fees, with its own amounts; nothing is added up here. */
+function feeText(x: any, side: FeeSide): string {
   return (
     (x?.service_fee ? `; service_fee ${money(x.service_fee)} (included in total)` : '') +
-    (x?.network_fee && !stellar ? `; network_fee ${money(x.network_fee)} (added on the paying side, not in total)` : '')
+    (x?.network_fee && side !== 'none' ? `; network_fee ${money(x.network_fee)}${side === 'added' ? ' (added on the paying side, not in total)' : ''}` : '')
   );
 }
 
@@ -964,12 +966,19 @@ function asConfirmed(o: any, raw: any, c: Confirmed): boolean {
 const confirmationReason = (o: any, raw: any, c: Confirmed): string | null =>
   asConfirmed(o, raw, c) ? null : o.product_id && o.total?.amount ? 'not_as_confirmed' : 'instruction_invalid';
 
-/** Whether a raw order is paid on Stellar: what its instruction says, else the chain the caller named. */
-const paidOnStellar = (raw: any, named?: unknown): boolean => String(raw?.next_action?.payment?.chainId ?? named) === STELLAR;
-/** One-paragraph summary of an order, from orderView output only (never from a raw Router order). stellar: see paidOnStellar. */
-function summarizeOrder(o: any, stellar: boolean): string {
+/**
+ * The fee side of a raw order. Only its payment instruction names the paying chain; an order without one does not say
+ * it, and the chain the caller names proves nothing. While Stellar is not taken, every order is paid on another chain.
+ */
+function feeSideOf(raw: any, stellarTaken: boolean): FeeSide {
+  if (!stellarTaken) return 'added';
+  const chainId = raw?.next_action?.payment?.chainId;
+  return chainId === undefined || chainId === null ? 'unknown' : String(chainId) === STELLAR ? 'none' : 'added';
+}
+/** One-paragraph summary of an order, from orderView output only (never from a raw Router order). side: see feeSideOf. */
+function summarizeOrder(o: any, side: FeeSide): string {
   const head =
-    `Order ${s(o?.order_id)} (${s(o?.brand)} ${choiceText(o)}, face ${money(o?.face)}, total ${money(o?.total)}${feeText(o, stellar)}): ` +
+    `Order ${s(o?.order_id)} (${s(o?.brand)} ${choiceText(o)}, face ${money(o?.face)}, total ${money(o?.total)}${feeText(o, side)}): ` +
     `payment_status ${s(o?.payment_status)}; payout ${s(o?.payout?.status)}; supplier_settlement ${s(o?.supplier_settlement?.status)}; ` +
     `fulfillment_status ${s(o?.fulfillment_status)}.`;
   if (o?.payment_detected === true) return `${head} ${PAYMENT_SEEN}`;
@@ -1135,9 +1144,9 @@ function orderableRange(d: any, raw: any): Record<string, any> | null {
 /** Said with every quote answer that cannot be read or confirmed: the quote may exist at the Router all the same. */
 const INVOICE_MAYBE = 'A supplier invoice may already be reserved for it and counts toward the limits, so ask for the same quote at most once more, after a minute; do not try other amounts or coins to get around this. The user can also buy on the Rozo website.';
 
-function summarizeQuote(q: any): string {
-  const stellar = q?.source?.chainId === STELLAR;
-  const base = `Quote for ${s(q?.product_id)} ${choiceText(q)}: face ${money(q?.face)}, total ${money(q?.total)}${feeText(q, stellar)}${q?.source_estimate && !stellar ? `; estimated amount to send ${money(q.source_estimate)}` : ''}; source ${s(q?.source?.tokenSymbol)} on ${chainLabel(q?.source?.chainId)}.`;
+/** stellar: the quote was asked for USDC on Stellar. The answer may leave its source out, so it does not decide. */
+function summarizeQuote(q: any, stellar: boolean): string {
+  const base = `Quote for ${s(q?.product_id)} ${choiceText(q)}: face ${money(q?.face)}, total ${money(q?.total)}${feeText(q, stellar ? 'none' : 'added')}${q?.source_estimate && !stellar ? `; estimated amount to send ${money(q.source_estimate)}` : ''}; source ${s(q?.source?.tokenSymbol)} on ${chainLabel(q?.source?.chainId)}.`;
   if (q?.status === 'not_orderable' && q.reason === 'quote_mismatch') {
     return 'The answer is not clearly a quote for what was asked, so do NOT ask the user to confirm it and do not order it. ' + INVOICE_MAYBE;
   }
@@ -1445,7 +1454,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         if (blocked) return fail('NOT_FOR_SALE', `${blocked} No quote was requested.`);
       }
       const body: QuoteChoice = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId), tokenSymbol: token, ...(String(chainId) === STELLAR ? { stellarWallet: true as const } : {}) } };
-      return read('/v1/quotes', cred, (raw) => quoteView(raw, now(), body, chains), summarizeQuote, 'POST', body);
+      return read('/v1/quotes', cred, (raw) => quoteView(raw, now(), body, chains), (q) => summarizeQuote(q, body.source.stellarWallet === true), 'POST', body);
     },
   );
 
@@ -1499,7 +1508,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         const differs = payload.next_action?.type !== 'do_not_pay' ? confirmationReason(payload, res.json, confirmed) : null;
         if (differs) payload.next_action = { type: 'do_not_pay', reason: differs };
         const replay = res.status !== 201 ? `${payload.next_action?.type === 'read_order_status' ? '' : STORED_ORDER} (existing order for this quote; not a new purchase)` : '';
-        return result(summarizeOrder(payload, stellar && paidOnStellar(res.json, chainId)) + replay, payload);
+        return result(summarizeOrder(payload, feeSideOf(res.json, stellar)) + replay, payload);
       } catch {
         return fromThrown('create', keyInfo);
       }
@@ -1522,7 +1531,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (typeof cred !== 'string') return cred;
       const id = order_id.trim();
       if (!UUID_RE.test(id)) return fail('BAD_VALUE', 'order_id must be a UUID.');
-      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, (raw) => requestedOrder(raw, id, now(), confirmedOf({ product_id, total, chainId, tokenSymbol }), chains), (j, raw) => summarizeOrder(j, stellar && paidOnStellar(raw, chainId)));
+      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, (raw) => requestedOrder(raw, id, now(), confirmedOf({ product_id, total, chainId, tokenSymbol }), chains), (j, raw) => summarizeOrder(j, feeSideOf(raw, stellar)));
     },
   );
 
@@ -1539,7 +1548,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (typeof cred !== 'string') return cred;
       return read('/v1/orders', cred, (raw) => ordersView(raw, now(), chains), (j, raw) => {
         const orders: any[] = j.orders;
-        return orders.length ? `${orders.length} order(s)${orders.length >= LIST_MAX ? ' (the newest); there may be older orders' : ''}. ${STORED_LIST} ${orders.map((o: any, i) => summarizeOrder(o, stellar && paidOnStellar(raw.orders[i]))).join(' | ')}` : NO_ORDERS;
+        return orders.length ? `${orders.length} order(s)${orders.length >= LIST_MAX ? ' (the newest); there may be older orders' : ''}. ${STORED_LIST} ${orders.map((o: any, i) => summarizeOrder(o, feeSideOf(raw.orders[i], stellar))).join(' | ')}` : NO_ORDERS;
       });
     },
   );
