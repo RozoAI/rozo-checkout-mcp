@@ -14,11 +14,7 @@ const rotr = (x: number, n: number): number => (x >>> n) | (x << (32 - n));
 
 /** Lowercase hex SHA-256 of a string's UTF-8 bytes. */
 export function sha256Hex(text: string): string {
-  return sha256HexOfBytes(new TextEncoder().encode(text));
-}
-
-/** Lowercase hex SHA-256 of bytes. */
-export function sha256HexOfBytes(data: Uint8Array): string {
+  const data = new TextEncoder().encode(text);
   const size = Math.ceil((data.length + 9) / 64) * 64;
   const bytes = new Uint8Array(size);
   bytes.set(data);

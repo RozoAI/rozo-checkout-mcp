@@ -35,9 +35,10 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { FetchLike } from './api';
 import { SUPPORT } from './support';
-import { canonicalAddress, isTronAddress, solanaBytes } from './address';
+import { canonicalAddress, solanaBytes } from './address';
 import { CREDENTIAL_RE as AC_CREDENTIAL_RE } from './agent-checkout';
 import { isBlacklisted } from './blacklist';
+import { BRIDGE_CHAINS } from './bridge';
 import { CLIENT_LABEL } from './version';
 
 export const GIFT_ORIGIN = 'https://apiserver.mpprouter.dev';
@@ -57,32 +58,49 @@ const FACE_RE = /^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/;
 const CURSOR_HELP = 'cursor must be the next_cursor of the previous page, unchanged. Leave it out for the first page.';
 /** The Router's query characters. */
 const QUERY_RE = /^[\p{L}\p{N} ._'&-]*$/u;
-const evmAddress = (a: string): boolean => canonicalAddress('evm', a) !== null;
-/** Any 32 bytes: a deposit address or a mint need not be a wallet on the curve. */
-const solanaAddress = (a: string): boolean => solanaBytes(a) !== null;
+interface OfferedChain { name: string; family: 'evm' | 'solana'; tokens: Readonly<Record<string, string>> }
+/** The marker of a coin without a contract. */
+const NATIVE = 'native';
+const stables = (c: { usdc: string; usdt?: string }): Record<string, string> => ({ USDC: c.usdc, ...(c.usdt ? { USDT: c.usdt } : {}) });
 /**
- * The payment chains offered here and how an address on each is checked. The
- * one list for both directions: gift_quote accepts only these, and a payment
- * instruction on any other chain is not shown. The product's purchase_schema
- * says which are open. Never listed in a schema or message: some chain ids are
- * kept out of tools/list.
+ * Everything a gift can be paid with here: per chain, each token and its one
+ * accepted address. The one table for both directions: gift_quote accepts only
+ * these pairs, and an instruction that matches no row is not shown. The
+ * product's purchase_schema says which are open. Never listed whole in a
+ * schema or message.
+ *
+ * Contracts: BRIDGE_CHAINS (bridge.ts), the canonical table of this repo. SOL:
+ * the Router's gift orders name it "native" (purchase-api.ts solanaDecimals).
+ * Left out, because no accepted address is known here: ETH, BNB and POL (the
+ * Router sends the zero address for them), TRON, Arc and Celo.
  */
-const OFFERED_CHAINS: ReadonlyMap<string, (address: string) => boolean> = new Map([
-  ...['1', '56', '137', '5042', '8453', '42161', '42220'].map((id) => [id, evmAddress] as const),
-  ['900', solanaAddress] as const,
-  ['728126428', isTronAddress] as const,
+const OFFERED: ReadonlyMap<string, OfferedChain> = new Map<string, OfferedChain>([
+  ['1', { name: 'Ethereum', family: 'evm', tokens: stables(BRIDGE_CHAINS.ethereum) }],
+  ['56', { name: 'BNB Chain', family: 'evm', tokens: stables(BRIDGE_CHAINS.bnb) }],
+  ['137', { name: 'Polygon', family: 'evm', tokens: stables(BRIDGE_CHAINS.polygon) }],
+  ['8453', { name: 'Base', family: 'evm', tokens: stables(BRIDGE_CHAINS.base) }],
+  ['42161', { name: 'Arbitrum', family: 'evm', tokens: stables(BRIDGE_CHAINS.arbitrum) }],
+  ['900', { name: 'Solana', family: 'solana', tokens: { ...stables(BRIDGE_CHAINS.solana), SOL: NATIVE } }],
 ]);
+const offersToken = (chainId: unknown, token: unknown): boolean =>
+  typeof chainId === 'string' && typeof token === 'string' && Object.hasOwn(OFFERED.get(chainId)?.tokens ?? {}, token);
 /**
- * Sources the Router has and this server does not offer, refused by name:
+ * Other sources of the Router, refused by name:
  * - Lightning: an invoice carries its own amount and expiry, which are not decoded here;
  * - Stellar and TON: the instruction does not say whether its address belongs to one order or is shared and needs a memo;
- * - Zcash: offered by the Router only on a beta request, and its addresses are not checked here.
+ * - Zcash: offered by the Router only on a beta request;
+ * - TRON, Arc and Celo: no token contract is recorded in this repo to check an instruction against.
  */
-const NOT_OFFERED: ReadonlyMap<string, string> = new Map([['lightning', 'over Lightning'], ['1500', 'on Stellar'], ['1600', 'on TON'], ['9133', 'on Zcash']]);
-const notOffered = (chainId: unknown): string | null => {
-  const how = NOT_OFFERED.get(String(chainId).trim().toLowerCase());
-  return how ? `Paying gift cards ${how} is not available through this connector yet; choose another supported coin or buy on the Rozo website. Nothing was sent.` : null;
-};
+const NOT_OFFERED: ReadonlyMap<string, string> = new Map([
+  ['lightning', 'over Lightning'], ['1500', 'on Stellar'], ['1600', 'on TON'], ['9133', 'on Zcash'], ['728126428', 'on TRON'], ['5042', 'on Arc'], ['42220', 'on Celo'],
+]);
+/** Why a payment source cannot be quoted here, or null when it is in the table. */
+function sourceRefusal(chainId: string, token: string): string | null {
+  if (offersToken(chainId, token)) return null;
+  const chain = OFFERED.get(chainId);
+  const how = chain ? `with ${token} on ${chain.name}` : NOT_OFFERED.get(chainId.trim().toLowerCase());
+  return how ? `Paying gift cards ${how} is not available through this connector yet; choose another supported coin or buy on the Rozo website. Nothing was sent.` : CHAIN_HELP;
+}
 const CHAIN_HELP = 'chainId must be one of the source chain ids listed in the purchase_schema of gift_product_detail.';
 const PRODUCT_ID_HELP = 'product_id must be 1 to 128 lowercase letters, digits, dashes and underscores, as returned by gift_catalog_search, for example "netflix-usa".';
 /** The Router's catalog cursor: a page offset as a string (purchase-api.ts openCatalogList). */
@@ -396,13 +414,10 @@ function money(m: any): string {
   return m && typeof m === 'object' ? `${s(m.amount)} ${s(m.currency)}` : '?';
 }
 
-const CHAIN_NAMES: Record<string, string> = {
-  '1': 'Ethereum', '56': 'BNB Chain', '137': 'Polygon', '900': 'Solana', '1500': 'Stellar', '5042': 'Arc', '8453': 'Base', '42161': 'Arbitrum',
-};
-
 function chainLabel(id: unknown): string {
   const k = s(id);
-  return CHAIN_NAMES[k] ? `${CHAIN_NAMES[k]} (chainId ${k})` : `chainId ${k}`;
+  const chain = OFFERED.get(k);
+  return chain ? `${chain.name} (chainId ${k})` : `chainId ${k}`;
 }
 
 /** The Router's fees, with its own amounts; nothing is added up here. */
@@ -456,12 +471,12 @@ const amountsComplete = (x: any): boolean =>
   ['face', 'total', 'service_fee'].every((k) => x[k]) &&
   ['face', 'supplier', 'total', 'service_fee', 'network_fee', 'source_estimate'].every((k) => x[k] === undefined || (typeof x[k].amount === 'string' && typeof x[k].currency === 'string'));
 /** A chain this server offers as a payment source. */
-const sourceChain: Shape = (v) => (typeof v === 'string' && OFFERED_CHAINS.has(v) ? v : undefined);
+const sourceChain: Shape = (v) => (typeof v === 'string' && OFFERED.has(v) ? v : undefined);
 const sourceOf = fields({ chainId: sourceChain, tokenSymbol: symbol });
-/** A complete pair or nothing: half a pair would mislead. */
+/** A pair of the table or nothing. */
 const pairOf: Shape = (v) => {
   const p = sourceOf(v);
-  return p?.chainId && p.tokenSymbol ? p : undefined;
+  return offersToken(p?.chainId, p?.tokenSymbol) ? p : undefined;
 };
 const rangeOf = fields({ min: face, max: face, step: face, currency: symbol });
 
@@ -533,7 +548,7 @@ const orderFields = fields({
 const allowedSources = (v: unknown): Record<string, unknown> | undefined => {
   // UNSUPPORTED_SOURCE: a map of chainId -> token symbols.
   if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
-  const kept = Object.entries(v).filter(([k, x]) => sourceChain(k) !== undefined && Array.isArray(x)).map(([k, x]) => [k, list(symbol)(x)]);
+  const kept = Object.entries(v).filter(([, x]) => Array.isArray(x)).map(([k, x]) => [k, (x as unknown[]).filter((t) => offersToken(k, t))] as const).filter(([, x]) => x.length);
   return kept.length ? Object.fromEntries(kept) : undefined;
 };
 const allowedInputs = fields({ product_id: list(productId), package_id: list(packageId), face_amount: list(face), range: rangeOf });
@@ -557,8 +572,16 @@ function exact(v: unknown): string | null {
 /** The payment fields this server understands. Any other one may matter for the payment, so its presence blocks it. */
 const PAYMENT_KEYS = new Set(['rozoPaymentId', 'chainId', 'tokenSymbol', 'tokenAddress', 'amount', 'receiverAddress', 'memo', 'decimals']);
 const ZERO_ADDRESS = /^(?:0x0{40}|1{32})$/;
-/** How the Router names a coin that has no contract: empty, "native" or the coin itself (never for a stablecoin). */
-const isNativeToken = (p: any): boolean => p.tokenAddress === '' || (!/^USD[CT]$/i.test(p.tokenSymbol) && (p.tokenAddress === 'native' || p.tokenAddress === p.tokenSymbol));
+/** Any 32 bytes on Solana: a deposit address need not be a wallet on the curve. */
+const validDestination = (family: OfferedChain['family'], a: string): boolean =>
+  !ZERO_ADDRESS.test(a) && (family === 'evm' ? canonicalAddress('evm', a) !== null : solanaBytes(a) !== null);
+/** The token address of the table row: EVM without letter case; a native coin may also come without an address. */
+function matchesToken(chain: OfferedChain, p: any): boolean {
+  if (!Object.hasOwn(chain.tokens, p.tokenSymbol)) return false;
+  const want = chain.tokens[p.tokenSymbol]!;
+  if (want === NATIVE) return p.tokenAddress === NATIVE || p.tokenAddress === '';
+  return chain.family === 'evm' ? p.tokenAddress.toLowerCase() === want.toLowerCase() : p.tokenAddress === want;
+}
 
 /** The validated payment instruction, or why it is not shown: some part is missing, unknown, not exact or not payable. */
 function paymentOf(na: any): { payment: Record<string, unknown> } | { reason: string } {
@@ -569,20 +592,19 @@ function paymentOf(na: any): { payment: Record<string, unknown> } | { reason: st
   // A JSON number may already have lost digits in parsing, so only a decimal string is an exact amount.
   if (decimal(p.amount) === undefined || !/[1-9]/.test(p.amount)) return invalid;
   if (symbol(p.tokenSymbol) === undefined) return invalid;
-  const validAddress = OFFERED_CHAINS.get(p.chainId);
-  if (!validAddress) return invalid;
+  const chain = OFFERED.get(p.chainId);
+  if (!chain) return invalid;
   if (exact(p.rozoPaymentId) === null || exact(p.receiverAddress) === null) return invalid;
-  // The Router always sends tokenAddress; it is empty for some native coins.
+  // The Router always sends tokenAddress; it may be empty for a native coin.
   if (p.tokenAddress !== '' && exact(p.tokenAddress) === null) return invalid;
   // By presence, not truthiness: the memo "0" is a memo.
   if (Object.hasOwn(p, 'memo') && exact(p.memo) === null) return invalid;
   if (Object.hasOwn(p, 'decimals') && count(p.decimals) === undefined) return invalid;
-  if (isBlacklisted(p.receiverAddress) || isBlacklisted(p.tokenAddress)) return { reason: 'blocked_destination' };
-  if (!validAddress(p.receiverAddress) || ZERO_ADDRESS.test(p.receiverAddress)) return { reason: 'bad_destination' };
-  if (!isNativeToken(p) && !validAddress(p.tokenAddress)) return { reason: 'bad_destination' };
-  // More digits than the token has: a wallet would round it to another amount.
-  const digits = (p.amount.split('.')[1] ?? '').replace(/0+$/, '').length;
-  if (p.decimals !== undefined && digits > p.decimals) return { reason: 'amount_precision' };
+  if (isBlacklisted(p.receiverAddress)) return { reason: 'blocked_destination' };
+  if (!validDestination(chain.family, p.receiverAddress)) return { reason: 'bad_destination' };
+  if (!matchesToken(chain, p)) return { reason: 'token_not_recognised' };
+  // More decimals than the token has, trailing zeros included: not an amount of this token.
+  if (p.decimals !== undefined && (p.amount.split('.')[1] ?? '').length > p.decimals) return { reason: 'amount_precision' };
   return { payment: { ...p } };
 }
 
@@ -591,7 +613,7 @@ function paymentOf(na: any): { payment: Record<string, unknown> } | { reason: st
  * comment (TON) tells the payment apart. The Router also gives some orders
  * their own address and then sends no memo, but its instruction does not say
  * which case it is, so one without a memo is not shown. Neither chain is
- * offered today, so this applies once one of them is in OFFERED_CHAINS.
+ * offered today, so this applies once one of them is in OFFERED.
  */
 const MEMO_CHAINS: ReadonlySet<string> = new Set(['1500', '1600']);
 const memoMissing = (p: any): boolean => MEMO_CHAINS.has(String(p?.chainId)) && (p.memo === undefined || p.memo === null || p.memo === '');
@@ -609,8 +631,8 @@ function notPayable(o: any): string | null {
 
 /**
  * next_action as shown to the agent. The only place a payment instruction can
- * pass: the order awaits payment, none was detected, pay_by is still ahead of
- * nowMs, its chain is offered here, and every field is valid.
+ * pass: the order has an id and awaits payment, none was detected, pay_by is
+ * still ahead of nowMs, its chain and token are in OFFERED, and every field is valid.
  * Otherwise a `pay` action becomes { type: "do_not_pay", reason } with no
  * payable field, in the structured result as well as in the summary.
  */
@@ -619,9 +641,10 @@ function nextActionView(o: any, nowMs: number): Record<string, unknown> | undefi
   if (na?.type === 'pay') {
     const chainId = na.payment?.chainId;
     const reason =
+      (uuid(o.order_id) === undefined ? 'order_id_missing' : null) ??
       notPayable(o) ??
       (time(na.pay_by) !== undefined && Date.parse(na.pay_by) <= nowMs ? 'expired'
-      : typeof chainId === 'string' && !OFFERED_CHAINS.has(chainId) ? 'chain_not_offered_here'
+      : typeof chainId === 'string' && !OFFERED.has(chainId) ? 'chain_not_offered_here'
       : memoMissing(na.payment) ? 'memo_missing'
       : amountsComplete(orderFields(o)) ? null
       : 'instruction_invalid');
@@ -675,7 +698,9 @@ const DO_NOT_PAY: Record<string, string> = {
   expired: `Next: do NOT pay. The payment window of this order has passed. If nothing was sent, get a new quote with gift_quote; if a payment was sent, contact Rozo support (${SUPPORT.email}) with the order_id.`,
   chain_not_offered_here:
     'Next: do NOT pay from here. This order is paid on a network this connector does not offer. The user can pay it on the page where they created the order; check gift_order_status afterwards.',
-  bad_destination: `Next: do NOT pay. The payment address or token contract is not a valid address on its network. Contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  order_id_missing: 'Next: do NOT pay. This order came without a valid order id, so a payment could not be followed. Check gift_list_orders again later, or contact Rozo support.',
+  token_not_recognised: `Next: do NOT pay. The token of this instruction is not one this connector recognises on that network. The user can check the order on the page where they created it, or contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  bad_destination: `Next: do NOT pay. The payment address is not a valid address on its network. Contact Rozo support (${SUPPORT.email}) with the order_id.`,
   blocked_destination: `Next: do NOT pay. The payment address matches a known compromised address. Do NOT send anything; contact Rozo support (${SUPPORT.email}) with the order_id.`,
   amount_precision: `Next: do NOT pay. The amount has more decimals than the token, so a wallet could not send it exactly. Contact Rozo support (${SUPPORT.email}) with the order_id.`,
   memo_missing:
@@ -904,7 +929,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         face_amount: arg(20, 'face_amount must be a decimal string such as "25" or "25.50", not a number.')
           .optional()
           .describe('Custom card value in the card currency, as a decimal string with at most 2 decimals, for example "25" or "25.50". Only when gift_product_detail shows a range (min, max, step). Send instead of package_id.'),
-        chainId: z.union([z.string().refine((v) => notOffered(v) !== null || CHAIN_RE.test(v), argError(CHAIN_HELP)), z.number().int()], argError(CHAIN_HELP)).describe('Source chain id as listed in purchase_schema, for example "8453" (Base) or "42161" (Arbitrum).'),
+        chainId: z.union([z.string().refine((v) => NOT_OFFERED.has(v.trim().toLowerCase()) || CHAIN_RE.test(v), argError(CHAIN_HELP)), z.number().int()], argError(CHAIN_HELP)).describe('Source chain id as listed in purchase_schema, for example "8453" (Base) or "42161" (Arbitrum).'),
         tokenSymbol: arg(16).regex(SYMBOL_RE, argError('tokenSymbol must be 1 to 16 letters and digits, for example "USDC".')).describe('Source token, for example "USDC".'),
       },
       annotations: { title: 'Quote a gift card', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -917,9 +942,9 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       // Exactly one by presence; an empty string counts as sent and is then an invalid value.
       if ((package_id === undefined) === (face_amount === undefined)) return fail('BAD_VALUE', INPUT_REASONS.send_exactly_one!);
       const pkg = package_id?.trim();
-      const refusal = notOffered(chainId);
+      const token = tokenSymbol.toUpperCase();
+      const refusal = sourceRefusal(String(chainId), token);
       if (refusal) return fail('BAD_VALUE', refusal);
-      if (!OFFERED_CHAINS.has(String(chainId))) return fail('BAD_VALUE', CHAIN_HELP);
       if (pkg !== undefined && /[\p{Cc}\p{Cf}]/u.test(pkg)) return fail('BAD_VALUE', 'package_id must be exactly as returned by gift_product_detail.');
       if (pkg === '') return fail('BAD_VALUE', 'package_id must not be empty; use a package_id from gift_product_detail.');
       const face = face_amount;
@@ -931,7 +956,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         const refused = detail?.status === 200 ? outsideRange(face, detailView(detail.json)) : null;
         if (refused) return refused;
       }
-      const body: QuoteChoice = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId), tokenSymbol } };
+      const body: QuoteChoice = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId), tokenSymbol: token } };
       return read('/v1/quotes', cred, (raw) => quoteView(raw, now(), body), summarizeQuote, 'POST', body);
     },
   );

@@ -3,25 +3,14 @@ import { handleMcp, type Env } from '../src/index';
 import { GIFT_ORIGIN, giftCredentialFromRequest, maskCredentials, result, scrub } from '../src/gift';
 import { X402_BASE } from '../src/x402';
 import { AC_BASE } from '../src/agent-checkout';
-import { isTronAddress } from '../src/address';
 import { ADDRESSES } from '../src/blacklist';
+import { BRIDGE_CHAINS } from '../src/bridge';
 
 const GB = 'gb_live_' + 'Ab-' + 'c'.repeat(20) + '_' + 'D'.repeat(19); // synthetic, 43 chars after the prefix
 const GB2 = 'gb_live_' + 'Q'.repeat(20) + '_-' + 'z'.repeat(21);
 const AK = 'ak_testkey_' + '1234567890'.repeat(2); // synthetic, 28 chars after the prefix
 const AC = 'ac_test_' + 'A'.repeat(20) + '_-' + 'b'.repeat(21);
-const TRON_USDT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'; // the public USDT contract, an independent test vector
-const SOL_MINT = 'So11111111111111111111111111111111111111112'; // the public wrapped SOL mint
-/** base58check with the platform's SHA-256, so the check under test is not used to build its own vectors. */
-async function base58check(payload: number[]): Promise<string> {
-  const sha = async (b: Uint8Array<ArrayBuffer>) => new Uint8Array(await crypto.subtle.digest('SHA-256', b));
-  const sum = (await sha(await sha(Uint8Array.from(payload)))).slice(0, 4);
-  let n = [...payload, ...sum].reduce((acc, x) => acc * 256n + BigInt(x), 0n);
-  let out = '';
-  for (; n > 0n; n /= 58n) out = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'[Number(n % 58n)] + out;
-  return out;
-}
-const TRON_DEPOSIT = await base58check([0x41, ...Array(20).fill(0xcd)]); // synthetic
+const SOL_DEPOSIT = 'So11111111111111111111111111111111111111112'; // 32 bytes (the public wrapped SOL mint), stands in for a deposit address
 const ON: Env = { EXPOSE_GIFT_TOOLS: 'true' };
 const HDR = { 'x-rozo-gift-buyer-token': GB };
 const GIFT_TOOLS = ['gift_catalog_search', 'gift_create_order', 'gift_list_orders', 'gift_order_status', 'gift_product_detail', 'gift_quote'];
@@ -41,7 +30,7 @@ const schemaFor = (id: string, pkgs: string[]) => ({
   properties: {
     product_id: { const: id },
     package_id: { type: 'string', enum: pkgs },
-    source: { type: 'object', required: ['chainId', 'tokenSymbol'], properties: { chainId: { type: 'string', enum: ['1', '56', '137', '900', '5042', '8453', '42161'] }, tokenSymbol: { type: 'string' } }, 'x-allowed-pairs': [{ chainId: '8453', tokenSymbol: 'USDC' }, { chainId: '42161', tokenSymbol: 'USDC' }] },
+    source: { type: 'object', required: ['chainId', 'tokenSymbol'], properties: { chainId: { type: 'string', enum: ['1', '56', '137', '900', '8453', '42161'] }, tokenSymbol: { type: 'string' } }, 'x-allowed-pairs': [{ chainId: '8453', tokenSymbol: 'USDC' }, { chainId: '42161', tokenSymbol: 'USDC' }] },
   },
 });
 
@@ -426,7 +415,7 @@ describe('errors', () => {
     ['gift_list_orders', {}, 401, { error: 'UNAUTHENTICATED' }, {}],
     ['gift_order_status', { order_id: BRANDS[0]!.orderId }, 404, { error: 'NOT_FOUND' }, {}],
     ['gift_quote', { ...QUOTE_ARGS }, 422, { error: 'INPUT_REQUIRED', fields: ['package_id'], allowed: { package_id: ['netflix-usa<&>30', 'netflix-usa<&>60'] } }, { fields: ['package_id'], allowed: { package_id: ['netflix-usa<&>30', 'netflix-usa<&>60'] } }],
-    ['gift_quote', { ...QUOTE_ARGS, tokenSymbol: 'DOGE' }, 422, { error: 'UNSUPPORTED_SOURCE', fields: ['source'], allowed: { '8453': ['USDC'], lightning: ['BTC'] } }, { fields: ['source'], allowed: { '8453': ['USDC'] } }],
+    ['gift_quote', QUOTE_ARGS, 422, { error: 'UNSUPPORTED_SOURCE', fields: ['source'], allowed: { '8453': ['USDC'], lightning: ['BTC'] } }, { fields: ['source'], allowed: { '8453': ['USDC'] } }],
     ['gift_create_order', ORDER_ARGS, 409, { error: 'IDEMPOTENCY_CONFLICT' }, { idempotency_key: 'same-key-0001' }],
     ['gift_create_order', ORDER_ARGS, 409, { error: 'QUOTE_ALREADY_ORDERED' }, {}],
     ['gift_create_order', ORDER_ARGS, 409, { error: 'REQUOTE_REQUIRED', reason: 'quote_expired' }, { reason: 'quote_expired' }],
@@ -536,7 +525,7 @@ describe('defensive strip', () => {
   });
 
   it('unknown fields next to documented ones are dropped in errors and catalog items', async () => {
-    const err = await call('gift_quote', { product_id: 'steam-usa', package_id: 'steam-usa<&>20', chainId: '1', tokenSymbol: 'DOGE' }, fixed({ status: 422, json: { error: 'UNSUPPORTED_SOURCE', code: 'X1', allowed: { '8453': ['USDC'], note: ['ABCD-EFGH'] } } }).fn);
+    const err = await call('gift_quote', { product_id: 'steam-usa', package_id: 'steam-usa<&>20', chainId: '1', tokenSymbol: 'USDT' }, fixed({ status: 422, json: { error: 'UNSUPPORTED_SOURCE', code: 'X1', allowed: { '8453': ['USDC'], note: ['ABCD-EFGH'] } } }).fn);
     expect(err.payload.error.code).toBe('UNSUPPORTED_SOURCE');
     expect(err.payload.allowed).toEqual({ '8453': ['USDC'] });
     expect(err.raw).not.toMatch(/ABCD-EFGH|X1/);
@@ -917,78 +906,119 @@ describe('summaries never lead to a wrong payment', () => {
     await refuse(payOrder(ln, { payment_detected: true }), 'payment_detected', /Do NOT pay again/);
   });
 
-  it('gift_quote accepts exactly the chains whose instructions are shown', async () => {
-    const seen: string[] = [];
-    for (const chainId of ['1', '56', '137', '900', '1500', '1600', '5042', '8453', '9000', '9133', '42161', '42220', '728126428', 'lightning']) {
-      const { fn, calls } = fixed({ status: 200, json: {} });
-      await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId, tokenSymbol: 'USDC' }, fn);
-      const asked = calls.length === 1;
-      const shownHere = (await status(payOrder({ chainId }))).payload.next_action.reason !== 'chain_not_offered_here';
-      expect(asked, chainId).toBe(shownHere);
-      if (asked) seen.push(chainId);
-    }
-    expect(seen).toEqual(['1', '56', '137', '900', '5042', '8453', '42161', '42220', '728126428']);
-  });
+  const ZERO = `0x${'0'.repeat(40)}`;
+  /** The whole table, written out: chain, token, accepted token address. */
+  const TABLE: [string, string, string][] = [
+    ['1', 'USDC', '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'], ['1', 'USDT', '0xdAC17F958D2ee523a2206206994597C13D831ec7'],
+    ['56', 'USDC', BRIDGE_CHAINS.bnb.usdc], ['56', 'USDT', BRIDGE_CHAINS.bnb.usdt], ['137', 'USDC', BRIDGE_CHAINS.polygon.usdc], ['137', 'USDT', BRIDGE_CHAINS.polygon.usdt],
+    ['900', 'USDC', BRIDGE_CHAINS.solana.usdc], ['900', 'USDT', BRIDGE_CHAINS.solana.usdt], ['900', 'SOL', 'native'],
+    ['8453', 'USDC', '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'], ['42161', 'USDC', BRIDGE_CHAINS.arbitrum.usdc], ['42161', 'USDT', BRIDGE_CHAINS.arbitrum.usdt],
+  ];
+  const TRON_USDT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'; // the public USDT contract
+  const rowOrder = ([chainId, tokenSymbol, tokenAddress]: readonly [string, string, string], extra: Record<string, unknown> = {}) =>
+    payOrder({ chainId, tokenSymbol, tokenAddress, ...(chainId === '900' ? { receiverAddress: SOL_DEPOSIT } : {}), ...extra });
 
-  const EVM = '0x' + 'cd'.repeat(20);
-  const CHECKSUMMED = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'; // the public USDC contract on Base
-  const evm = { chainId: '1' }, sol = { chainId: '900', receiverAddress: SOL_MINT, tokenAddress: SOL_MINT }, tron = { chainId: '728126428', tokenSymbol: 'USDT', receiverAddress: TRON_DEPOSIT, tokenAddress: TRON_USDT };
-
-  it('shows a valid destination and token on each kind of chain, unchanged', async () => {
-    for (const p of [
-      evm, { ...evm, receiverAddress: CHECKSUMMED }, { ...evm, tokenSymbol: 'ETH', tokenAddress: '' }, { ...evm, tokenSymbol: 'ETH', tokenAddress: `0x${'0'.repeat(40)}` },
-      sol, { ...sol, tokenSymbol: 'SOL', tokenAddress: 'native' }, tron, { ...tron, tokenSymbol: 'TRX', tokenAddress: '' }, { ...tron, tokenSymbol: 'TRX', tokenAddress: 'TRX' },
-    ]) {
-      const order = payOrder(p);
-      const out = await status(order);
-      expect(out.payload.next_action, JSON.stringify(p)).toEqual(order.next_action);
-      expect(out.summary).toContain(` to ${order.next_action.payment.receiverAddress} by `);
-    }
-  });
-
-  it('a destination or token that is not valid on its chain is not shown', async () => {
-    const wrong = {
-      evm: [SOL_MINT, TRON_DEPOSIT, EVM.slice(0, -1), `${EVM}0`, EVM.slice(2), `0x${'zz'.repeat(20)}`, CHECKSUMMED.replace('fCD6', 'FCD6'), INVOICE, 'x'.repeat(129)],
-      sol: [EVM, TRON_DEPOSIT, SOL_MINT.slice(0, -2), `${SOL_MINT}11`, SOL_MINT.replace('S', '0')],
-      tron: [EVM, SOL_MINT, TRON_DEPOSIT.slice(0, -1), `${TRON_DEPOSIT}1`, TRON_USDT.replace(/t$/, 'u')],
-    };
-    for (const [base, values] of [[evm, wrong.evm], [sol, wrong.sol], [tron, wrong.tron]] as const) {
-      for (const v of values) {
-        await refuse(payOrder({ ...base, receiverAddress: v }), 'bad_destination', /not a valid address on its network/);
-        await refuse(payOrder({ ...base, tokenAddress: v }), 'bad_destination', /not a valid address on its network/);
-        expect((await status(payOrder({ ...base, receiverAddress: v }))).raw).not.toContain(v);
+  it('gift_quote accepts exactly the pairs of the table, and only those are ever shown', async () => {
+    const quotable: string[] = [], shownPairs: string[] = [];
+    for (const chainId of ['1', '56', '137', '900', '999', '1500', '1600', '5042', '8453', '9000', '9133', '42161', '42220', '728126428', 'lightning']) {
+      for (const token of ['USDC', 'USDT', 'SOL', 'ETH', 'BNB', 'POL', 'TRX', 'XLM', 'BTC', 'constructor', 'toString']) {
+        const { fn, calls } = fixed({ status: 200, json: {} });
+        const out = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId, tokenSymbol: token }, fn);
+        if (calls.length) quotable.push(`${chainId} ${token}`);
+        else {
+          expect(out.payload.error.code).toBe('BAD_VALUE');
+          expect(out.raw).not.toMatch(/\b5042\b|\b42220\b/);
+        }
+        const addresses = [...TABLE.map((r) => r[2]), '', 'native', ZERO, token, TRON_USDT];
+        let seen = false;
+        for (const tokenAddress of addresses) seen ||= (await status(rowOrder([chainId, token, tokenAddress]))).payload.next_action.type === 'pay';
+        if (seen) shownPairs.push(`${chainId} ${token}`);
       }
     }
-    // The zero address burns the payment; a stablecoin is never a native coin.
-    await refuse(payOrder({ receiverAddress: `0x${'0'.repeat(40)}` }), 'bad_destination', /not a valid address/);
-    await refuse(payOrder({ ...sol, receiverAddress: '1'.repeat(32) }), 'bad_destination', /not a valid address/);
-    await refuse(payOrder({ tokenAddress: 'native' }), 'bad_destination', /not a valid address/);
+    expect(quotable.sort()).toEqual(TABLE.map(([c, t]) => `${c} ${t}`).sort());
+    expect(shownPairs.sort()).toEqual(quotable);
+    const eth = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '1', tokenSymbol: 'ETH' }, router().fn);
+    expect(eth.summary).toContain('with ETH on Ethereum is not available through this connector yet; choose another supported coin or buy on the Rozo website');
+  });
+
+  it('shows an instruction for each row unchanged, EVM token addresses in any letter case', async () => {
+    for (const row of TABLE) {
+      const forms = row[2].startsWith('0x') ? [row[2], row[2].toLowerCase(), `0x${row[2].slice(2).toUpperCase()}`] : row[2] === 'native' ? ['native', ''] : [row[2]];
+      for (const form of forms) {
+        const order = rowOrder([row[0], row[1], form]);
+        const out = await status(order);
+        expect(out.payload.next_action, row.join(' ')).toEqual(order.next_action);
+        expect(out.summary).toContain(` to ${order.next_action.payment.receiverAddress} by `);
+      }
+    }
+  });
+
+  it('a token that matches no row exactly is not shown', async () => {
+    const text = /not one this connector recognises on that network/;
+    for (const row of TABLE) {
+      const others = [ZERO, `0x${'cd'.repeat(20)}`, TRON_USDT, SOL_DEPOSIT, row[1], ...TABLE.filter((x) => x[2] !== row[2]).map((x) => x[2]), ...(row[2] === 'native' ? [] : ['', 'native'])];
+      for (const other of others) {
+        const out = await status(rowOrder([row[0], row[1], other]));
+        expect(out.payload.next_action, `${row.join(' ')} <- ${other}`).toEqual({ type: 'do_not_pay', reason: 'token_not_recognised' });
+        expect(out.summary).toMatch(text);
+      }
+    }
+    // A Solana mint is compared with its letter case; a symbol too.
+    await refuse(rowOrder(['900', 'USDC', BRIDGE_CHAINS.solana.usdc.toLowerCase()]), 'token_not_recognised', text);
+    await refuse(payOrder({ tokenSymbol: 'usdc' }), 'token_not_recognised', text);
+    // Native EVM coins come with the zero address, which is never accepted.
+    for (const [chainId, coin] of [['1', 'ETH'], ['8453', 'ETH'], ['42161', 'ETH'], ['56', 'BNB'], ['137', 'POL']] as const) {
+      for (const address of [ZERO, '', 'native']) await refuse(rowOrder([chainId, coin, address]), 'token_not_recognised', text);
+    }
+  });
+
+  it('a destination that is not valid on its chain is not shown', async () => {
+    const EVM = `0x${'cd'.repeat(20)}`;
+    const CHECKSUMMED = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
+    const usdc = TABLE.find((r) => r[0] === '8453')!, sol = TABLE.find((r) => r[1] === 'SOL')!;
+    for (const good of [EVM, CHECKSUMMED]) expect((await status(rowOrder(usdc, { receiverAddress: good }))).summary).toContain(` to ${good} by `);
+    for (const [row, values] of [
+      [usdc, [SOL_DEPOSIT, TRON_USDT, EVM.slice(0, -1), `${EVM}0`, EVM.slice(2), `0x${'zz'.repeat(20)}`, CHECKSUMMED.replace('fCD6', 'FCD6'), ZERO, INVOICE, 'x'.repeat(129)]],
+      [sol, [EVM, TRON_USDT, SOL_DEPOSIT.slice(0, -2), `${SOL_DEPOSIT}11`, SOL_DEPOSIT.replace('S', '0'), '1'.repeat(32)]],
+    ] as const) {
+      for (const v of values) {
+        const order = rowOrder(row, { receiverAddress: v });
+        await refuse(order, 'bad_destination', /not a valid address on its network/);
+        expect((await status(order)).raw).not.toContain(v);
+      }
+    }
   });
 
   it('a destination on the block list is not shown', async () => {
     const pick = (re: RegExp) => ADDRESSES.find((a) => re.test(a))!;
-    for (const [base, bad] of [[evm, pick(/^0x/)], [evm, pick(/^0x/).toLowerCase()], [sol, pick(/^(?!0x|G|T)/)], [tron, pick(/^T/)]] as const) {
-      const order = payOrder({ ...base, receiverAddress: bad });
+    const usdc = TABLE.find((r) => r[0] === '8453')!, sol = TABLE.find((r) => r[1] === 'SOL')!;
+    for (const [row, bad] of [[usdc, pick(/^0x/)], [usdc, pick(/^0x/).toLowerCase()], [sol, pick(/^(?!0x|G|T)/)]] as const) {
+      const order = rowOrder(row, { receiverAddress: bad });
       await refuse(order, 'blocked_destination', /known compromised address\. Do NOT send anything/);
       expect((await status(order)).raw).not.toContain(bad);
     }
   });
 
-  it('isTronAddress: version byte, checksum and length', async () => {
-    for (const ok of [TRON_USDT, TRON_DEPOSIT, await base58check([0x41, ...Array(20).fill(0)]), await base58check([0x41, ...Array(20).fill(0xff)])]) expect(isTronAddress(ok), ok).toBe(true);
-    const flip = (a: string, i: number) => a.slice(0, i) + (a[i] === '2' ? '3' : '2') + a.slice(i + 1);
-    for (let i = 1; i < 34; i++) expect(isTronAddress(flip(TRON_USDT, i)), String(i)).toBe(false); // bad checksum
-    // Correct checksums with another version byte (0x42 also starts with T for some payloads), and other lengths.
-    for (const v of [0x00, 0x05, 0x40, 0x42, 0xa0]) for (const fill of [0, 0xcd, 0xff]) expect(isTronAddress(await base58check([v, ...Array(20).fill(fill)]))).toBe(false);
-    for (const n of [19, 21]) expect(isTronAddress(await base58check([0x41, ...Array(n).fill(0xcd)]))).toBe(false);
-    for (const bad of [TRON_USDT.slice(0, -1), TRON_USDT.slice(1), `${TRON_USDT}t`, ` ${TRON_USDT}`, `${TRON_USDT}\n`, TRON_USDT.toLowerCase(), '']) expect(isTronAddress(bad)).toBe(false);
+  it('an order without a valid id shows no instruction, in the list and after creating', async () => {
+    for (const order_id of [undefined, null, '', 'x', 1, `${b.orderId}0`]) {
+      const listed = await call('gift_list_orders', {}, fixed({ status: 200, json: { orders: [unpaid(b), { ...unpaid(b), order_id }] } }).fn);
+      expect(listed.payload.orders[0].next_action.type).toBe('pay');
+      expect(listed.payload.orders[1].next_action).toEqual({ type: 'do_not_pay', reason: 'order_id_missing' });
+      expect(listed.summary).toMatch(/without a valid order id/);
+      expect(listed.summary.split('pay exactly')).toHaveLength(2);
+      const made = await call('gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }, fixed({ status: 201, json: { ...unpaid(b), order_id } }).fn);
+      const read = await status({ ...unpaid(b), order_id });
+      expect(made.payload.error.code).toBe('OUTCOME_UNKNOWN');
+      expect(read.payload.error.code).toBe('ORDER_MISMATCH');
+      for (const out of [made, read]) expect(out.raw).not.toMatch(/pay exactly|receiverAddress|0xcdcd/);
+    }
   });
 
-  it('an amount with more decimals than the token has is not shown', async () => {
-    for (const [amount, decimals] of [['30.8612345', 6], ['0.0000001', 6], ['1.5', 0]] as const) {
+  it('an amount written with more decimals than the token has is not shown', async () => {
+    for (const [amount, decimals] of [['30.8612345', 6], ['0.0000001', 6], ['1.5', 0], ['30.8600000', 6], ['30.0', 0]] as const) {
       await refuse(payOrder({ amount, decimals }), 'amount_precision', /more decimals than the token/);
     }
-    for (const [amount, decimals] of [['30.861234', 6], ['30.8600000', 6], ['30', 0], ['30.0', 0], ['0.012345678901234567', 18]] as const) {
+    for (const [amount, decimals] of [['30.861234', 6], ['30.860000', 6], ['30', 0], ['0.012345678901234567', 18]] as const) {
       expect((await status(payOrder({ amount, decimals }))).summary).toContain(`pay exactly ${amount} USDC`);
     }
   });
@@ -1057,9 +1087,9 @@ describe('summaries never lead to a wrong payment', () => {
     expect(out.payload).toMatchObject({ status: 'not_orderable', reason: 'amount_not_exact', quote_id: null });
   });
 
-  it('Stellar and TON are refused before any request, for every token, and are not listed as a source', async () => {
+  it('chains that are not offered are refused by name before any request and are not listed as a source', async () => {
     const { fn, calls } = router();
-    for (const [chainId, token, name] of [['1500', 'USDC', 'Stellar'], [1500, 'XLM', 'Stellar'], ['1600', 'USDT', 'TON'], [1600, 'TON', 'TON'], ['9133', 'ZEC', 'Zcash']] as const) {
+    for (const [chainId, token, name] of [['1500', 'USDC', 'Stellar'], [1500, 'XLM', 'Stellar'], ['1600', 'USDT', 'TON'], [1600, 'TON', 'TON'], ['9133', 'ZEC', 'Zcash'], ['728126428', 'USDT', 'TRON'], ['5042', 'USDC', 'Arc'], ['42220', 'USDT', 'Celo']] as const) {
       for (const choice of [{ package_id: b.pkg }, { face_amount: '25' }]) {
         const out = await call('gift_quote', { product_id: b.product_id, ...choice, chainId, tokenSymbol: token }, fn);
         expect(out.payload.error.code).toBe('BAD_VALUE');
@@ -1067,13 +1097,13 @@ describe('summaries never lead to a wrong payment', () => {
       }
     }
     expect(calls).toHaveLength(0);
-    expect(JSON.stringify((await list(ON, fn)).filter((t) => String(t.name).startsWith('gift_')))).not.toMatch(/stellar|zcash|\bTON\b|1500|1600|9133/i);
+    expect(JSON.stringify((await list(ON, fn)).filter((t) => String(t.name).startsWith('gift_')))).not.toMatch(/stellar|zcash|\bTON\b|\btron\b|celo|1500|1600|9133|728126428/i);
     const raw = detail(b) as any;
-    raw.purchase_schema.properties.source.properties.chainId.enum.push('1500', '1600', '9133', '9000');
-    raw.purchase_schema.properties.source['x-allowed-pairs'].push({ chainId: '1500', tokenSymbol: 'USDC' }, { chainId: '1500', tokenSymbol: 'XLM' }, { chainId: '1600', tokenSymbol: 'USDT' });
+    raw.purchase_schema.properties.source.properties.chainId.enum.push('1500', '1600', '9133', '9000', '728126428', '5042', '42220');
+    raw.purchase_schema.properties.source['x-allowed-pairs'].push({ chainId: '1500', tokenSymbol: 'USDC' }, { chainId: '1500', tokenSymbol: 'XLM' }, { chainId: '1600', tokenSymbol: 'USDT' }, { chainId: '1', tokenSymbol: 'ETH' }, { chainId: '728126428', tokenSymbol: 'TRX' });
     expect((await call('gift_product_detail', { product_id: b.product_id }, fixed({ status: 200, json: raw }).fn)).payload).toEqual(detail(b));
     const Q = { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' };
-    const allowed = { '8453': ['USDC'], '1500': ['USDC', 'XLM'], '1600': ['USDT'] };
+    const allowed = { '8453': ['USDC', 'ETH'], '56': ['BNB'], '1500': ['USDC', 'XLM'], '1600': ['USDT'] };
     expect((await call('gift_quote', Q, fixed({ status: 422, json: { error: 'UNSUPPORTED_SOURCE', allowed } }).fn)).payload.allowed).toEqual({ '8453': ['USDC'] });
     for (const chainId of ['1500', '1600']) {
       const quoted = await call('gift_quote', Q, fixed({ status: 200, json: { ...quote(b), source: { chainId, tokenSymbol: 'USDC' } } }).fn);
@@ -1180,18 +1210,18 @@ describe('summaries never lead to a wrong payment', () => {
     expect(out.payload.next_action.payment).toMatchObject({ memo: '0', amount: '0.012345678901234567' });
   });
 
-  it('a TRON USDT quote shows the network fee as the Router states it, and adds nothing up', async () => {
-    const q = { ...quote(b), total: { amount: '30.5', currency: 'USDC' }, service_fee: { amount: '0', currency: 'USDC', bps: 0 }, network_fee: { amount: '0.305', currency: 'USDC' }, source: { chainId: '728126428', tokenSymbol: 'USDT' } };
-    const out = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '728126428', tokenSymbol: 'USDT' }, fixed({ status: 200, json: q }).fn);
+  it('a quote shows the network fee as the Router states it, and adds nothing up', async () => {
+    const q = { ...quote(b), total: { amount: '30.5', currency: 'USDC' }, service_fee: { amount: '0', currency: 'USDC', bps: 0 }, network_fee: { amount: '0.305', currency: 'USDC' }, source: { chainId: '1', tokenSymbol: 'USDT' } };
+    const out = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '1', tokenSymbol: 'USDT' }, fixed({ status: 200, json: q }).fn);
     expect(out.summary).toContain('total 30.5 USDC; service_fee 0 USDC (included in total); network_fee 0.305 USDC (added on the paying side, not in total)');
     expect(out.summary).toMatch(/total is not the amount to send/);
     expect(out.summary).not.toContain('30.805');
     expect(out.payload).toEqual(shown(q));
   });
 
-  it('a TRON USDT order shows the fee and confirms the exact Router amount', async () => {
+  it('an order shows the network fee and confirms the exact Router amount', async () => {
     const order = payOrder(
-      { chainId: '728126428', tokenSymbol: 'USDT', tokenAddress: TRON_USDT, amount: '30.81', receiverAddress: TRON_DEPOSIT },
+      { chainId: '1', tokenSymbol: 'USDT', tokenAddress: BRIDGE_CHAINS.ethereum.usdt, amount: '30.81' },
       { total: { amount: '30.5', currency: 'USDC' }, network_fee: { amount: '0.305', currency: 'USDC' } },
     );
     const { summary } = await status(order);
@@ -1201,8 +1231,8 @@ describe('summaries never lead to a wrong payment', () => {
   });
 
   it('a native coin quote shows the Router estimate', async () => {
-    const out = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '1', tokenSymbol: 'ETH' }, fixed({ status: 200, json: { ...quote(b), source: { chainId: '1', tokenSymbol: 'ETH' }, source_estimate: { amount: '0.0123', currency: 'ETH' } } }).fn);
-    expect(out.summary).toContain('estimated amount to send 0.0123 ETH');
+    const out = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '900', tokenSymbol: 'SOL' }, fixed({ status: 200, json: { ...quote(b), source: { chainId: '900', tokenSymbol: 'SOL' }, source_estimate: { amount: '0.0123', currency: 'SOL' } } }).fn);
+    expect(out.summary).toContain('estimated amount to send 0.0123 SOL');
   });
 
   it('payment_detected: funds seen, do not pay again, no payment instruction', async () => {
