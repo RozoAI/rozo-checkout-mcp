@@ -175,10 +175,11 @@ Buyers can check regional availability of gift cards, for example Netflix or Ope
 Six optional tools expose the gift catalog and delegated purchases
 through the MPP Router gift purchase API, behind two Worker variables (`true` or `1` is on):
 
-- `EXPOSE_GIFT_TOOLS` registers `gift_catalog_search`, `gift_product_detail` and `gift_quote`. Alone, a quote is for
-  reference: no text names the order tools, and the summary sends the user to the Rozo website to buy.
-- `EXPOSE_GIFT_ORDER_TOOLS` also registers `gift_create_order`, `gift_order_status` and `gift_list_orders`. It has no
-  effect unless `EXPOSE_GIFT_TOOLS` is on, and stays off until the order tools have passed their own review.
+- `EXPOSE_GIFT_TOOLS` registers `gift_catalog_search` and `gift_product_detail`. Both only read the catalog and never
+  make a supplier invoice. Alone, no text names the other tools, and the user is sent to the Rozo website to buy.
+- `EXPOSE_GIFT_ORDER_TOOLS` also registers `gift_quote`, `gift_create_order`, `gift_order_status` and
+  `gift_list_orders`. A payable quote reserves a real supplier invoice, so quotes belong to this group. It has no
+  effect unless `EXPOSE_GIFT_TOOLS` is on, and stays off until this group has passed its own review.
 
 Neither is set in `wrangler.toml`, so `tools/list` does not show these tools
 and the server instructions do not mention them. The Router API has its own switches and answers a plain
@@ -188,7 +189,7 @@ and the server instructions do not mention them. The Router API has its own swit
 | --- | --- | --- |
 | `gift_catalog_search` | `{ query?, country?, limit?, cursor? }` | `GET /v1/catalog`: catalog products with `purchase_status` (`buyable` or `browse_only`). Most products are listed only with `country`. Pages of `limit` (1 to 100, default 50); pass `next_cursor` as `cursor` for the next one. Anonymous when the catalog is public. |
 | `gift_product_detail` | `{ product_id }` | `GET /v1/catalog/{product_id}`: live packages, the custom amount `range` when there is one, and the purchase schema (accepted `package_id` values and payment sources). `product_id` is 1 to 128 of `a-z 0-9 _ -`. Anonymous when the catalog is public. |
-| `gift_quote` | `{ product_id, package_id or face_amount, chainId, tokenSymbol }` | `POST /v1/quotes`, exactly one of `package_id` and `face_amount`: `payable` (has a `quote_id` to order before `expires_at`) or `indicative` (estimate only, cannot be ordered). Pays nothing, but each payable quote reserves a real supplier invoice: one quote per confirmed user choice, never to browse prices. This is so with `EXPOSE_GIFT_TOOLS` alone too: the Router has no quote request that reserves nothing. |
+| `gift_quote` | `{ product_id, package_id or face_amount, chainId, tokenSymbol }` | `POST /v1/quotes`, exactly one of `package_id` and `face_amount`: `payable` (has a `quote_id` to order before `expires_at`) or `indicative` (estimate only, cannot be ordered). Pays nothing, but each payable quote reserves a real supplier invoice: one quote per confirmed user choice, never to browse prices. The Router has no quote request that reserves nothing. |
 | `gift_create_order` | `{ quote_id, idempotency_key }` | `POST /v1/orders` with `payment_method: "wallet"`, `delivery: { channel: "chat" }` and the `Idempotency-Key` header. Only after the user has seen and confirmed the payable quote. `idempotency_key` is required: one new UUID per purchase confirmation, reused unchanged on any retry. Returns the payment instruction in `next_action.payment`; the user pays it once from their own wallet. |
 | `gift_order_status` | `{ order_id }` | `GET /v1/orders/{order_id}`: the four separate stages `payment_status`, `payout`, `supplier_settlement`, `fulfillment_status`, and `next_action`. |
 | `gift_list_orders` | none | `GET /v1/orders`: this buyer's orders, newest first (at most 20). |
@@ -258,7 +259,7 @@ and the server instructions do not mention them. The Router API has its own swit
   fixed texts of this server. An order POST that fails without a documented answer is `OUTCOME_UNKNOWN`: retry with the
   same `quote_id` and `idempotency_key`, or check `gift_list_orders`. The server never retries a POST itself.
 - Enabling them is a manual deploy like any other (`npx wrangler deploy --var EXPOSE_GIFT_TOOLS:true`, owner
-  approved; the order tools need their own approval); the deploy process is unchanged.
+  approved; `EXPOSE_GIFT_ORDER_TOOLS` needs its own approval); the deploy process is unchanged.
 
 ### Bridge (beta, hidden)
 

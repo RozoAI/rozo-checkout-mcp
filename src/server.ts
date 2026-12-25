@@ -31,10 +31,9 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
           ? 'Agent Checkout (bound agents): agent_checkout_request_payment asks the owner to pay a Coinbase payment link; nothing is paid until the owner approves in Discord; then agent_checkout_request_status. The credential is set on the connection, never as an argument. '
           : '') +
         (gift
-          ? 'Gift cards (beta): gift_catalog_search -> gift_product_detail (browse amounts here) -> the user chooses -> gift_quote once per confirmed choice (each payable quote reserves a real supplier invoice; never quote speculatively) -> ' +
-            (opts.giftOrders === true
-              ? 'show the payable quote and get the user\'s explicit confirmation -> gift_create_order (one new idempotency_key per confirmation, reused on retries) -> the user pays next_action.payment once -> gift_order_status. Card codes are claimed only by the original buyer on the claim page with their Passkey; no tool reveals them. '
-              : 'show the quote for reference. Orders are not available through this connector; to buy, the user continues on the Rozo website. ') +
+          ? (opts.giftOrders === true
+            ? 'Gift cards (beta): gift_catalog_search -> gift_product_detail (browse amounts here) -> the user chooses -> gift_quote once per confirmed choice (each payable quote reserves a real supplier invoice; never quote speculatively) -> show the payable quote and get the user\'s explicit confirmation -> gift_create_order (one new idempotency_key per confirmation, reused on retries) -> the user pays next_action.payment once -> gift_order_status. Card codes are claimed only by the original buyer on the claim page with their Passkey; no tool reveals them. '
+            : 'Gift cards (beta, read only): gift_catalog_search -> gift_product_detail (packages and amounts). Buying is not available through this connector; to buy, the user continues on the Rozo website. ') +
             'The buyer credential is set on the connection, never as an argument. '
           : '') +
         (bridge

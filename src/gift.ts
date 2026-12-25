@@ -1,8 +1,9 @@
 /**
  * Gift card tools (optional MCP tools, off by default), behind two flags:
- * - EXPOSE_GIFT_TOOLS: gift_catalog_search, gift_product_detail, gift_quote.
- *   The quote is then for reference, and no text names the order tools;
- * - EXPOSE_GIFT_ORDER_TOOLS, only together with the first: gift_create_order,
+ * - EXPOSE_GIFT_TOOLS: gift_catalog_search, gift_product_detail. Read only,
+ *   and no text names the other tools;
+ * - EXPOSE_GIFT_ORDER_TOOLS, only together with the first: gift_quote (each
+ *   payable quote reserves a supplier invoice), gift_create_order,
  *   gift_order_status, gift_list_orders.
  *
  * Contract (rozo-mpprouter gift purchase API v1, https://apiserver.mpprouter.dev):
@@ -282,7 +283,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   IDEMPOTENCY_CONFLICT:
     'This idempotency_key was already used with a different order body. If the user confirmed a different quote, that is a new confirmation and needs its own new key.',
   QUOTE_ALREADY_ORDERED: 'This quote already has an order. Check the existing orders instead of ordering again.',
-  REQUOTE_REQUIRED: 'This quote can no longer be ordered (see reason). Get a new quote with gift_quote and ask the user to confirm it again.',
+  REQUOTE_REQUIRED: 'This quote can no longer be ordered (see reason). Get a new quote and ask the user to confirm it again.',
   ORDER_LIMIT_REACHED: 'The order limit for this buyer has been reached.',
   DELEGATION_QUOTA_REACHED: 'Gift card purchases through connected assistants have reached today\'s limit, which resets at 00:00 UTC. The user can also buy on the Rozo website.',
   RATE_LIMITED: 'Too many requests.',
@@ -787,8 +788,7 @@ function rangeText(r: any): string {
   return `from ${s(r?.min)} to ${s(r?.max)} ${s(r?.currency)} in steps of ${s(r?.step)}`;
 }
 
-/** orders: whether the order tools are registered. Without them a quote is for reference and names none of them. */
-function summarizeQuote(q: any, orders: boolean): string {
+function summarizeQuote(q: any): string {
   const base = `Quote for ${s(q?.product_id)} ${choiceText(q)}: face ${money(q?.face)}, total ${money(q?.total)}${feeText(q)}${q?.source_estimate ? `; estimated amount to send ${money(q.source_estimate)}` : ''}; source ${s(q?.source?.tokenSymbol)} on ${chainLabel(q?.source?.chainId)}.`;
   if (q?.status === 'not_orderable' && q.reason === 'quote_mismatch') {
     return 'The answer is not clearly a quote for what was asked, so do NOT ask the user to confirm it and do not order it. Try gift_quote again later, or the user can buy on the Rozo website.';
@@ -798,12 +798,6 @@ function summarizeQuote(q: any, orders: boolean): string {
   }
   if (q?.status === 'not_orderable') {
     return `Quote for ${s(q.product_id)}: it cannot be shown exactly here, so do NOT ask the user to confirm it and do not order it. Try gift_quote again later, or the user can buy on the Rozo website.`;
-  }
-  if (q?.status === 'payable' && !orders) {
-    return (
-      `${base} Valid until ${s(q?.expires_at)}. This quote is for reference: orders are not available through this connector. To buy, the user can continue on the Rozo website, which shows the exact amount to send. ` +
-      'total is not the amount to send: network and bridge fees of the paying side are added to it.'
-    );
   }
   if (q?.status === 'payable') {
     return (
@@ -823,13 +817,15 @@ export interface GiftContext {
   fetchFn: FetchLike;
   credential: GiftCredential;
   now?: () => number;
-  /** Also register the three order tools (EXPOSE_GIFT_ORDER_TOOLS). */
+  /** Also register the quote and order tools (EXPOSE_GIFT_ORDER_TOOLS). */
   orders?: boolean;
 }
 
 export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
   const now = ctx.now ?? (() => Date.now());
   const orders = ctx.orders === true;
+  /** Said by the catalog tools when nothing can be bought here. */
+  const BUY_ON_WEBSITE = 'Buying is not available through this connector; to buy, the user can continue on the Rozo website.';
   const optionalCred = (): { cred: string | null } | ToolResult => {
     if (ctx.credential.state === 'malformed') return fail('GIFT_CREDENTIAL_MALFORMED', MALFORMED);
     return { cred: ctx.credential.state === 'ok' ? ctx.credential.value : null };
@@ -876,7 +872,9 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'Search gift cards from the catalog, for example Netflix or OpenAI/ChatGPT in the US. Availability comes only from this result; do not assume a brand is sold. Read only. ' +
         'Pass country: most products are listed only for a given country. Results come in pages (50 by default): when next_cursor is not null, repeat the same search with it as cursor, or narrow with query. ' +
         'Works anonymously when the catalog is public; otherwise uses the buyer credential set on the MCP connection. ' +
-        'purchase_status "buyable" means it can be quoted; "browse_only" means not purchasable now.',
+        (orders
+          ? 'purchase_status "buyable" means it can be quoted and ordered; "browse_only" means not purchasable now.'
+          : `purchase_status "buyable" means it is on sale; "browse_only" means not purchasable now. ${BUY_ON_WEBSITE}`),
       inputSchema: {
         query: arg(64).optional().describe('Brand or product words, for example "netflix" or "openai".'),
         country: arg(2).optional().describe('ISO 3166-1 alpha-2 country, for example "US".'),
@@ -921,7 +919,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       title: 'Gift card packages',
       description:
         'Live packages (face amounts), the custom amount range when the product has one, and the purchase schema (accepted package_id values and payment sources) of one gift card product. ' +
-        'Use this, not gift_quote, to browse and compare face amounts. Works without a credential when the catalog is public. Read only.',
+        `Use this${orders ? ', not gift_quote,' : ''} to browse and compare face amounts. Works without a credential when the catalog is public. Read only.${orders ? '' : ` ${BUY_ON_WEBSITE}`}`,
       inputSchema: {
         product_id: arg(128).describe('product_id from gift_catalog_search, for example "netflix-usa".'),
       },
@@ -937,11 +935,13 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         return (
           `${catalogLine(j)}. Packages: ${pk.map((p: any) => `${s(p?.package_id)} (face ${s(p?.face_amount)} ${s(j.face_currency)})`).join(', ') || 'none'}. ` +
           (j.range?.min && j.range.max && j.range.step ? `Custom face_amount ${rangeText(j.range)}. ` : '') +
-          'Use purchase_schema for accepted payment sources, then gift_quote.'
+          (orders ? 'Use purchase_schema for accepted payment sources, then gift_quote.' : BUY_ON_WEBSITE)
         );
       });
     },
   );
+
+  if (!orders) return;
 
   tool(
     'gift_quote',
@@ -951,9 +951,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'Price one package, or one custom face_amount, for one payment source (chainId and tokenSymbol, see the product purchase_schema). Needs the buyer credential on the MCP connection. ' +
         'Each payable quote reserves a real supplier invoice and counts toward daily limits: request exactly one quote, only after the user has chosen the product, amount and payment source. ' +
         'Never quote speculatively or to compare prices; browse with gift_product_detail. ' +
-        (orders
-          ? 'status "payable" returns a quote_id that can be ordered before expires_at, after the user confirms the amounts. '
-          : 'The quote is for reference: orders are not available through this connector; to buy, the user can continue on the Rozo website. ') +
+        'status "payable" returns a quote_id that can be ordered before expires_at, after the user confirms the amounts. ' +
         'status "indicative" is a price estimate only and cannot be ordered. Nothing is paid by this call.',
       inputSchema: {
         product_id: arg(128).describe('For example "netflix-usa".'),
@@ -989,11 +987,9 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         if (refused) return refused;
       }
       const body: QuoteChoice = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId), tokenSymbol: token } };
-      return read('/v1/quotes', cred, (raw) => quoteView(raw, now(), body), (q) => summarizeQuote(q, orders), 'POST', body);
+      return read('/v1/quotes', cred, (raw) => quoteView(raw, now(), body), summarizeQuote, 'POST', body);
     },
   );
-
-  if (!orders) return;
 
   tool(
     'gift_create_order',

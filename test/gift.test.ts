@@ -14,10 +14,10 @@ const AK = 'ak_testkey_' + '1234567890'.repeat(2); // synthetic, 28 chars after 
 const AC = 'ac_test_' + 'A'.repeat(20) + '_-' + 'b'.repeat(21);
 const WRAPPED_SOL = 'So11111111111111111111111111111111111111112'; // the public wrapped SOL mint
 const SOL_DEPOSIT = '5'.repeat(43); // synthetic, 32 bytes, stands in for a deposit address
-const QUOTE_ONLY: Env = { EXPOSE_GIFT_TOOLS: 'true' };
-const ON: Env = { ...QUOTE_ONLY, EXPOSE_GIFT_ORDER_TOOLS: 'true' };
+const CATALOG_ONLY: Env = { EXPOSE_GIFT_TOOLS: 'true' };
+const ON: Env = { ...CATALOG_ONLY, EXPOSE_GIFT_ORDER_TOOLS: 'true' };
 const HDR = { 'x-rozo-gift-buyer-token': GB };
-const QUOTE_TOOLS = ['gift_catalog_search', 'gift_product_detail', 'gift_quote'];
+const CATALOG_TOOLS = ['gift_catalog_search', 'gift_product_detail'];
 const GIFT_TOOLS = ['gift_catalog_search', 'gift_create_order', 'gift_list_orders', 'gift_order_status', 'gift_product_detail', 'gift_quote'];
 
 // ---- Fixtures: captured Router responses (rtr examples / OpenAPI examples) ----
@@ -162,7 +162,7 @@ describe('flag', () => {
     for (const v of ['true', 'TRUE', '1']) {
       const names = async (env: Env) => (await list(env, fn)).map((t) => t.name).filter((n: string) => n.startsWith('gift_')).sort();
       expect(await names({ EXPOSE_GIFT_TOOLS: v, EXPOSE_GIFT_ORDER_TOOLS: v })).toEqual(GIFT_TOOLS);
-      for (const off of [{}, { EXPOSE_GIFT_ORDER_TOOLS: '0' }, { EXPOSE_GIFT_ORDER_TOOLS: 'yes' }]) expect(await names({ EXPOSE_GIFT_TOOLS: v, ...off })).toEqual(QUOTE_TOOLS);
+      for (const off of [{}, { EXPOSE_GIFT_ORDER_TOOLS: '0' }, { EXPOSE_GIFT_ORDER_TOOLS: 'yes' }]) expect(await names({ EXPOSE_GIFT_TOOLS: v, ...off })).toEqual(CATALOG_TOOLS);
     }
     const res = await handleMcp(mcpRequest('tools/call', { name: 'gift_list_orders', arguments: {} }, HDR), fn, {});
     expect(((await res.json()) as any).result.isError).toBe(true);
@@ -193,50 +193,60 @@ describe('flag', () => {
     expect(await init({})).not.toMatch(/gift/i);
     expect(await init({ EXPOSE_GIFT_ORDER_TOOLS: '1' })).not.toMatch(/gift/i);
     expect(await init(ON)).toMatch(/gift_create_order/);
-    expect(await init(ON)).not.toMatch(/for reference/);
-    const first = await init(QUOTE_ONLY);
-    expect(first).toMatch(/gift_quote once per confirmed choice .*show the quote for reference\. Orders are not available through this connector; to buy, the user continues on the Rozo website\./);
+    expect(await init(ON)).toMatch(/gift_quote once per confirmed choice \(each payable quote reserves a real supplier invoice/);
+    expect(await init(ON)).not.toMatch(/Buying is not available/);
+    const first = await init(CATALOG_ONLY);
+    expect(first).toMatch(/gift_catalog_search -> gift_product_detail .*Buying is not available through this connector; to buy, the user continues on the Rozo website\./);
     expect(first).not.toMatch(HIDDEN);
   });
 
-  const HIDDEN = /gift_create_order|gift_order_status|gift_list_orders|next_action|idempotency/;
+  const HIDDEN = /gift_quote|gift_create_order|gift_order_status|gift_list_orders|quote_id|next_action|idempotency/;
+  const WEBSITE = /Buying is not available through this connector; to buy, the user can continue on the Rozo website/;
 
-  it('with the first flag only, no tool, quote or error text leads to an order here', async () => {
+  it('with the first flag only, both tools are read only and no text leads to a quote or an order here', async () => {
     const b = BRANDS[0]!;
-    const Q = { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' };
     const { fn, calls } = router();
-    const tools = (await list(QUOTE_ONLY, fn)).filter((t) => String(t.name).startsWith('gift_'));
+    const gift = async (env: Env) => (await list(env, fn)).filter((t) => String(t.name).startsWith('gift_'));
+    const tools = await gift(CATALOG_ONLY);
     expect(JSON.stringify(tools)).not.toMatch(HIDDEN);
-    const q = tools.find((t) => t.name === 'gift_quote').description;
-    expect(q).toMatch(/for reference: orders are not available through this connector; to buy, the user can continue on the Rozo website/);
-    expect(q).toMatch(/reserves a real supplier invoice/); // also without the order tools
-    expect(q).not.toMatch(/can be ordered before/);
+    for (const t of tools) {
+      expect(t.description).toMatch(WEBSITE);
+      expect(t.annotations.readOnlyHint).toBe(true);
+    }
+    const cases = [['gift_catalog_search', { query: 'netflix' }], ['gift_product_detail', { product_id: b.product_id }]] as const;
+    for (const [name, args] of cases) expect((await call(name, args, fn, HDR, CATALOG_ONLY)).raw).not.toMatch(HIDDEN);
+    const detailed = await call('gift_product_detail', { product_id: b.product_id }, fn, HDR, CATALOG_ONLY);
+    expect(detailed.payload).toEqual(detail(b));
+    expect(detailed.summary).toMatch(WEBSITE);
 
-    const quoted = await call('gift_quote', Q, fn, HDR, QUOTE_ONLY);
-    expect(quoted.payload).toEqual(shown(quote(b)));
-    expect(quoted.summary).toContain(`total ${b.total} USDC`);
-    expect(quoted.summary).toMatch(/This quote is for reference: orders are not available through this connector\. To buy, the user can continue on the Rozo website/);
-    expect(quoted.summary).not.toMatch(/quote_id|explicit confirmation/);
-    expect(quoted.raw).not.toMatch(HIDDEN);
-    expect((await call('gift_quote', Q, fn)).summary).toMatch(/explicit confirmation before calling gift_create_order/);
-
-    // Every other quote answer and every error code.
-    const replies: Reply[] = [
-      { status: 200, json: quote(b, 'indicative') }, { status: 200, json: { ...quote(b), expires_at: '2026-12-08T10:00:00.000Z' } }, { status: 200, json: { ...quote(b), supplier: undefined } }, { status: 200, json: {} },
-      ...['UNAUTHENTICATED', 'NOT_FOUND', 'INPUT_REQUIRED', 'UNSUPPORTED_SOURCE', 'QUOTE_ALREADY_ORDERED', 'REQUOTE_REQUIRED', 'ORDER_LIMIT_REACHED', 'DELEGATION_QUOTA_REACHED', 'RATE_LIMITED', 'PURCHASE_PAUSED'].map((error) => ({ status: 409, json: { error } })),
-      { status: 500, text: 'x' }, { status: 404, text: 'x' }, 'throw',
-    ];
-    for (const r of replies) expect((await call('gift_quote', Q, fixed(r).fn, HDR, QUOTE_ONLY)).raw, JSON.stringify(r)).not.toMatch(HIDDEN);
-    for (const [name, args] of [['gift_catalog_search', {}], ['gift_product_detail', { product_id: b.product_id }]] as const) {
-      expect((await call(name, args, fn, HDR, QUOTE_ONLY)).raw).not.toMatch(HIDDEN);
+    // Every error the Router could send, and every refused argument.
+    const errors = ['UNAUTHENTICATED', 'NOT_FOUND', 'INPUT_REQUIRED', 'UNSUPPORTED_SOURCE', 'IDEMPOTENCY_CONFLICT', 'QUOTE_ALREADY_ORDERED', 'REQUOTE_REQUIRED', 'ORDER_LIMIT_REACHED', 'DELEGATION_QUOTA_REACHED', 'RATE_LIMITED', 'PURCHASE_PAUSED'];
+    const replies: Reply[] = [...errors.map((error) => ({ status: 409, json: { error } })), { status: 401, json: {} }, { status: 500, text: 'x' }, { status: 404, text: 'x' }, 'throw'];
+    for (const [name, args] of cases) {
+      for (const r of replies) for (const h of [HDR, {}]) {
+        const { raw } = await call(name, args, fixed(r).fn, h, CATALOG_ONLY);
+        expect(raw, JSON.stringify(r)).not.toMatch(/gift_quote|gift_create_order|gift_order_status|gift_list_orders/);
+      }
+      expect((await call(name, { ...args, extra: 1 }, fn, HDR, CATALOG_ONLY)).raw).not.toMatch(HIDDEN);
     }
 
+    // The hidden tools cannot be called either, so nothing here can make a supplier invoice.
     const before = calls.length;
-    for (const [name, args] of [['gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }], ['gift_order_status', { order_id: b.orderId }], ['gift_list_orders', {}]] as const) {
-      const res = await handleMcp(mcpRequest('tools/call', { name, arguments: args }, HDR), fn, QUOTE_ONLY);
+    for (const [name, args] of [
+      ['gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' }], ['gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }],
+      ['gift_order_status', { order_id: b.orderId }], ['gift_list_orders', {}],
+    ] as const) {
+      const res = await handleMcp(mcpRequest('tools/call', { name, arguments: args }, HDR), fn, CATALOG_ONLY);
       expect(((await res.json()) as any).result.isError).toBe(true);
     }
     expect(calls).toHaveLength(before);
+    expect(calls.every((c) => c.method === 'GET' && new URL(c.url).pathname.startsWith('/v1/catalog'))).toBe(true);
+
+    // With both flags the catalog tools lead to a quote, and nothing says that buying is not available.
+    const all = await gift(ON);
+    expect(JSON.stringify(all)).not.toMatch(WEBSITE);
+    expect(all.find((t) => t.name === 'gift_product_detail').description).toMatch(/Use this, not gift_quote, to browse/);
+    expect((await call('gift_product_detail', { product_id: b.product_id }, fn)).summary).toMatch(/then gift_quote\.$/);
   });
 });
 
