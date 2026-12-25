@@ -1,0 +1,507 @@
+import { describe, expect, it, vi } from 'vitest';
+import { handleMcp, type Env } from '../src/index';
+import { INTENTS_BASE } from '../src/api';
+import { ADDRESSES } from '../src/blacklist';
+import { canonicalAddress, isOnCurve, isStellarAccount, solanaBytes, toChecksumAddress } from '../src/address';
+import { BRIDGE_APP_ID, BRIDGE_CHAINS, HORIZON_BASE, bridgeState, fromMicros, toMicros } from '../src/bridge';
+import { CLIENT_IP_HEADER, DIRECT_INTENTS_BASE, PROXY_AUTH_HEADER } from '../src/client-ip';
+import { ACCEPTED_DEPOSIT_TOKENS } from '../src/funding';
+
+const ON: Env = { EXPOSE_BRIDGE_TOOLS: 'true' };
+const BRIDGE_TOOLS = ['bridge_create_order', 'bridge_quote', 'bridge_status', 'bridge_supported'];
+const ORDER_ID = '11111111-2222-4333-8444-555555555555';
+
+// ---- Fake addresses: valid in format, built from repeated bytes ----
+
+const EVM = '0x' + 'ab'.repeat(20);
+const EVM_DEPOSIT = '0x' + 'cd'.repeat(20);
+
+function base58(bytes: Uint8Array): string {
+  const A = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  let n = bytes.reduce((acc, b) => acc * 256n + BigInt(b), 0n);
+  let out = '';
+  for (; n > 0n; n /= 58n) out = A[Number(n % 58n)] + out;
+  return out;
+}
+const filled = (b: number) => new Uint8Array(32).fill(b);
+const range = Array.from({ length: 100 }, (_, i) => i + 10);
+const SOL = base58(filled(range.find((b) => isOnCurve(filled(b)))!));
+const SOL_OFF_CURVE = base58(filled(range.find((b) => !isOnCurve(filled(b)))!));
+
+function stellar(fill: number): string {
+  const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const body = [6 << 3, ...filled(fill)];
+  let crc = 0;
+  for (const b of body) {
+    crc ^= b << 8;
+    for (let i = 0; i < 8; i++) crc = (crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1) & 0xffff;
+  }
+  const bits = [...body, crc & 0xff, crc >> 8].map((b) => b.toString(2).padStart(8, '0')).join('');
+  return bits.match(/.{5}/g)!.map((x) => B32[parseInt(x, 2)]).join('');
+}
+const G = stellar(7);
+const G_DEPOSIT = stellar(9);
+
+// Entries of the existing blacklist, one per family.
+const BAD_EVM = ADDRESSES.find((a) => a.startsWith('0x'))!;
+const BAD_SOL = ADDRESSES.find((a) => a.length === 44)!;
+
+// ---- Harness: real JSON-RPC through handleMcp with an injected fetch ----
+
+type Call = { url: string; method: string; body: any; headers: Record<string, string> };
+type Reply = { status: number; json?: unknown } | 'throw';
+const NOT_FOUND: Reply = { status: 404, json: { error: { code: 'paymentNotFound', message: 'Payment not found' } } };
+
+/** An order or quote exactly as asked, priced with a 0.05 fee. */
+function priced(b: any, over: Record<string, unknown> = {}) {
+  return {
+    id: null, status: 'dryrun', appId: b.appId, orderId: b.orderId, type: b.type,
+    source: { chainId: String(b.source.chainId), tokenSymbol: b.source.tokenSymbol, tokenAddress: b.source.tokenAddress, amount: fromMicros(toMicros(b.destination.amount)! + 50_000n), fee: '0.0500' },
+    destination: { chainId: String(b.destination.chainId), receiverAddress: b.destination.receiverAddress, receiverMemo: null, tokenSymbol: 'USDC', tokenAddress: b.destination.tokenAddress, amount: b.destination.amount },
+    quote: { etaSeconds: { min: 30, max: 90 } },
+    ...over,
+  };
+}
+function order(b: any, over: Record<string, any> = {}) {
+  const o = priced(b, { id: ORDER_ID, status: 'payment_unpaid', expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+  const chain = String(b.source.chainId);
+  const deposit = { receiverAddress: chain === '1500' ? G_DEPOSIT : chain === '900' ? SOL_OFF_CURVE : EVM_DEPOSIT, receiverMemo: chain === '1500' ? '12345678' : null };
+  return { ...o, ...over, source: { ...o.source, ...deposit, ...(over.source ?? {}) } };
+}
+
+interface Backend {
+  quote?: (c: Call) => Reply;
+  create?: (c: Call) => Reply;
+  byOrder?: (c: Call) => Reply;
+  byId?: (c: Call) => Reply;
+  horizon?: (c: Call) => Reply;
+}
+
+/** Intents and Horizon doubles. Without overrides a created order is found again by its orderId. */
+function backend(h: Backend = {}) {
+  const calls: Call[] = [];
+  let created: any = null;
+  const reply = (c: Call): Reply => {
+    const path = c.url.replace(DIRECT_INTENTS_BASE, INTENTS_BASE).replace(INTENTS_BASE, '');
+    if (c.url.startsWith(HORIZON_BASE)) {
+      return h.horizon?.(c) ?? { status: 200, json: { account_id: G, balances: [{ asset_code: 'USDC', asset_issuer: BRIDGE_CHAINS.stellar.usdc, is_authorized: true }] } };
+    }
+    if (path === '/payments?dryrun=true') return h.quote?.(c) ?? { status: 200, json: priced(c.body) };
+    if (path === '/payments' && c.method === 'POST') {
+      if (h.create) return h.create(c);
+      created = order(c.body);
+      return { status: 201, json: created };
+    }
+    if (path.startsWith(`/payments/order/${BRIDGE_APP_ID}/`)) return h.byOrder?.(c) ?? (created ? { status: 200, json: created } : NOT_FOUND);
+    if (path.startsWith('/payments/') && h.byId) return h.byId(c);
+    throw new Error(`unexpected call ${c.method} ${c.url}`);
+  };
+  const fn = async (url: string, init?: RequestInit) => {
+    const headers: Record<string, string> = {};
+    new Headers(init?.headers).forEach((v, k) => (headers[k] = v));
+    const c: Call = { url, method: init?.method ?? 'GET', body: init?.body ? JSON.parse(String(init.body)) : null, headers };
+    calls.push(c);
+    const r = reply(c);
+    if (r === 'throw') throw new TypeError('network down');
+    return new Response(JSON.stringify(r.json ?? null), { status: r.status });
+  };
+  const creates = () => calls.filter((c) => c.method === 'POST' && c.url.endsWith('/payments'));
+  return { fn: fn as unknown as typeof fetch, calls, creates };
+}
+
+async function rpc(method: string, params: unknown, fn: typeof fetch, env: Env = ON, headers: Record<string, string> = {}) {
+  const res = await handleMcp(
+    new Request('https://mcp.rozo.ai/mcp?src=test', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18', ...headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    }),
+    fn,
+    env,
+  );
+  return ((await res.json()) as any).result;
+}
+
+async function call(name: string, args: unknown, fn: typeof fetch, headers?: Record<string, string>, env?: Env) {
+  const result = await rpc('tools/call', { name, arguments: args }, fn, env, headers);
+  const text = result.content[0].text as string;
+  return { isError: Boolean(result.isError), text, p: JSON.parse(text) as any };
+}
+
+const PLAN = { destinationChain: 'base', destinationAddress: EVM, amount: '5', sourceChain: 'solana', sourceToken: 'USDT' };
+
+/** Quotes, then gives the arguments of the confirmed create. */
+async function confirmed(fn: typeof fetch, plan: Record<string, unknown> = PLAN) {
+  const q = await call('bridge_quote', plan, fn);
+  expect(q.isError).toBe(false);
+  return { ...plan, sendAmount: q.p.send.amount, quoteId: q.p.quoteId } as Record<string, unknown> & { quoteId: string };
+}
+
+describe('address checks', () => {
+  it('EIP-55: accepts the published token contracts, refuses a wrong case', () => {
+    const published = ACCEPTED_DEPOSIT_TOKENS.filter((t) => t.chain !== 'Base').flatMap((t) => [t.USDC, t.USDT]);
+    for (const a of [...published, '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913']) {
+      expect(toChecksumAddress(a.toLowerCase())).toBe(a);
+      expect(canonicalAddress('evm', a)).toBe(a);
+    }
+    const sum = toChecksumAddress(EVM);
+    const i = [...sum].findIndex((ch, n) => n > 1 && /[a-f]/.test(ch));
+    expect(canonicalAddress('evm', sum.slice(0, i) + sum[i]!.toUpperCase() + sum.slice(i + 1))).toBeNull();
+    expect(canonicalAddress('evm', EVM)).toBe(EVM);
+    expect(canonicalAddress('evm', EVM.slice(0, -1))).toBeNull();
+  });
+
+  it('Solana: 32 bytes on the curve only', async () => {
+    const pair = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair;
+    expect(isOnCurve(new Uint8Array((await crypto.subtle.exportKey('raw', pair.publicKey)) as ArrayBuffer))).toBe(true);
+    expect(canonicalAddress('solana', SOL)).toBe(SOL);
+    expect(solanaBytes(SOL_OFF_CURVE)).toHaveLength(32);
+    expect(canonicalAddress('solana', SOL_OFF_CURVE)).toBeNull();
+    expect(canonicalAddress('solana', SOL.slice(0, 30))).toBeNull();
+  });
+
+  it('Stellar: G account with a valid checksum only', () => {
+    expect(isStellarAccount(G)).toBe(true);
+    expect(isStellarAccount(BRIDGE_CHAINS.stellar.usdc)).toBe(true);
+    expect(isStellarAccount(G.slice(0, 30) + (G[30] === 'A' ? 'B' : 'A') + G.slice(31))).toBe(false);
+    expect(isStellarAccount('C' + G.slice(1))).toBe(false);
+  });
+});
+
+describe('EXPOSE_BRIDGE_TOOLS', () => {
+  const names = async (env: Env) => ((await rpc('tools/list', {}, backend().fn, env)).tools as any[]).filter((t) => t.name.startsWith('bridge_')).map((t) => t.name).sort();
+  const init = async (env: Env) =>
+    (await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } }, backend().fn, env)).instructions as string;
+
+  it('unset or off: no tool and no word about it', async () => {
+    for (const env of [{}, { EXPOSE_BRIDGE_TOOLS: '' }, { EXPOSE_BRIDGE_TOOLS: '0' }, { EXPOSE_BRIDGE_TOOLS: 'off' }]) {
+      expect(await names(env)).toEqual([]);
+      expect(await init(env)).not.toMatch(/bridge_/);
+    }
+  });
+
+  it('"1" or "true": four tools with annotations, and one sentence in the instructions', async () => {
+    for (const v of ['1', 'true']) expect(await names({ EXPOSE_BRIDGE_TOOLS: v })).toEqual(BRIDGE_TOOLS);
+    expect(await init(ON)).toMatch(/bridge_quote.*explicit confirmation.*bridge_create_order once/);
+    const tools = (await rpc('tools/list', {}, backend().fn)).tools as any[];
+    for (const n of BRIDGE_TOOLS) {
+      const t = tools.find((x) => x.name === n);
+      expect(t.annotations).toMatchObject({ readOnlyHint: n !== 'bridge_create_order', destructiveHint: false, idempotentHint: n !== 'bridge_quote', openWorldHint: true });
+    }
+    const create = tools.find((t) => t.name === 'bridge_create_order').description as string;
+    for (const rule of [/explicit confirmation/, /only one order per user request/i, /own wallet/, /never holds keys or funds/, /first checking bridge_status/]) expect(create).toMatch(rule);
+  });
+});
+
+describe('bridge_supported', () => {
+  const row = (chainId: string, tokenSymbol: string, providers: string[], destinationProviders: string[]) => ({ chainId, tokenSymbol, providers, destinationProviders });
+  const live = (data: unknown): typeof fetch => (async () => new Response(JSON.stringify({ data }), { status: 200 })) as unknown as typeof fetch;
+
+  it('lists only what is live and allowed; USDT is never a payout', async () => {
+    const { p } = await call('bridge_supported', {}, live([
+      row('8453', 'USDC', ['rozo'], ['rozo']), row('8453', 'EURC', ['rozo'], ['rozo']),
+      row('1', 'USDC', ['rozo'], []), row('1', 'USDT', ['rozo'], ['rozo']), row('1', 'ETH', ['rozo'], []),
+      row('5042', 'USDC', ['rozo'], ['rozo']), row('1500', 'USDC', [], ['rozo']),
+    ]));
+    expect(p.sources.map((s: any) => [s.chain, s.tokens])).toEqual([['base', ['USDC']], ['ethereum', ['USDC', 'USDT']]]);
+    expect(p.destinations.map((d: any) => [d.chain, d.tokens])).toEqual([['base', ['USDC']], ['stellar', ['USDC']]]);
+    expect(p.limits).toMatchObject({ minAmount: '0.01', maxAmount: '10000' });
+  });
+
+  it('an unreadable list is an error, not an empty one', async () => {
+    expect((await call('bridge_supported', {}, live('x'))).p.error.code).toBe('BRIDGE_UNAVAILABLE');
+  });
+});
+
+describe('bridge_quote', () => {
+  it('asks for a dryrun only and returns what to send, the fee and the expiry', async () => {
+    const b = backend();
+    const { p, isError } = await call('bridge_quote', PLAN, b.fn);
+    expect(isError).toBe(false);
+    expect(b.calls).toHaveLength(1);
+    expect(b.calls[0]!.url).toBe(`${INTENTS_BASE}/payments?dryrun=true`);
+    expect(b.calls[0]!.body).toEqual({
+      appId: 'rozoAgent', type: 'exactOut', display: { title: 'Payment', currency: 'USD' },
+      source: { chainId: 900, tokenSymbol: 'USDT', tokenAddress: BRIDGE_CHAINS.solana.usdt },
+      destination: { chainId: 8453, receiverAddress: EVM, tokenSymbol: 'USDC', tokenAddress: BRIDGE_CHAINS.base.usdc, amount: '5' },
+    });
+    expect(p.send).toMatchObject({ chain: 'Solana', token: 'USDT', amount: '5.05' });
+    expect(p.fee).toMatchObject({ token: 'USDT', amount: '0.05' });
+    expect(p.recipient).toMatchObject({ chain: 'Base', token: 'USDC', address: EVM, amount: '5' });
+    expect(Date.parse(p.expiresAt) - Date.now()).toBeGreaterThan(4 * 60_000);
+    expect(p.next).toMatch(/explicit yes/);
+  });
+
+  it('refuses bad input before any network call', async () => {
+    const cases: [Record<string, unknown>, string][] = [
+      [{ destinationAddress: BAD_EVM }, 'BLACKLIST_HIT'],
+      [{ destinationAddress: BAD_EVM.toLowerCase() }, 'BLACKLIST_HIT'],
+      [{ destinationAddress: EVM + '0' }, 'BAD_DESTINATION_ADDRESS'],
+      [{ destinationAddress: SOL }, 'BAD_DESTINATION_ADDRESS'],
+      [{ destinationChain: 'solana' }, 'BAD_DESTINATION_ADDRESS'],
+      [{ destinationChain: 'solana', destinationAddress: SOL_OFF_CURVE }, 'BAD_DESTINATION_ADDRESS'],
+      [{ destinationChain: 'stellar', destinationAddress: G.slice(0, 55) }, 'BAD_DESTINATION_ADDRESS'],
+      [{ destinationAddress: '0x' + '0'.repeat(40) }, 'BAD_DESTINATION_ADDRESS'],
+      [{ destinationAddress: BRIDGE_CHAINS.base.usdc }, 'BAD_DESTINATION_ADDRESS'],
+      [{ destinationToken: 'USDT' }, 'UNSUPPORTED_PAYOUT_TOKEN'],
+      [{ amount: '0.009999' }, 'BAD_AMOUNT'],
+      [{ amount: '10000.000001' }, 'BAD_AMOUNT'],
+      [{ amount: '1.0000001' }, 'BAD_AMOUNT'],
+      [{ amount: '1,000' }, 'BAD_AMOUNT'],
+      [{ amount: '-5' }, 'BAD_AMOUNT'],
+      [{ sourceChain: 'base' }, 'UNSUPPORTED_SOURCE'],
+    ];
+    for (const tool of ['bridge_quote', 'bridge_create_order']) {
+      for (const [over, code] of cases) {
+        const b = backend();
+        const out = await call(tool, { ...PLAN, ...over, sendAmount: '5.05', quoteId: 'x' }, b.fn);
+        expect([over, out.isError, out.p.error.code]).toEqual([over, true, code]);
+        expect(b.calls).toHaveLength(0);
+      }
+    }
+  });
+
+  it('accepts the exact bounds', async () => {
+    for (const amount of ['0.01', '10000', '10000.00']) expect((await call('bridge_quote', { ...PLAN, amount }, backend().fn)).isError).toBe(false);
+  });
+
+  it('maps refusals to fixed texts and never echoes the upstream message', async () => {
+    const leak = 'order of someone@example.com';
+    const cases: [number, string | undefined, string][] = [
+      [429, 'rate_limited', 'RATE_LIMITED'], [500, 'databaseError', 'BRIDGE_UNAVAILABLE'], [503, undefined, 'BRIDGE_UNAVAILABLE'], [302, undefined, 'BRIDGE_UNAVAILABLE'],
+      [400, 'amountTooLow', 'AMOUNT_TOO_LOW'], [403, 'x', 'DESTINATION_REFUSED'], [400, 'invalidDestination', 'DESTINATION_REFUSED'], [400, 'other', 'REQUEST_REFUSED'],
+    ];
+    for (const [status, code, want] of cases) {
+      const out = await call('bridge_quote', PLAN, backend({ quote: () => ({ status, json: { error: { code, message: leak }, data: { leak } } }) }).fn);
+      expect(out.p.error.code).toBe(want);
+      expect(out.text).not.toContain(leak);
+    }
+    expect((await call('bridge_quote', PLAN, backend({ quote: () => 'throw' }).fn)).p.error.code).toBe('BRIDGE_UNAVAILABLE');
+  });
+
+  it('refuses a quote that is not what was asked', async () => {
+    const twist = (f: (q: any) => void) => backend({ quote: (c) => { const q = priced(c.body); f(q); return { status: 200, json: q }; } }).fn;
+    for (const f of [
+      (q: any) => (q.destination.receiverAddress = EVM_DEPOSIT), (q: any) => (q.destination.amount = '4'), (q: any) => (q.destination.chainId = '1'),
+      (q: any) => (q.destination.tokenSymbol = 'USDT'), (q: any) => (q.source.fee = '0.01'), (q: any) => (q.source.tokenSymbol = 'USDC'),
+      (q: any) => (q.id = ORDER_ID), (q: any) => (q.status = 'payment_unpaid'), (q: any) => (q.appId = 'other'),
+    ]) expect((await call('bridge_quote', PLAN, twist(f))).p.error.code).toBe('QUOTE_MISMATCH');
+  });
+
+  it('Stellar recipient: needs a USDC trustline, and unknown is not a yes', async () => {
+    const plan = { ...PLAN, destinationChain: 'stellar', destinationAddress: G };
+    const good = backend();
+    const { p } = await call('bridge_quote', plan, good.fn);
+    expect(good.calls[0]!.url).toBe(`${HORIZON_BASE}/accounts/${G}`);
+    expect(good.calls[1]!.body.destination.tokenAddress).toBe(`USDC:${BRIDGE_CHAINS.stellar.usdc}`);
+    expect(p.next).toMatch(/No memo is sent/);
+    const cases: [Reply, string][] = [
+      [{ status: 404, json: {} }, 'NO_USDC_TRUSTLINE'],
+      [{ status: 200, json: { account_id: G, balances: [{ asset_code: 'USDC', asset_issuer: G_DEPOSIT }] } }, 'NO_USDC_TRUSTLINE'],
+      [{ status: 200, json: { account_id: G, balances: [{ asset_code: 'USDC', asset_issuer: BRIDGE_CHAINS.stellar.usdc, is_authorized: false }] } }, 'NO_USDC_TRUSTLINE'],
+      [{ status: 503 }, 'TRUSTLINE_UNKNOWN'],
+      ['throw', 'TRUSTLINE_UNKNOWN'],
+    ];
+    for (const [r, code] of cases) {
+      const b = backend({ horizon: () => r });
+      expect((await call('bridge_quote', plan, b.fn)).p.error.code).toBe(code);
+      expect(b.calls).toHaveLength(1);
+    }
+  });
+
+  it('forwards the caller IP to payment-api, never to Horizon', async () => {
+    const b = backend();
+    const env = { ...ON, ROZO_PROXY_SECRET: 's'.repeat(48) };
+    await call('bridge_quote', { ...PLAN, destinationChain: 'stellar', destinationAddress: G }, b.fn, { 'cf-connecting-ip': '203.0.113.7' }, env);
+    const [horizon, quote] = b.calls;
+    expect(horizon!.headers[PROXY_AUTH_HEADER]).toBeUndefined();
+    expect(horizon!.headers[CLIENT_IP_HEADER]).toBeUndefined();
+    expect(quote!.url).toBe(`${DIRECT_INTENTS_BASE}/payments?dryrun=true`);
+    expect(quote!.headers[CLIENT_IP_HEADER]).toBe('203.0.113.7');
+  });
+});
+
+describe('bridge_create_order', () => {
+  it('creates one order with the quoted body and returns the deposit instruction', async () => {
+    const b = backend();
+    const args = await confirmed(b.fn);
+    const { p, isError } = await call('bridge_create_order', args, b.fn);
+    expect(isError).toBe(false);
+    expect(b.creates()).toHaveLength(1);
+    const { orderId, ...body } = b.creates()[0]!.body;
+    expect(body).toEqual(b.calls[0]!.body);
+    expect(body.appId).toBe('rozoAgent');
+    expect(orderId).toMatch(/^mcp_b_[0-9a-f]{40}$/);
+    expect(b.creates()[0]!.headers['x-api-key']).toBeUndefined();
+    expect(p).toMatchObject({
+      rozoPaymentId: ORDER_ID, replayed: false, state: 'awaiting_payment',
+      deposit: { chain: 'Solana', token: 'USDT', address: SOL_OFF_CURVE, amount: '5.05', memo: null },
+      recipient: { chain: 'Base', token: 'USDC', address: EVM, amount: '5' },
+      payPage: `https://invoice.rozo.ai/checkout?id=${ORDER_ID}`,
+    });
+  });
+
+  it('a repeated call returns the same order and creates no second one', async () => {
+    const b = backend();
+    const args = await confirmed(b.fn);
+    await call('bridge_create_order', args, b.fn);
+    const again = await call('bridge_create_order', args, b.fn);
+    expect(again.p).toMatchObject({ rozoPaymentId: ORDER_ID, replayed: true, state: 'awaiting_payment' });
+    expect(b.creates()).toHaveLength(1);
+  });
+
+  it('refuses values that are not the quoted ones, without any call', async () => {
+    const b = backend();
+    const args = await confirmed(b.fn);
+    const before = b.calls.length;
+    for (const over of [{ destinationAddress: EVM_DEPOSIT }, { destinationChain: 'polygon' }, { amount: '6' }, { sourceChain: 'ethereum' }, { sourceToken: 'USDC' }, { sendAmount: '5.04' }]) {
+      expect((await call('bridge_create_order', { ...args, ...over }, b.fn)).p.error.code).toBe('QUOTE_CHANGED');
+    }
+    expect((await call('bridge_create_order', { ...args, quoteId: 'made-up' }, b.fn)).p.error.code).toBe('BAD_QUOTE_ID');
+    expect(b.calls).toHaveLength(before);
+  });
+
+  it('creates nothing when the price moved, the quote expired, or the lookup failed', async () => {
+    let fee = 0;
+    const moved = backend({ quote: (c) => { const q = priced(c.body); if (fee++) { q.source.amount = '5.06'; q.source.fee = '0.06'; } return { status: 200, json: q }; } });
+    expect((await call('bridge_create_order', await confirmed(moved.fn), moved.fn)).p.error.code).toBe('PRICE_CHANGED');
+    expect(moved.creates()).toHaveLength(0);
+
+    const late = backend();
+    const args = await confirmed(late.fn);
+    vi.useFakeTimers({ now: Date.now() + 5 * 60_000 + 1000, toFake: ['Date'] });
+    try {
+      expect((await call('bridge_create_order', args, late.fn)).p.error.code).toBe('QUOTE_EXPIRED');
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(late.creates()).toHaveLength(0);
+
+    const down = backend({ byOrder: () => ({ status: 500 }) });
+    expect((await call('bridge_create_order', await confirmed(down.fn), down.fn)).p.error.code).toBe('BRIDGE_UNAVAILABLE');
+    expect(down.creates()).toHaveLength(0);
+  });
+
+  it('a lost answer is settled by one read, never by a second create', async () => {
+    for (const lost of ['throw', { status: 502 }, { status: 409, json: { error: { code: 'orderIdConflict' } } }] as Reply[]) {
+      const unknown = backend({ create: () => lost });
+      const args = await confirmed(unknown.fn);
+      const out = await call('bridge_create_order', args, unknown.fn);
+      expect(out.p).toMatchObject({ error: { code: 'OUTCOME_UNKNOWN' }, quoteId: args.quoteId });
+      expect(out.p.error.message).toMatch(/Do not pay.*bridge_status/);
+      expect(unknown.creates()).toHaveLength(1);
+
+      let body: any = null;
+      const found = backend({ create: (c) => { body = c.body; return lost; }, byOrder: () => (body ? { status: 200, json: order(body) } : NOT_FOUND) });
+      const ok = await call('bridge_create_order', await confirmed(found.fn), found.fn);
+      expect(ok.p).toMatchObject({ rozoPaymentId: ORDER_ID, state: 'awaiting_payment' });
+      expect(found.creates()).toHaveLength(1);
+    }
+  });
+
+  it('a clear refusal is not an unknown outcome', async () => {
+    const b = backend({ create: () => ({ status: 429, json: { error: { code: 'rate_limited' } } }) });
+    expect((await call('bridge_create_order', await confirmed(b.fn), b.fn)).p.error.code).toBe('RATE_LIMITED');
+  });
+
+  it('gives no deposit address when the order differs, is incomplete, blacklisted, paid or closed', async () => {
+    const cases: [Record<string, any>, string][] = [
+      [{ destination: {} }, 'ORDER_MISMATCH'],
+      [{ source: { amount: '6' } }, 'ORDER_MISMATCH'],
+      [{ source: { receiverAddressContract: 'C' } }, 'ORDER_MISMATCH'],
+      [{ source: { receiverAddress: '' } }, 'DEPOSIT_INCOMPLETE'],
+      [{ expiresAt: undefined }, 'DEPOSIT_INCOMPLETE'],
+      [{ source: { receiverAddress: BAD_SOL } }, 'BLACKLIST_HIT'],
+      [{ status: 'payment_payin_completed' }, 'ORDER_NOT_PAYABLE'],
+      [{ source: { amountReceived: '5.05' } }, 'ORDER_NOT_PAYABLE'],
+      [{ status: 'payment_expired' }, 'ORDER_NOT_PAYABLE'],
+      [{ status: 'payment_bounced' }, 'ORDER_NOT_PAYABLE'],
+    ];
+    for (const [over, code] of cases) {
+      const b = backend({ create: (c) => ({ status: 201, json: order(c.body, over) }) });
+      const out = await call('bridge_create_order', await confirmed(b.fn), b.fn);
+      expect([over, out.p.error?.code]).toEqual([over, code]);
+      expect(out.p.deposit).toBeUndefined();
+      expect(out.text).not.toContain(SOL_OFF_CURVE);
+    }
+  });
+
+  it('Stellar source: the memo is part of the instruction, and required', async () => {
+    const plan = { ...PLAN, sourceChain: 'stellar', sourceToken: 'USDC' };
+    const b = backend();
+    const { p } = await call('bridge_create_order', await confirmed(b.fn, plan), b.fn);
+    expect(p.deposit).toMatchObject({ address: G_DEPOSIT, memo: '12345678' });
+    expect(p.instructions.join(' ')).toMatch(/memo is required/);
+    const none = backend({ create: (c) => ({ status: 201, json: order(c.body, { source: { receiverMemo: null } }) }) });
+    expect((await call('bridge_create_order', await confirmed(none.fn, plan), none.fn)).p.error.code).toBe('DEPOSIT_INCOMPLETE');
+  });
+});
+
+describe('bridge_status', () => {
+  const BODY = { appId: 'rozoAgent', orderId: 'mcp_b_' + 'a'.repeat(40), type: 'exactOut', source: { chainId: 900, tokenSymbol: 'USDT' }, destination: { chainId: 8453, receiverAddress: EVM, amount: '5' } };
+  const read = (over: Record<string, unknown>) => call('bridge_status', { rozoPaymentId: ORDER_ID }, backend({ byId: () => ({ status: 200, json: order(BODY, over) }) }).fn);
+
+  it('maps every state; money that arrived always says do not pay again', async () => {
+    const paid = { source: { txHash: 'tx', amountReceived: '5.05' } };
+    const short = { direction: 'underpay', expectedAmount: '5.05', receivedAmount: '3', remainingAmount: '2.05', excessAmount: '0', currency: 'USDT', canTopUp: false };
+    const cases: [Record<string, unknown>, string, boolean][] = [
+      [{}, 'awaiting_payment', false],
+      [paid, 'processing', true],
+      [{ status: 'payment_payin_completed' }, 'processing', true],
+      [{ status: 'payment_bridging' }, 'processing', true],
+      [{ status: 'payment_payout_started' }, 'processing', true],
+      [{ status: 'payment_payout_review' }, 'needs_review', true],
+      [{ amountMismatch: short }, 'needs_review', true],
+      [{ status: 'payment_expired', amountMismatch: short }, 'needs_review', true],
+      [{ status: 'payment_expired', paymentHold: { kind: 'late_payin' } }, 'needs_review', true],
+      [{ status: 'payment_bounced' }, 'bounced', true],
+      [{ status: 'payment_refunded' }, 'refunded', true],
+      [{ status: 'payment_expired', ...paid }, 'processing', true],
+      [{ status: 'something_new' }, 'unknown', true],
+      [{ status: 'payment_payout_completed' }, 'completed', false],
+      [{ status: 'payment_expired' }, 'expired', true],
+      [{ expiresAt: new Date(Date.now() - 1000).toISOString() }, 'expired', true],
+    ];
+    for (const [over, state, warn] of cases) {
+      const { p } = await read(over);
+      expect([over, p.state]).toEqual([over, state]);
+      expect(/do not pay again/i.test(p.guidance)).toBe(warn);
+    }
+  });
+
+  it('a bounced order uses the payment_status wording and shows the refund state', async () => {
+    const { p } = await read({ status: 'payment_bounced', refundStatus: 'pending', errorMessage: 'internal text' });
+    expect(p.guidance).toMatch(/could not be completed automatically\. Do NOT pay again and do not create a new order/);
+    expect(p.refund).toEqual({ status: 'pending', txHash: null });
+    expect(JSON.stringify(p)).not.toContain('internal text');
+    expect(bridgeState({ status: 'payment_bounced' }, 0).guidance).toBe(p.guidance);
+  });
+
+  it('shows nothing of an order these tools did not make', async () => {
+    for (const over of [{ appId: 'merchant_x' }, { orderId: 'scan_1' }]) {
+      const out = await read(over);
+      expect(out.p.error.code).toBe('NOT_A_BRIDGE_ORDER');
+      expect(out.text).not.toContain(EVM);
+    }
+  });
+
+  it('by quoteId: finds the order of an unclear create, or says there is none', async () => {
+    const b = backend();
+    const args = await confirmed(b.fn);
+    expect((await call('bridge_status', { quoteId: args.quoteId }, b.fn)).p.error.code).toBe('NO_ORDER');
+    await call('bridge_create_order', args, b.fn);
+    expect((await call('bridge_status', { quoteId: args.quoteId }, b.fn)).p).toMatchObject({ rozoPaymentId: ORDER_ID, state: 'awaiting_payment' });
+  });
+
+  it('bad input and failed reads', async () => {
+    const code = async (args: unknown, r: Reply = NOT_FOUND) => (await call('bridge_status', args, backend({ byId: () => r }).fn)).p.error.code;
+    expect(await code({})).toBe('INVALID_INPUT');
+    expect(await code({ rozoPaymentId: ORDER_ID, quoteId: 'x' })).toBe('INVALID_INPUT');
+    expect(await code({ rozoPaymentId: '../x' })).toBe('BAD_ROZO_PAYMENT_ID');
+    expect(await code({ quoteId: 'x' })).toBe('BAD_QUOTE_ID');
+    expect(await code({ rozoPaymentId: ORDER_ID })).toBe('ORDER_NOT_FOUND');
+    expect(await code({ rozoPaymentId: ORDER_ID }, { status: 429 })).toBe('RATE_LIMITED');
+    expect(await code({ rozoPaymentId: ORDER_ID }, { status: 500 })).toBe('STATUS_UNAVAILABLE');
+    expect(await code({ rozoPaymentId: ORDER_ID }, 'throw')).toBe('STATUS_UNAVAILABLE');
+  });
+});

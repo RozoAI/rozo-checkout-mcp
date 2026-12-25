@@ -1,5 +1,5 @@
 /**
- * Forward the MCP caller's IP to payment-api /funding/*.
+ * Forward the MCP caller's IP to payment-api (/funding/*, and /payments of the bridge tools).
  *
  * Why: this Worker calls the Funding API keylessly, and payment-api keys the
  * keyless app's user_ref, open-order cap, daily per-user cap and request rate

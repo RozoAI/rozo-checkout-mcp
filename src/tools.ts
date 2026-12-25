@@ -167,7 +167,7 @@ export function derivePayable(snap: ReturnType<typeof quoteSnapshot>, now: numbe
   return { payable: true, code: null, reason: null, expiryMs: exp };
 }
 
-function moneyDetected(source: any, status: unknown): boolean {
+export function moneyDetected(source: any, status: unknown): boolean {
   const received = Number(source?.amountReceived ?? 0);
   return Boolean(
     (source?.txHash && String(source.txHash)) ||
@@ -182,7 +182,7 @@ function moneyDetected(source: any, status: unknown): boolean {
  * mixed coins), including on-chain BTC and ZEC custody and expired orders (2026-12-16: order 68ac4f84 read "expired
  * unfunded" here although the customer's BTC had arrived).
  */
-function unsettledPayin(payment: any): { kind: 'underpaid' | 'overpaid' | 'late' | 'held'; expected: string | null; received: string | null; remaining: string | null; excess: string | null; currency: string | null; canTopUp: boolean } | null {
+export function unsettledPayin(payment: any): { kind: 'underpaid' | 'overpaid' | 'late' | 'held'; expected: string | null; received: string | null; remaining: string | null; excess: string | null; currency: string | null; canTopUp: boolean } | null {
   const m = payment?.amountMismatch;
   const none = { expected: null, received: null, remaining: null, excess: null, currency: null, canTopUp: false };
   if (m && typeof m === 'object' && (m.direction === 'underpay' || m.direction === 'overpay')) {
@@ -214,7 +214,7 @@ function isBounced(status: unknown): boolean {
   return status === 'payment_bounced';
 }
 
-const BOUNCED_GUIDANCE =
+export const BOUNCED_GUIDANCE =
   'Your payment was received but this order could not be completed automatically. Do NOT pay again and do not create a new order for this bill. ' +
   'It is being handled by the ROZO team. ' +
   `If it is not resolved within 1 hour, contact ROZO support and quote the order id (rozoPaymentId): ${SUPPORT.email}, X ${SUPPORT.x}, Discord ${SUPPORT.discord}. ` +
@@ -222,7 +222,7 @@ const BOUNCED_GUIDANCE =
 
 const HANDLED = 'The money is not lost. The ROZO team handles it, usually within 24 hours. Do NOT pay again and do not create a new order for this bill.';
 
-function unsettledGuidance(u: NonNullable<ReturnType<typeof unsettledPayin>>): string {
+export function unsettledGuidance(u: NonNullable<ReturnType<typeof unsettledPayin>>): string {
   const unit = u.currency ?? '';
   if (u.kind === 'underpaid') {
     const facts = `Underpaid: received ${u.received} of ${u.expected} ${unit}, ${u.remaining} ${unit} missing.`;

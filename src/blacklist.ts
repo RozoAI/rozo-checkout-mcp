@@ -3,7 +3,7 @@
  * (sync 2026-08-08) plus later entries from the operator's security table.
  * A deposit address that matches is never returned to the caller.
  */
-const ADDRESSES = [
+export const ADDRESSES = [
   'GD2UZOA5RFWILHTPQL6CDTLIT6XPEGZQXJX4NWQC7ZU7DCEXK5NSQ2GH',
   '0x8FE7155119d2975780c9e19B07dD98393965Bc2a',
   '0xa9E3Da13EF5eADFC6EcB2BB6BDddE95016B567dB',
