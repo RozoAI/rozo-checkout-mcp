@@ -45,10 +45,10 @@ export interface Env {
    *  EXPOSE_GIFT_TOOLS is on. Unset = hidden; not set in wrangler.toml. */
   EXPOSE_GIFT_ORDER_TOOLS?: string;
   /** "1" / "true" registers the four bridge tools (bridge_supported, bridge_quote, bridge_create_order,
-   *  bridge_status). Unset = hidden (beta); this flag is not set in wrangler.toml. */
+   *  bridge_status). Unset = hidden. On in wrangler.toml since 0.8.0. */
   EXPOSE_BRIDGE_TOOLS?: string;
   /** Largest bridge order in USD, fee included, as a plain decimal string (from 0.01 to 10000). Required with
-   *  EXPOSE_BRIDGE_TOOLS: without a valid value nothing can be quoted or ordered. No default; not set in wrangler.toml. */
+   *  EXPOSE_BRIDGE_TOOLS: without a valid value nothing can be quoted or ordered. No default; set in wrangler.toml. */
   BRIDGE_MAX_ORDER_USD?: string;
 }
 

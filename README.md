@@ -18,6 +18,8 @@ on-chain BTC (the Bitcoin network, Beta; not Lightning): use https://checkout.ro
 native XLM on Stellar (Beta, text memo required): use https://rozo.ai/chat;
 this server does not create those orders (`supported_coins` lists them under `webOnlyRoutes`).
 
+This server can also bridge USDC between Base and Stellar, both directions, up to 10,000 USDC per order: see [Bridge](#bridge-beta).
+
 ### TRON and TON
 
 TRON and TON orders go through the MPP Router `tron-ton-alpha` routes, the keyless backend that
@@ -130,7 +132,7 @@ them on openrouter.ai and bump the date; leave a value out (`"unknown"`) rather 
 
 **Off by default since 0.2.1.** The two x402 tools are registered only when the Worker variable
 `EXPOSE_X402_TOOLS` is `1` or `true` (`npx wrangler deploy --var EXPOSE_X402_TOOLS:1`, or a `[vars]`
-entry). With it unset, `tools/list` shows the checkout and Stellar wallet tools only and the server
+entry). With it unset, `tools/list` shows no x402 tool and the server
 instructions do not mention x402 at all.
 Reason: connector directories reject tools that pay third parties from a balance; the deposit-order tools
 only create orders the user pays from their own wallet (founder decision 2026-10-21).
@@ -312,15 +314,24 @@ and the server instructions do not mention them. The Router API has its own swit
 - Enabling them is a manual deploy like any other (`npx wrangler deploy --var EXPOSE_GIFT_TOOLS:true`, owner
   approved; `EXPOSE_GIFT_ORDER_TOOLS` needs its own approval); the deploy process is unchanged.
 
-### Bridge (beta, hidden)
+### Bridge (beta)
 
 Four tools that offer the bridge of the rozo.ai chat (Scan & Pay): the user pays USDC on one chain and the
-recipient gets an exact amount of USDC on another. They are registered only when the Worker variable
-`EXPOSE_BRIDGE_TOOLS` is `1` or `true`; it is not set in `wrangler.toml`, so `tools/list` does not show them and the
-server instructions do not mention them.
+recipient gets an exact amount of USDC on another. Public since 0.8.0.
+
+- Only USDC between Base and Stellar, both directions.
+- At most 10,000 USDC per order, counted on the amount the user pays, fee included. When a fee applies, the most that can
+  arrive is slightly less.
+- Verify the address character by character before paying: the recipient address before confirming the quote, the deposit
+  address before sending. A transfer to a wrong address cannot be recovered.
+- Underpayment, a payment in the wrong asset and refunds are handled manually by support: hi@rozo.ai (see [Support](#support)).
+- The server never holds keys or funds: the user pays from their own wallet.
+
+They are registered only when the Worker variable `EXPOSE_BRIDGE_TOOLS` is `1` or `true`, as in `wrangler.toml`. Without it
+`tools/list` does not show them, a direct call finds no such tool and the server instructions do not mention them.
 
 `BRIDGE_MAX_ORDER_USD` is required with that flag: the largest order in USD, as a quoted plain decimal string from
-0.01 to 10000 (one USDC or USDT counts as one USD). It has no default and is not set in `wrangler.toml`. When it is
+0.01 to 10000 (one USDC or USDT counts as one USD). It has no default; `wrangler.toml` sets `"10000"`. When it is
 missing or invalid, `bridge_supported`, `bridge_quote` and `bridge_create_order` refuse with `BRIDGE_NOT_CONFIGURED`:
 trying again does not help, an order made before must not be paid, and a new quote is needed once the server is
 configured. The limit bounds the amount to send, fee included, and so the amount received too.
@@ -335,7 +346,7 @@ configured. The limit bounds the amount to send, fee included, and so the amount
 - Only the routes in `src/bridge-routes.ts` are quoted or ordered: USDC from Base to Stellar and USDC from Stellar to
   Base. Anything else is refused before any network call: `UNSUPPORTED_SOURCE` for USDT on a chain where it is never
   accepted, `UNSUPPORTED_PAYOUT_TOKEN` for a payout token other than USDC, `UNSUPPORTED_ROUTE` for every other pair. Each
-  route needs a verified real payment before the flag is turned on.
+  route needs a verified real payment before it is added.
 - `bridge_status` reads any bridge order, whatever the route table and the order limit. For an unpaid order that they do
   not allow, it says that the order cannot be paid through this server and must not be paid. For any other unpaid order it
   depends on the input: with the `quoteId` the order is compared with the quote (recipient, chains, token, amount and
@@ -656,5 +667,5 @@ proving control of `rozo.ai` (DNS or HTTP verification with `mcp-publisher`).
 Open https://mcp.rozo.ai/ for setup and copyable examples. Browser GET requests
 accepting HTML also show these instructions at /mcp. Other GET requests to /mcp
 still return 405. Use POST /mcp for JSON-RPC and GET / with Accept: application/json
-for metadata. The /tools directory renders the public tools/list schema without
-request credentials or optional tool flags. See /llms.txt and /sitemap.xml.
+for metadata. The /tools directory renders the tools/list schema without request credentials
+or optional tool flags, so it does not show the bridge tools; tools/list and GET /version do. See /llms.txt and /sitemap.xml.

@@ -6,7 +6,7 @@ import { registerFundingTools } from './funding';
 import { registerAgentCheckoutTools, type AcCredential } from './agent-checkout';
 import { registerGiftTools, type GiftCredential } from './gift';
 import { registerUpiTools } from './upi';
-import { registerBridgeTools } from './bridge';
+import { bridgeTerms, registerBridgeTools } from './bridge';
 import type { ClientForward } from './client-ip';
 import { SERVER_NAME, VERSION } from './version';
 import { ORDER_CAP_USD, capCreditsText, capInvoiceText } from './coins';
@@ -87,7 +87,9 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
             'The buyer credential is set on the connection, never as an argument. '
           : '') +
         (bridge
-          ? 'Bridge (beta): bridge_supported -> bridge_quote -> show the quote and get the user\'s explicit confirmation of destination address, chain and amount -> bridge_create_order once -> the user pays once from their own wallet -> bridge_status. Only the routes and limits of bridge_supported; the recipient gets USDC. After an unknown outcome check bridge_status with the same quoteId before anything else. '
+          ? 'Bridge (beta): bridge_supported -> bridge_quote -> show the quote and get the user\'s explicit confirmation of destination address, chain and amount -> bridge_create_order once -> the user pays once from their own wallet -> bridge_status. ' +
+            bridgeTerms(opts.bridgeMaxOrderUsd) +
+            ' After an unknown outcome check bridge_status with the same quoteId before anything else. '
           : '') +
         'UPI (payers in India only): upi_create_checkout takes the payment link and returns a mugglelink.com checkout page; the payer signs in and pays there by UPI. Use one method per invoice, never UPI and a deposit order together. ' +
         'Stellar wallet: funding_capabilities -> stellar_wallet_quote -> stellar_wallet_create_order -> the user follows deposit.amountPolicy and min/max bounds, paying once before payBefore (USDC or USDT, same deposit address on Base, Ethereum, Arbitrum, Polygon) -> stellar_wallet_order_status -> if asked, stellar_wallet_get_signing_request, the receiver wallet signs once, stellar_wallet_submit_signed. Fees come from the quote. Never ask for a secret key.',

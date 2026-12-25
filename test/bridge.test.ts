@@ -241,7 +241,7 @@ describe('EXPOSE_BRIDGE_TOOLS', () => {
   const init = async (env: Env) =>
     (await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } }, backend().fn, env)).instructions as string;
 
-  it('unset or off: no tool and no word about it', async () => {
+  it('unset or off (what a rollback leaves; wrangler.toml turns it on): no tool and no word about it', async () => {
     for (const env of [{}, { EXPOSE_BRIDGE_TOOLS: '' }, { EXPOSE_BRIDGE_TOOLS: '0' }, { EXPOSE_BRIDGE_TOOLS: 'off' }]) {
       expect(await names(env)).toEqual([]);
       expect(await init(env)).not.toMatch(/bridge_/);

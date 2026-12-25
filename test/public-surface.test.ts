@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { handleMcp, type Env } from '../src/index';
 import { sha256Hex } from '../src/sha256';
 
-/* The public surface with every hidden flag off. The snapshot was recorded on 86be4d6, before the bridge order cap and
+/* The surface with every optional flag off, which is what a rollback of the bridge leaves (the public configuration is in
+ * committed-config.test.ts). The snapshot was recorded on 86be4d6, before the bridge order cap and
  * route table existed. A deliberate change of a public tool updates it (npx vitest run -u); a change of a hidden tool
  * must not. */
 
@@ -66,7 +67,7 @@ describe('public surface with EXPOSE_BRIDGE_TOOLS off', () => {
           "payment_status": "76c4ddccc6cd1790",
           "supported_coins": "1e2a2f2b9d9fd114",
         },
-        "initialize": "1a5e5a7eb0f6727c",
+        "initialize": "aabb7a75ecd11b42",
         "tools": {
           "create_deposit_order": "c970283350f8cdc5",
           "find_crypto_merchant": "ed3ed13b8a827191",

@@ -6,21 +6,8 @@ text change the patch version. "Hidden" tools are not registered on the public s
 
 ## [Unreleased]
 
-### Added
-
-- `GET /version`: the server version, the tools it lists now with their capability classes and a SHA-256 of their input
-  schema, and which optional tool groups are on.
-- This changelog.
-
 ### Changed
 
-- Bridge tools (hidden): `bridge_status` with a `quoteId` compares the unpaid order with the quote, the recipient address
-  included, and says not to pay an order that differs. With only a `rozoPaymentId` it says first that it cannot check this.
-- Bridge tools (hidden): `PRICE_CHANGED`, `QUOTE_EXPIRED` and `QUOTE_CHANGED` say not to pay again if a payment was already
-  sent.
-- Bridge tools (hidden): `bridge_status` for an expired quote without an order asks for a new quote instead of a retry.
-- Bridge tools (hidden): an order that comes back under another app is `ORDER_MISMATCH` in both `bridge_create_order` and
-  `bridge_status`.
 - Gift order tools (hidden): a payment instruction is shown only when the order matches the product, total, chain and
   token the user confirmed (new arguments of `gift_create_order` and `gift_order_status`), its amount fits the total and
   the payment window has more than two minutes left.
@@ -28,9 +15,30 @@ text change the patch version. "Hidden" tools are not registered on the public s
   ready to claim; `gift_order_status` has the live state.
 - Gift order tools (hidden): a custom amount is checked against range and step before a quote, and an unreadable quote or
   order answer is an unknown outcome with what to do next.
-- `payment_status` applies the bridge rules to orders carrying either bridge mark.
 - Gift order tools (hidden): clearer warnings for an order on a chain not offered here, an expired quote and a repeated create.
 - Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
+
+## [0.8.0] - 2026-12-25
+
+### Added
+
+- The four bridge tools are public: `bridge_supported`, `bridge_quote`, `bridge_create_order` and `bridge_status`. USDC between
+  Base and Stellar, both directions, up to 10,000 USDC per order, counted on the amount the user pays, fee included. The
+  public server has 18 tools (14 + 4).
+- `GET /version`: the server version, the tools it lists now with their capability classes and a SHA-256 of their input
+  schema, and which optional tool groups are on.
+- This changelog.
+
+### Changed
+
+- `payment_status` applies the bridge rules to orders carrying either bridge mark.
+- `bridge_status` with a `quoteId` compares the unpaid order with the quote, the recipient address
+  included, and says not to pay an order that differs. With only a `rozoPaymentId` it says first that it cannot check this.
+- Bridge tools: `PRICE_CHANGED`, `QUOTE_EXPIRED` and `QUOTE_CHANGED` say not to pay again if a payment was already
+  sent.
+- `bridge_status` for an expired quote without an order asks for a new quote instead of a retry.
+- Bridge tools: an order that comes back under another app is `ORDER_MISMATCH` in both `bridge_create_order` and
+  `bridge_status`.
 
 ## [0.7.0] - 2026-12-23
 
