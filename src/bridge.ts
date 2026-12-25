@@ -28,7 +28,7 @@ import { canonicalAddress, sameAddress, solanaBytes, type AddressFamily } from '
 import { INTENTS_BASE, UpstreamError, rawRequest, type FetchLike, type RawResponse } from './api';
 import { isBlacklisted } from './blacklist';
 import { withClientIp, type ClientForward } from './client-ip';
-import { BRIDGE_APP_ID, BRIDGE_ORDER_PREFIX, bridgeState, parseExpiry } from './order-state';
+import { BRIDGE_APP_ID, BRIDGE_ORDER_PREFIX, bridgeState, isOtherOrder, parseExpiry } from './order-state';
 import { SUPPORT } from './support';
 
 export { BRIDGE_APP_ID, bridgeState };
@@ -594,7 +594,9 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
             ? fail('NO_ORDER', 'This quote has no order. If bridge_create_order was called less than 30 seconds ago, check once more. After that it is safe to call it again with the SAME quoteId and values: one quoteId can only make one order.')
             : fail('ORDER_NOT_FOUND', 'No order has this rozoPaymentId. Check the id. Do not pay again.');
         }
-        // The bridge rules apply to whatever order this is, also when the answer lost its appId or orderId.
+        // Other orders have other rules (some allow a top-up), so nothing of them is shown or advised here.
+        if (isOtherOrder(o)) return fail('NOT_A_BRIDGE_ORDER', 'This is not a bridge order created here. Use payment_status.');
+        // An order that lost its appId or orderId stays under the strict bridge rules.
         const src = obj(o.source);
         const dst = obj(o.destination);
         const { state, guidance } = bridgeState(o, now());
