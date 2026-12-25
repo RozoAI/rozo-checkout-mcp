@@ -167,7 +167,7 @@ export function derivePayable(snap: ReturnType<typeof quoteSnapshot>, now: numbe
   return { payable: true, code: null, reason: null, expiryMs: exp };
 }
 
-function moneyDetected(source: any, status: unknown): boolean {
+export function moneyDetected(source: any, status: unknown): boolean {
   const received = Number(source?.amountReceived ?? 0);
   return Boolean(
     (source?.txHash && String(source.txHash)) ||
@@ -182,7 +182,7 @@ function moneyDetected(source: any, status: unknown): boolean {
  * mixed coins), including on-chain BTC and ZEC custody and expired orders (2026-12-16: order 68ac4f84 read "expired
  * unfunded" here although the customer's BTC had arrived).
  */
-function unsettledPayin(payment: any): { kind: 'underpaid' | 'overpaid' | 'late' | 'held'; expected: string | null; received: string | null; remaining: string | null; excess: string | null; currency: string | null; canTopUp: boolean } | null {
+export function unsettledPayin(payment: any): { kind: 'underpaid' | 'overpaid' | 'late' | 'held'; expected: string | null; received: string | null; remaining: string | null; excess: string | null; currency: string | null; canTopUp: boolean } | null {
   const m = payment?.amountMismatch;
   const none = { expected: null, received: null, remaining: null, excess: null, currency: null, canTopUp: false };
   if (m && typeof m === 'object' && (m.direction === 'underpay' || m.direction === 'overpay')) {
@@ -214,15 +214,31 @@ function isBounced(status: unknown): boolean {
   return status === 'payment_bounced';
 }
 
-const BOUNCED_GUIDANCE =
+export const BOUNCED_GUIDANCE =
   'Your payment was received but this order could not be completed automatically. Do NOT pay again and do not create a new order for this bill. ' +
   'It is being handled by the ROZO team. ' +
   `If it is not resolved within 1 hour, contact ROZO support and quote the order id (rozoPaymentId): ${SUPPORT.email}, X ${SUPPORT.x}, Discord ${SUPPORT.discord}. ` +
   'You may poll again in about 5 minutes.';
 
+/**
+ * Intents `earlierPayment: { detected: true, chainId, chainName, confirming? }`: money was seen on an address of an
+ * order that still reads payment_unpaid or payment_expired (still confirming, or on another chain or token).
+ */
+export function fundsSeen(payment: any): boolean {
+  return payment?.earlierPayment?.detected === true;
+}
+
+export const FUNDS_SEEN_GUIDANCE =
+  'Funds were already seen for this order. Do NOT pay again and do not create a replacement order. ' +
+  `Contact ROZO support (${SUPPORT.email}) with the order id (rozoPaymentId).`;
+
+export const REFUNDED_GUIDANCE =
+  'This order was not completed and its payment was refunded. Do NOT pay again to its deposit address, and do not create a replacement order until the refund has arrived. ' +
+  `If it does not arrive, contact ROZO support (${SUPPORT.email}) with the order id (rozoPaymentId).`;
+
 const HANDLED = 'The money is not lost. The ROZO team handles it, usually within 24 hours. Do NOT pay again and do not create a new order for this bill.';
 
-function unsettledGuidance(u: NonNullable<ReturnType<typeof unsettledPayin>>): string {
+export function unsettledGuidance(u: NonNullable<ReturnType<typeof unsettledPayin>>): string {
   const unit = u.currency ?? '';
   if (u.kind === 'underpaid') {
     const facts = `Underpaid: received ${u.received} of ${u.expected} ${unit}, ${u.remaining} ${unit} missing.`;
@@ -666,6 +682,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const status = str(payment?.status);
         const base = { rozoPaymentId, reused: Boolean(created?.reused), support: SUPPORT };
 
+        if (fundsSeen(payment)) return fail('ORDER_ALREADY_FUNDED', FUNDS_SEEN_GUIDANCE, base);
         if (moneyDetected(source, status) || unsettledPayin(payment)) {
           return fail('ORDER_ALREADY_FUNDED', 'This link already has a funded or in-flight Rozo order. Do NOT pay again; check payment_status.', base);
         }
@@ -808,7 +825,10 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const status = str(payment?.status);
         const unsettled = unsettledPayin(payment);
         const bounced = isBounced(status);
-        const funded = bounced || unsettled !== null || moneyDetected(source, status);
+        const seen = fundsSeen(payment);
+        // A refunded order was paid, also when no pay-in is recorded on it.
+        const refunded = status === 'payment_refunded';
+        const funded = bounced || refunded || seen || unsettled !== null || moneyDetected(source, status);
         const settled = router?.coinbase?.settled === true;
         return ok({
           rozoPaymentId: id,
@@ -830,16 +850,20 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             confirmedAt: str(source.confirmedAt),
             senderAddressMasked: mask(source.senderAddress),
           },
-          // A bounced order is closed upstream: never advertise a top-up for it.
-          ...(unsettled ? { unsettledPayin: bounced ? { ...unsettled, canTopUp: false } : unsettled } : {}),
+          // A bounced or refunded order is closed upstream, and funds already seen may cover the rest: never advertise a top-up then.
+          ...(unsettled ? { unsettledPayin: bounced || refunded || seen ? { ...unsettled, canTopUp: false } : unsettled } : {}),
           payout: { txHash: str(payment?.destination?.txHash, 200), confirmedAt: str(payment?.destination?.confirmedAt) },
           support: SUPPORT,
           guidance: settled
-            ? unsettled
+            ? (unsettled
               ? 'Done: the Coinbase invoice is settled. Nothing more to send, although this order itself received a different amount.'
-              : 'Done: the Coinbase invoice is settled.'
+              : 'Done: the Coinbase invoice is settled.') + (seen ? ' Do NOT pay again.' : '')
+            : seen
+              ? FUNDS_SEEN_GUIDANCE
             : bounced
               ? BOUNCED_GUIDANCE
+            : refunded
+              ? REFUNDED_GUIDANCE
             : unsettled
               ? unsettledGuidance(unsettled)
             : funded
