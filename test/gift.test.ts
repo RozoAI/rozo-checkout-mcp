@@ -59,6 +59,19 @@ const quote = (b: Brand, status: 'payable' | 'indicative' = 'payable') => ({
   network_fee_note: 'total is the Base USDC amount the order settles. The source network and bridge fee is added on the source side and shown in next_action.payment.amount after the order is created.',
   expires_at: status === 'payable' ? '2026-12-08T10:15:00.000Z' : null,
 });
+/** Arguments of gift_create_order: the quote and what the user confirmed of it. unpaid() is always paid with USDC on Base. */
+const buy = (b: Brand, idempotency_key: string) => ({ quote_id: b.quoteId, product_id: b.product_id, total: b.total, chainId: '8453', tokenSymbol: 'USDC', idempotency_key });
+/** What gift_order_status needs for the instruction of an order: the values of the order itself, as if the user had confirmed exactly them. */
+const confirmedFor = (o: any) => {
+  const p = o?.next_action?.payment;
+  const text = (v: unknown, re: RegExp, other: string) => (typeof v === 'string' && re.test(v) ? v : other);
+  return {
+    product_id: text(o?.product_id, /^[a-z0-9_-]{1,128}$/, 'netflix-usa'), total: text(o?.total?.amount, /^[\d.]{1,60}$/, '30.81'),
+    chainId: text(p?.chainId, /^\d{1,12}$/, '8453'), tokenSymbol: text(p?.tokenSymbol, /^[A-Za-z0-9]{1,16}$/, 'USDC'),
+  };
+};
+/** An unpaid order as a list or a repeated create shows it: not as unpaid, no payment instruction, only where to read it. */
+const stored = (o: any) => ({ ...o, payment_status: 'not_refreshed', next_action: { type: 'read_order_status' } });
 /** What the tools return for a Router body: the same, without the free-text note. */
 const shown = ({ network_fee_note: _note, ...rest }: Record<string, unknown>) => rest;
 const orderBase = (b: Brand) => ({
@@ -190,7 +203,7 @@ describe('flag', () => {
       expect(props.some((p) => /cred|token|auth|secret|bearer/i.test(p) && p !== 'tokenSymbol')).toBe(false);
     }
     const order = tools.find((t) => t.name === 'gift_create_order');
-    expect(order.inputSchema.required.sort()).toEqual(['idempotency_key', 'quote_id']);
+    expect(order.inputSchema.required.sort()).toEqual(['chainId', 'idempotency_key', 'product_id', 'quote_id', 'tokenSymbol', 'total']);
     expect(order.description).toMatch(/ONLY after the user has seen the payable quote/);
     expect(order.description).toMatch(/indicative quote cannot be ordered/i);
     expect(order.description).toMatch(/one new UUID per purchase confirmation/);
@@ -244,7 +257,7 @@ describe('flag', () => {
     // The hidden tools cannot be called either, so nothing here can make a supplier invoice.
     const before = calls.length;
     for (const [name, args] of [
-      ['gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' }], ['gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }],
+      ['gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' }], ['gift_create_order', buy(b, 'key-00000001')],
       ['gift_order_status', { order_id: b.orderId }], ['gift_list_orders', {}],
     ] as const) {
       const res = await handleMcp(mcpRequest('tools/call', { name, arguments: args }, HDR), fn, CATALOG_ONLY);
@@ -283,7 +296,7 @@ describe('credential parsing', () => {
     const { fn, calls } = router();
     const args: Record<string, unknown> = {
       gift_product_detail: { product_id: 'netflix-usa' }, gift_quote: { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', chainId: '8453', tokenSymbol: 'USDC' },
-      gift_create_order: { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'key-00000001' }, gift_order_status: { order_id: BRANDS[0]!.orderId },
+      gift_create_order: buy(BRANDS[0]!, 'key-00000001'), gift_order_status: { order_id: BRANDS[0]!.orderId },
     };
     for (const name of GIFT_TOOLS) for (const bad of ['', 'gb_live_short']) {
       const out = await call(name, args[name] ?? {}, fn, { 'x-rozo-gift-buyer-token': bad, authorization: `Bearer ${GB2}` });
@@ -337,7 +350,7 @@ describe.each(BRANDS)('happy path: $name', (b) => {
   it('gift_create_order sends wallet/chat and the Idempotency-Key exactly; shows only the server payment instruction', async () => {
     const { fn, calls } = router();
     const key = `idem-57d21ead-eb5c-4c8e-a744-9a241e988eb1-${b.name}`;
-    const out = await call('gift_create_order', { quote_id: b.quoteId, idempotency_key: key }, fn);
+    const out = await call('gift_create_order', buy(b, key), fn);
     expect(out.isError).toBe(false);
     expect(calls).toHaveLength(1);
     const c = calls[0]!;
@@ -376,12 +389,12 @@ describe.each(BRANDS)('happy path: $name', (b) => {
 });
 
 describe('gift_list_orders', () => {
-  it('lists both brands unchanged', async () => {
+  it('lists both brands, without the stored claim state', async () => {
     const { fn, calls } = router();
     const out = await call('gift_list_orders', {}, fn);
     expect(calls[0]!.url).toBe(`${GIFT_ORIGIN}/v1/orders`);
     expect(calls[0]!.method).toBe('GET');
-    expect(out.payload).toEqual({ orders: BRANDS.map(ready) });
+    expect(out.payload).toEqual({ orders: BRANDS.map((b) => ({ ...ready(b), fulfillment_status: 'not_refreshed', next_action: { type: 'read_order_status' } })) });
     expect(out.summary).toMatch(/^2 order\(s\)/);
     expect(out.summary).toContain('Netflix');
     expect(out.summary).toContain('Steam');
@@ -397,7 +410,7 @@ describe('credential handling', () => {
         await call('gift_catalog_search', {}, fn, headers),
         await call('gift_product_detail', { product_id: 'netflix-usa' }, fn, headers),
         await call('gift_quote', { product_id: 'steam-usa', package_id: 'steam-usa<&>20', chainId: '42161', tokenSymbol: 'USDC' }, fn, headers),
-        await call('gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'key-00000001' }, fn, headers),
+        await call('gift_create_order', buy(BRANDS[0]!, 'key-00000001'), fn, headers),
         await call('gift_order_status', { order_id: BRANDS[1]!.orderId }, fn, headers),
         await call('gift_list_orders', {}, fn, headers),
       ];
@@ -435,7 +448,7 @@ describe('credential handling', () => {
     expect(calls).toHaveLength(2);
     for (const [name, args] of [
       ['gift_quote', { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', chainId: '8453', tokenSymbol: 'USDC' }],
-      ['gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'key-00000001' }],
+      ['gift_create_order', buy(BRANDS[0]!, 'key-00000001')],
       ['gift_order_status', { order_id: BRANDS[0]!.orderId }],
       ['gift_list_orders', {}],
     ] as const) {
@@ -498,7 +511,7 @@ describe('credential handling', () => {
 });
 
 describe('errors', () => {
-  const ORDER_ARGS = { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'same-key-0001' };
+  const ORDER_ARGS = buy(BRANDS[0]!, 'same-key-0001');
   const QUOTE_ARGS = { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', chainId: '8453', tokenSymbol: 'USDC' };
 
   it.each([
@@ -561,9 +574,9 @@ describe('errors', () => {
 
   it('bad input is refused locally without a call', async () => {
     const { fn, calls } = router();
-    expect((await call('gift_create_order', { quote_id: 'not-a-uuid', idempotency_key: 'key-00000001' }, fn)).payload.error.code).toBe('BAD_VALUE');
-    expect((await call('gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'short' }, fn)).payload.error.code).toBe('BAD_VALUE');
-    expect((await call('gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'has space here' }, fn)).payload.error.code).toBe('BAD_VALUE');
+    expect((await call('gift_create_order', { ...buy(BRANDS[0]!, 'key-00000001'), quote_id: 'not-a-uuid' }, fn)).payload.error.code).toBe('BAD_VALUE');
+    expect((await call('gift_create_order', buy(BRANDS[0]!, 'short'), fn)).payload.error.code).toBe('BAD_VALUE');
+    expect((await call('gift_create_order', buy(BRANDS[0]!, 'has space here'), fn)).payload.error.code).toBe('BAD_VALUE');
     expect((await call('gift_order_status', { order_id: '../catalog' }, fn)).payload.error.code).toBe('BAD_VALUE');
     expect((await call('gift_product_detail', { product_id: '../orders' }, fn)).payload.error.code).toBe('BAD_VALUE');
     expect((await call('gift_catalog_search', { country: 'U' }, fn)).payload.error.code).toBe('BAD_VALUE');
@@ -578,11 +591,12 @@ describe('errors', () => {
     expect(out.summary).toMatch(/Indicative only .*reason purchase_paused.*cannot be ordered/);
   });
 
-  it('a retried order (200) returns the original order unchanged', async () => {
+  it('a retried order (200) returns the original order, without its stored payment instruction', async () => {
     const { fn } = fixed({ status: 200, json: unpaid(BRANDS[1]!) });
-    const out = await call('gift_create_order', { quote_id: BRANDS[1]!.quoteId, idempotency_key: 'web-key-0001' }, fn);
-    expect(out.payload).toEqual(unpaid(BRANDS[1]!));
-    expect(out.summary).toMatch(/existing order for this quote/);
+    const out = await call('gift_create_order', buy(BRANDS[1]!, 'web-key-0001'), fn);
+    expect(out.payload).toEqual(stored(unpaid(BRANDS[1]!)));
+    expect(out.summary).toMatch(/gift_order_status with this order_id.*If the user has already sent a payment, do NOT pay again.*existing order for this quote/);
+    expect(out.raw).not.toMatch(/pay exactly|receiverAddress|0xcdcd/);
   });
 });
 
@@ -629,7 +643,7 @@ describe('idempotency_key that looks like a credential', () => {
     const { fn, calls } = router();
     const bad = [GB, GB2, AK, AC, GB.toUpperCase(), `x-${GB}`, `key-ac_${'a'.repeat(10)}`];
     for (const k of bad) {
-      const out = await call('gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: k }, fn);
+      const out = await call('gift_create_order', buy(BRANDS[0]!, k), fn);
       expect(out.isError).toBe(true);
       expect(out.payload.error.code).toBe(k.startsWith('key-') ? 'BAD_VALUE' : 'GIFT_ARGUMENTS_REFUSED');
       expect(out.payload.idempotency_key).toBeUndefined();
@@ -638,7 +652,7 @@ describe('idempotency_key that looks like a credential', () => {
     }
     expect(calls).toHaveLength(0);
     // A UUID still works.
-    const ok = await call('gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: '3b241101-e2bb-4255-8caf-4136c566a962' }, fn);
+    const ok = await call('gift_create_order', buy(BRANDS[0]!, '3b241101-e2bb-4255-8caf-4136c566a962'), fn);
     expect(ok.isError).toBe(false);
     expect(calls).toHaveLength(1);
   });
@@ -651,7 +665,7 @@ describe('idempotency_key that looks like a credential', () => {
       expect(ok.summary).not.toContain(s);
       expect(JSON.stringify(ok.payload)).not.toContain(s);
       expect(ok.payload.brand).toMatch(/^(gb|ak|ac)_<redacted>$/);
-      const err = await call('gift_create_order', { quote_id: BRANDS[1]!.quoteId, idempotency_key: 'key-00000002' }, fixed({ status: 409, json: { error: 'REQUOTE_REQUIRED', reason: s } }).fn);
+      const err = await call('gift_create_order', buy(BRANDS[1]!, 'key-00000002'), fixed({ status: 409, json: { error: 'REQUOTE_REQUIRED', reason: s } }).fn);
       expect(err.raw).not.toContain(s);
       expect(err.payload.reason).toBeUndefined();
       expect(err.payload.idempotency_key).toBe('key-00000002');
@@ -857,7 +871,7 @@ describe('current purchase API: ids, custom amounts, quota errors, descriptions'
   });
 
   it('explains the Router reason when it refuses the amount', async () => {
-    for (const [reason, text] of [['no_range', /does not take a custom amount/], ['below_min', /below the minimum/], ['above_max', /above the maximum/], ['off_grid', /min \+ n \* step/], ['format', /plain positive decimal/]] as const) {
+    for (const [reason, text] of [['no_range', /does not take a custom amount/], ['below_min', /below the minimum/], ['above_max', /above the maximum/], ['off_grid', /counted from x-step-origin.*or from min when it names none.*gift_product_detail again/], ['format', /plain positive decimal/]] as const) {
       const { fn } = shop({ status: 200, json: openai() }, { status: 422, json: { error: 'INPUT_REQUIRED', fields: ['face_amount'], reason, allowed: { face_amount: ['10', '20'] } } });
       const out = await call('gift_quote', ARGS, fn);
       expect(out.payload.error.message).toMatch(text);
@@ -901,7 +915,7 @@ describe('current purchase API: ids, custom amounts, quota errors, descriptions'
   const LEAK = 'Your code is ABCD-EFGH-1234';
   const POSTS = [
     ['gift_quote', { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', ...SRC }],
-    ['gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'key-00000001' }],
+    ['gift_create_order', buy(BRANDS[0]!, 'key-00000001')],
   ] as const;
 
   it.each(POSTS)('%s: DELEGATION_QUOTA_REACHED has a fixed text and the wait, once', async (name, args) => {
@@ -974,7 +988,7 @@ describe('summaries never lead to a wrong payment', () => {
   const payOrder = (payment: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
     ...unpaid(b), ...extra, next_action: { type: 'pay', payment: { ...unpaid(b).next_action.payment, ...payment }, pay_by: '2026-12-08T10:50:00.000Z' },
   });
-  const status = async (order: unknown) => call('gift_order_status', { order_id: b.orderId }, fixed({ status: 200, json: order }).fn);
+  const status = async (order: unknown) => call('gift_order_status', { order_id: b.orderId, ...confirmedFor(order) }, fixed({ status: 200, json: order }).fn);
   const INVOICE = 'lnbc310u1' + 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'.repeat(20); // synthetic, 649 chars
 
   it('shows a long memo complete', async () => {
@@ -985,11 +999,17 @@ describe('summaries never lead to a wrong payment', () => {
   const refuse = async (order: any, reason: string, text: RegExp) => {
     const outs = [
       await status(order),
-      await call('gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }, fixed({ status: 201, json: order }).fn),
+      await call('gift_create_order', buy(b, 'key-00000001'), fixed({ status: 201, json: order }).fn),
       await call('gift_list_orders', {}, fixed({ status: 200, json: { orders: [order] } }).fn),
     ];
     for (const out of outs) {
       const o = out.payload.orders ? out.payload.orders[0] : out.payload;
+      if (out.payload.orders && ['expired', 'window_closing', 'not_awaiting_payment', 'chain_not_offered_here'].includes(reason)) {
+        // A stored state may be out of date, so the list only sends the caller to gift_order_status.
+        expect(o).toMatchObject({ payment_status: 'not_refreshed', next_action: { type: 'read_order_status' } });
+        expect(out.raw).not.toMatch(/pay exactly|receiverAddress|expired|awaiting_funds|gift_quote|on the page where/);
+        continue;
+      }
       expect(o.next_action).toEqual({ type: 'do_not_pay', reason });
       expect(out.summary).toMatch(/do NOT pay|Do NOT pay again/);
       expect(out.summary).toMatch(text);
@@ -1073,18 +1093,21 @@ describe('summaries never lead to a wrong payment', () => {
         const orders = addresses.map((tokenAddress) => rowOrder([chainId, token, tokenAddress]));
         const listed = await call('gift_list_orders', {}, fixed({ status: 200, json: { orders } }).fn);
         expect(listed.payload.orders).toHaveLength(addresses.length);
-        if (listed.payload.orders.some((o: any) => o.next_action.type === 'pay')) shownPairs.push(`${chainId} ${token}`);
+        expect(listed.raw).not.toMatch(/pay exactly|receiverAddress/);
+        let shown = false;
+        for (const order of orders) shown = (await status(order)).payload.next_action.type === 'pay' || shown;
+        if (shown) shownPairs.push(`${chainId} ${token}`);
       }
     }
     expect(quotable.sort()).toEqual(TABLE.map(([c, t]) => `${c} ${t}`).sort());
     expect(shownPairs.sort()).toEqual(quotable);
     const eth = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '1', tokenSymbol: 'ETH' }, router().fn);
     expect(eth.summary).toContain('with ETH on Ethereum is not available through this connector yet; choose another supported coin or buy on the Rozo website');
-  });
+  }, 60_000); // Every chain, token and address through the whole server: thousands of calls.
 
   it('shows an instruction for each row unchanged, EVM token addresses in any letter case', async () => {
     for (const row of TABLE) {
-      const forms = row[2].startsWith('0x') ? [row[2], row[2].toLowerCase(), `0x${row[2].slice(2).toUpperCase()}`] : row[2] === 'native' ? ['native', ''] : [row[2]];
+      const forms = row[2].startsWith('0x') ? [row[2], row[2].toLowerCase(), `0x${row[2].slice(2).toUpperCase()}`] : [row[2]];
       for (const form of forms) {
         const order = rowOrder([row[0], row[1], form]);
         const out = await status(order);
@@ -1097,7 +1120,7 @@ describe('summaries never lead to a wrong payment', () => {
   it('a token that matches no row exactly is not shown', async () => {
     const text = /not one this connector recognises on that network/;
     for (const row of TABLE) {
-      const others = [ZERO, `0x${'cd'.repeat(20)}`, TRON_USDT, SOL_DEPOSIT, row[1], ...TABLE.filter((x) => x[2] !== row[2]).map((x) => x[2]), ...(row[2] === 'native' ? [] : ['', 'native'])];
+      const others = [ZERO, `0x${'cd'.repeat(20)}`, TRON_USDT, SOL_DEPOSIT, row[1], ...TABLE.filter((x) => x[2] !== row[2]).map((x) => x[2]), '', ...(row[2] === 'native' ? ['NATIVE', 'Native', WRAPPED_SOL] : ['native'])];
       for (const other of others) {
         const out = await status(rowOrder([row[0], row[1], other]));
         expect(out.payload.next_action, `${row.join(' ')} <- ${other}`).toEqual({ type: 'do_not_pay', reason: 'token_not_recognised' });
@@ -1159,11 +1182,9 @@ describe('summaries never lead to a wrong payment', () => {
   it('an order without a valid id shows no instruction, in the list and after creating', async () => {
     for (const order_id of [undefined, null, '', 'x', 1, `${b.orderId}0`]) {
       const listed = await call('gift_list_orders', {}, fixed({ status: 200, json: { orders: [unpaid(b), { ...unpaid(b), order_id }] } }).fn);
-      expect(listed.payload.orders[0].next_action.type).toBe('pay');
-      expect(listed.payload.orders[1].next_action).toEqual({ type: 'do_not_pay', reason: 'order_id_missing' });
-      expect(listed.summary).toMatch(/without a valid order id/);
-      expect(listed.summary.split('pay exactly')).toHaveLength(2);
-      const made = await call('gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }, fixed({ status: 201, json: { ...unpaid(b), order_id } }).fn);
+      expect(listed.payload.error.code).toBe('OUTCOME_UNKNOWN');
+      expect(listed.raw).not.toMatch(/pay exactly|receiverAddress/);
+      const made = await call('gift_create_order', buy(b, 'key-00000001'), fixed({ status: 201, json: { ...unpaid(b), order_id } }).fn);
       const read = await status({ ...unpaid(b), order_id });
       expect(made.payload.error.code).toBe('OUTCOME_UNKNOWN');
       expect(read.payload.error.code).toBe('ORDER_MISMATCH');
@@ -1177,7 +1198,7 @@ describe('summaries never lead to a wrong payment', () => {
       expect(tokenDecimals(row[0], row[1]), row.join(' ')).toBe(d);
       const exactly = `1.${'1'.repeat(d)}`;
       for (const stated of [{}, { decimals: d }]) {
-        expect((await status(rowOrder(row, { ...stated, amount: exactly }))).summary).toContain(`pay exactly ${exactly} ${row[1]}`);
+        expect((await status({ ...rowOrder(row, { ...stated, amount: exactly }), total: { amount: '1', currency: 'USDC' } })).summary).toContain(`pay exactly ${exactly} ${row[1]}`);
         for (const more of ['1', '0']) {
           // 18 decimals is also the most an amount may have at all.
           const [reason, text] = d === 18 ? ['instruction_invalid', /incomplete/] as const : ['amount_precision', /more decimals than the token/] as const;
@@ -1217,7 +1238,7 @@ describe('summaries never lead to a wrong payment', () => {
 
   it('a redirect is refused and never followed', async () => {
     for (const code of [301, 302, 303, 307, 308]) {
-      for (const [name, args] of [['gift_order_status', { order_id: b.orderId }], ['gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }]] as const) {
+      for (const [name, args] of [['gift_order_status', { order_id: b.orderId }], ['gift_create_order', buy(b, 'key-00000001')]] as const) {
         const { fn, calls } = fixed({ status: code, json: unpaid(b), headers: { location: 'https://example.com/' } });
         const out = await call(name, args, fn);
         expect(out.payload.error.code).toBe('OUTCOME_UNKNOWN');
@@ -1239,12 +1260,12 @@ describe('summaries never lead to a wrong payment', () => {
     // Ids compare without letter case.
     expect((await call('gift_order_status', { order_id: b.orderId.toUpperCase() }, fixed({ status: 200, json: unpaid(b) }).fn)).isError).toBe(false);
     const create = (extra: Record<string, unknown>, code: number) =>
-      call('gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }, fixed({ status: code, json: { ...unpaid(b), ...extra } }).fn);
+      call('gift_create_order', buy(b, 'key-00000001'), fixed({ status: code, json: { ...unpaid(b), ...extra } }).fn);
     for (const code of [200, 201]) {
       const wrong = await create({ quote_id: other.quoteId }, code);
       expect(wrong.payload).toMatchObject({ error: { code: 'ORDER_MISMATCH' }, idempotency_key: 'key-00000001' });
       expect(wrong.raw).not.toMatch(/pay exactly|receiverAddress|0xcdcd/);
-      expect((await create({ quote_id: b.quoteId }, code)).payload).toEqual(unpaid(b));
+      expect((await create({ quote_id: b.quoteId }, code)).payload).toEqual(code === 201 ? unpaid(b) : stored(unpaid(b)));
       expect((await create({ order_id: undefined }, code)).payload.error.code).toBe('OUTCOME_UNKNOWN');
     }
   });
@@ -1285,8 +1306,8 @@ describe('summaries never lead to a wrong payment', () => {
       expect(out.payload.error.code).toBe('BAD_VALUE');
       expect(out.summary).toMatch(/over Lightning is not available through this connector yet; choose another supported coin or buy on the Rozo website/);
     }
-    // gift_create_order has no source argument at all.
-    const res = await handleMcp(mcpRequest('tools/call', { name: 'gift_create_order', arguments: { quote_id: b.quoteId, idempotency_key: 'key-00000001', chainId: 'lightning' } }, HDR), fn, ON);
+    // gift_create_order refuses it too, before any request.
+    const res = await handleMcp(mcpRequest('tools/call', { name: 'gift_create_order', arguments: { ...buy(b, 'key-00000001'), chainId: 'lightning' } }, HDR), fn, ON);
     expect(((await res.json()) as any).result.isError).toBe(true);
     expect(calls).toHaveLength(0);
     expect(JSON.stringify((await list(ON, fn)).filter((t) => String(t.name).startsWith('gift_')))).not.toMatch(/lightning/i);
@@ -1320,19 +1341,23 @@ describe('summaries never lead to a wrong payment', () => {
     }
   });
 
-  it('pay_by: payable just before, never at or after it, on create, status and list', async () => {
+  it('pay_by: payable until two minutes before, never later, on create, status and list', async () => {
     const payBy = Date.parse('2026-12-08T10:50:00.000Z');
-    vi.setSystemTime(payBy - 1);
+    vi.setSystemTime(payBy - 120_001);
     const outs = [
       await status(unpaid(b)),
-      await call('gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }, fixed({ status: 201, json: unpaid(b) }).fn),
+      await call('gift_create_order', buy(b, 'key-00000001'), fixed({ status: 201, json: unpaid(b) }).fn),
     ];
     for (const out of outs) {
       expect(out.summary).toContain('pay exactly');
       expect(out.payload).toEqual(unpaid(b));
     }
     const listed = await call('gift_list_orders', {}, fixed({ status: 200, json: { orders: [unpaid(b), unpaid(b)] } }).fn);
-    expect(listed.payload).toEqual({ orders: [unpaid(b), unpaid(b)] });
+    expect(listed.payload).toEqual({ orders: [stored(unpaid(b)), stored(unpaid(b))] });
+    for (const at of [payBy - 120_000, payBy - 1]) {
+      vi.setSystemTime(at);
+      await refuse(unpaid(b), 'window_closing', /about to close.*confirmed too late.*if a payment was sent, do not pay again/);
+    }
     for (const at of [payBy, payBy + 1]) {
       vi.setSystemTime(at);
       await refuse(unpaid(b), 'expired', /payment window of this order has passed.*get a new quote/);
@@ -1371,7 +1396,7 @@ describe('summaries never lead to a wrong payment', () => {
   });
 
   it('shows the memo "0" and a long decimal amount verbatim', async () => {
-    const out = await status(payOrder({ chainId: '56', tokenAddress: BRIDGE_CHAINS.bnb.usdc, memo: '0', amount: '0.012345678901234567' }));
+    const out = await status(payOrder({ chainId: '56', tokenAddress: BRIDGE_CHAINS.bnb.usdc, memo: '0', amount: '0.012345678901234567' }, { total: { amount: '0.01', currency: 'USDC' } }));
     expect(out.summary).toContain('pay exactly 0.012345678901234567 USDC');
     expect(out.summary).toContain(' with memo 0 by ');
     expect(out.payload.next_action.payment).toMatchObject({ memo: '0', amount: '0.012345678901234567' });
@@ -1626,11 +1651,11 @@ describe('results are an allowlist of documented fields', () => {
     ['gift_catalog_search', {}, { ...catalog(), total: 2, next_cursor: null }],
     ['gift_product_detail', { product_id: b.product_id }, detail(b)],
     ['gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' }, quote(b)],
-    ['gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }, unpaid(b)],
+    ['gift_create_order', buy(b, 'key-00000001'), unpaid(b)],
     ['gift_order_status', { order_id: b.orderId }, ready(b)],
     ['gift_list_orders', {}, { orders: BRANDS.map(processing) }],
   ] as [string, unknown, Record<string, unknown>][])('%s drops unknown names and values at every level', async (name, args, body) => {
-    const out = await call(name, args, fixed({ status: 200, json: poison(body) }).fn);
+    const out = await call(name, args, fixed({ status: name === 'gift_create_order' ? 201 : 200, json: poison(body) }).fn);
     expect(out.isError).toBe(false);
     clean(out.raw);
     expect(out.payload).toEqual(shown(body));
@@ -1672,8 +1697,8 @@ describe('a credential in any tool argument is refused before any request', () =
     gift_catalog_search: { query: 'netflix', country: 'US', limit: 5, cursor: '0' },
     gift_product_detail: { product_id: 'netflix-usa' },
     gift_quote: { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', face_amount: '25', chainId: '8453', tokenSymbol: 'USDC' },
-    gift_create_order: { quote_id: BRANDS[0]!.quoteId, idempotency_key: 'key-00000001' },
-    gift_order_status: { order_id: BRANDS[0]!.orderId },
+    gift_create_order: buy(BRANDS[0]!, 'key-00000001'),
+    gift_order_status: { order_id: BRANDS[0]!.orderId, product_id: 'netflix-usa', total: '30.81', chainId: '8453', tokenSymbol: 'USDC' },
     gift_list_orders: {},
   };
 
@@ -1717,7 +1742,7 @@ describe('a credential in any tool argument is refused before any request', () =
       expect(calls[2]!.url).toBe(`${GIFT_ORIGIN}/v1/catalog/${id}`);
       expect(calls[3]!.body).toMatchObject({ product_id: id, package_id: `${id}<&>20` });
       // The other tools take only UUIDs and keys: refused for their format, not as a credential.
-      for (const [name, args] of [['gift_order_status', { order_id: id }], ['gift_create_order', { quote_id: id, idempotency_key: 'key-00000001' }]] as const) {
+      for (const [name, args] of [['gift_order_status', { order_id: id }], ['gift_create_order', { ...buy(BRANDS[0]!, 'key-00000001'), quote_id: id }]] as const) {
         expect((await call(name, args, fn)).payload.error.code).toBe('BAD_VALUE');
       }
     }
@@ -1866,7 +1891,7 @@ describe('an amount is shown complete or not at all', () => {
   const b = BRANDS[0]!;
   const Q = { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' };
   const askQuote = (extra: Record<string, unknown>) => call('gift_quote', Q, fixed({ status: 200, json: { ...quote(b), ...extra } }).fn);
-  const askOrder = (extra: Record<string, unknown>) => call('gift_order_status', { order_id: b.orderId }, fixed({ status: 200, json: { ...unpaid(b), ...extra } }).fn);
+  const askOrder = (extra: Record<string, unknown>) => call('gift_order_status', { order_id: b.orderId, ...confirmedFor({ ...unpaid(b), ...extra }) }, fixed({ status: 200, json: { ...unpaid(b), ...extra } }).fn);
   const usdc = (amount: unknown) => ({ amount, currency: 'USDC' });
   /** `whole` integer digits and `frac` decimals, with a recognizable end. */
   const long = (whole: number, frac: number) => `${'9'.repeat(whole)}.${'1'.repeat(frac - 1)}7`;
@@ -1877,7 +1902,7 @@ describe('an amount is shown complete or not at all', () => {
       const quoted = await askQuote({ face: usdc(amount), total: usdc(amount), service_fee: usdc(amount), network_fee: usdc(amount), source_estimate: usdc(amount) });
       expect(quoted.summary.split(`${amount} USDC`)).toHaveLength(6);
       expect(quoted.summary).toMatch(/explicit confirmation/);
-      const ordered = await askOrder({ face: usdc(amount), total: usdc(amount), service_fee: usdc(amount), network_fee: usdc(amount) });
+      const ordered = await askOrder({ face: usdc(amount), total: usdc(amount), service_fee: usdc(amount), network_fee: usdc(amount), next_action: { ...unpaid(b).next_action, payment: { ...unpaid(b).next_action.payment, amount: `${amount.split('.')[0]}.999999` } } });
       expect(ordered.summary.split(`${amount} USDC`)).toHaveLength(5);
       expect(ordered.summary).toContain('pay exactly');
     }

@@ -117,6 +117,19 @@ describe('credential parsing', () => {
     expect(acCredentialFromRequest(req({ 'x-rozo-agent-checkout-credential': 'nope' }))).toEqual({ state: 'malformed' });
   });
 
+  it('an empty or malformed dedicated header is refused, never replaced by Authorization, without a call', async () => {
+    const { fn, calls } = created();
+    for (const bad of ['', '   ', 'Bearer', 'Bearer ', 'nope', 'ac_live_short', `${CRED2}x`]) {
+      const headers = { 'x-rozo-agent-checkout-credential': bad, authorization: `Bearer ${CRED}` };
+      expect(acCredentialFromRequest(req(headers)), bad).toEqual({ state: 'malformed' });
+      for (const [name, args] of [['agent_checkout_request_payment', { invoice: LINK, context: 'top up' }], ['agent_checkout_request_status', { spendRequestId: SR_ID }]] as const) {
+        const out = await call(name, args, fn, headers);
+        expect(out.payload.error.code, `${name}: ${bad}`).toBe('AC_CREDENTIAL_MALFORMED');
+      }
+    }
+    expect(calls).toHaveLength(0);
+  });
+
   it('without a credential the tools answer "not bound" and make no network call', async () => {
     const { fn, calls } = created();
     const variants: Record<string, string>[] = [{}, { authorization: `Bearer ${AK}` }];

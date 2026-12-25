@@ -4,6 +4,19 @@ All notable changes to this server are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). A new public capability raises the minor version, a fix or a
 text change the patch version. "Hidden" tools are not registered on the public server.
 
+## [Unreleased]
+
+### Changed
+
+- Gift order tools (hidden): a payment instruction is shown only when the order matches the product, total, chain and
+  token the user confirmed (new arguments of `gift_create_order` and `gift_order_status`), its amount fits the total and
+  the payment window has more than two minutes left.
+- Gift order tools (hidden): `gift_list_orders` and a repeated `gift_create_order` never show an order as unpaid, expired or
+  ready to claim; `gift_order_status` has the live state.
+- Gift order tools (hidden): a custom amount is checked against range and step before a quote, and an unreadable quote or
+  order answer is an unknown outcome with what to do next.
+- Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
+
 ## [0.8.0] - 2026-12-25
 
 ### Added

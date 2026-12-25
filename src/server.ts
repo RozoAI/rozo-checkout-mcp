@@ -44,7 +44,8 @@ export const TOOL_CAPABILITIES: Readonly<Record<string, readonly Capability[]>> 
   gift_quote: ['quote', 'create_order'],
   gift_create_order: ['create_order', 'payment_instructions'],
   gift_order_status: ['read', 'payment_instructions'],
-  gift_list_orders: ['read', 'payment_instructions'],
+  // Stored orders: never with an instruction, see storedOrderView.
+  gift_list_orders: ['read'],
   // registerUpiTools
   upi_create_checkout: ['create_order', 'payment_instructions'],
   // registerBridgeTools
