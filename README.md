@@ -294,8 +294,9 @@ server instructions do not mention them.
 
 `BRIDGE_MAX_ORDER_USD` is required with that flag: the largest order in USD, as a quoted plain decimal string from
 0.01 to 10000 (one USDC or USDT counts as one USD). It has no default and is not set in `wrangler.toml`. When it is
-missing or invalid, `bridge_supported`, `bridge_quote` and `bridge_create_order` refuse with `BRIDGE_NOT_CONFIGURED`. It
-bounds the amount to send, fee included, and so the amount received too.
+missing or invalid, `bridge_supported`, `bridge_quote` and `bridge_create_order` refuse with `BRIDGE_NOT_CONFIGURED`:
+trying again does not help, an order made before must not be paid, and a new quote is needed once the server is
+configured. The limit bounds the amount to send, fee included, and so the amount received too.
 
 | Tool | Input | What it does |
 | --- | --- | --- |
@@ -309,8 +310,15 @@ bounds the amount to send, fee included, and so the amount received too.
   accepted, `UNSUPPORTED_PAYOUT_TOKEN` for a payout token other than USDC, `UNSUPPORTED_ROUTE` for every other pair. Each
   route needs a verified real payment before the flag is turned on.
 - `bridge_status` reads any bridge order, whatever the route table and the order limit. For an unpaid order that they do
-  not allow, it says that the order cannot be paid through this server and must not be paid; for any other unpaid order it
-  says how to see the deposit instruction again. `payment_status` says neither.
+  not allow, it says that the order cannot be paid through this server and must not be paid. For any other unpaid order it
+  depends on the input: with the `quoteId` the order is compared with the quote (recipient, chains, token, amount and
+  price), and an order that differs gets that same answer; with only the `rozoPaymentId` nothing can be compared, so it
+  says first not to pay on the basis of its answer. `payment_status` says none of this.
+- To see the deposit instruction again, call `bridge_create_order` with the same `quoteId` and values. Two answers are
+  final for that order and give no instruction, also when asked again: `ORDER_MISMATCH` (the order is not what the user
+  confirmed, an order that came back under another app included; `bridge_status` uses the same code for that one) and
+  `PRICE_CHANGED` for an order that was just made. Do not pay such an order. If it was already paid, do not pay again. If it
+  was not, take a new quote. `PRICE_CHANGED` before an order was made created nothing, and the same applies.
 - The recipient gets at least 0.01 USDC per order. No USDT payout.
 - Calls run keyless as the Intents app `rozoAgent`, the same as the chat, with the caller IP forwarded like the Stellar
   wallet tools.
@@ -547,6 +555,7 @@ npx @modelcontextprotocol/inspector
 npm install
 npm test            # vitest
 npm run typecheck
+npm run surface:check   # the public tool surface against the previous commit
 npx wrangler dev    # http://127.0.0.1:8787/healthz and /mcp
 ```
 
@@ -561,6 +570,19 @@ curl -s -X POST 'http://127.0.0.1:8787/mcp?src=dev' \
   -H 'MCP-Protocol-Version: 2025-06-18' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
 ```
+
+### Version and tool surface
+
+`GET /version` (public, read-only, never cached) returns `name`, `version`, `tools` and `flags`. `tools` has exactly the tools
+of `tools/list`, each with its `capabilities` and `inputSchemaSha256`: the SHA-256 of its `inputSchema` as JSON with sorted
+keys and no whitespace. The capabilities are `read`, `quote`, `create_order` (any write: it creates or advances an order, or
+spends a balance) and `payment_instructions` (the answer can carry what to pay or sign); they are set in
+`TOOL_CAPABILITIES` in `src/server.ts`. `flags` says which optional groups are on (`bridge`, `gift_catalog`, `gift_orders`,
+`x402`, `agent_checkout`), as booleans. No configuration value is returned.
+
+`surface.snapshot.json` records the same tool list for the committed `wrangler.toml`. CI fails when it is not the real one,
+and when it changed without a new version and a `CHANGELOG.md` heading for it. For a deliberate change: bump `package.json`
+and `src/version.ts`, add the heading, then `npm run surface:update`.
 
 ## How to change the order cap
 
@@ -579,7 +601,7 @@ this `ORDER_CAP_USD` (then `npx wrangler deploy`); ainative ops-patrol W42 `CAP_
 ## Deploy
 
 Deployment needs owner approval and is not automated here (merging does not deploy; the CI workflow
-`.github/workflows/ci.yml` only runs `npm ci`, `npx tsc --noEmit` and `npx vitest run`). `wrangler.toml`
+`.github/workflows/ci.yml` only runs `npm ci`, `npx tsc --noEmit`, `npx vitest run` and `npm run surface:check`). `wrangler.toml`
 pins the Cloudflare account that owns the `rozo.ai` zone and the `mcp.rozo.ai` custom domain route, so a
 deploy is `npx wrangler deploy` from a clean checkout of `main`.
 

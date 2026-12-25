@@ -8,6 +8,8 @@
     "dev": "wrangler dev",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
+    "surface:check": "node scripts/check-surface.mjs",
+    "surface:update": "vitest run test/surface.test.ts -t 'is the committed snapshot' -u",
     "merchants:check": "node scripts/check-merchants.mjs"
   },
   "dependencies": {

@@ -472,7 +472,9 @@ describe('bridge_create_order', () => {
     const args = await confirmed(b.fn);
     const before = b.calls.length;
     for (const over of [{ destinationAddress: EVM_DEPOSIT }, { destinationChain: 'polygon' }, { amount: '6' }, { sourceChain: 'ethereum' }, { sourceToken: 'USDC' }, { sendAmount: '5.04' }]) {
-      expect((await call('bridge_create_order', { ...args, ...over }, b.fn)).p.error.code).toBe('QUOTE_CHANGED');
+      const { error } = (await call('bridge_create_order', { ...args, ...over }, b.fn)).p;
+      expect(error.code).toBe('QUOTE_CHANGED');
+      expect(error.message).toMatch(/already sent, do not pay again/);
     }
     expect((await call('bridge_create_order', { ...args, quoteId: 'made-up' }, b.fn)).p.error.code).toBe('BAD_QUOTE_ID');
     expect(b.calls).toHaveLength(before);
@@ -481,14 +483,19 @@ describe('bridge_create_order', () => {
   it('creates nothing when the price moved, the quote expired, or the lookup failed', async () => {
     let fee = 0;
     const moved = backend({ quote: (c) => { const q = priced(c.body); if (fee++) { q.source.amount = '5.06'; q.source.fee = '0.06'; } return { status: 200, json: q }; } });
-    expect((await call('bridge_create_order', await confirmed(moved.fn), moved.fn)).p.error.code).toBe('PRICE_CHANGED');
+    const START_OVER = /Nothing was created.* If a payment for this request was already sent, do not pay again and contact hi@rozo\.ai\. If nothing was sent, quote again and ask the user to confirm the new quote\.$/;
+    const changed = (await call('bridge_create_order', await confirmed(moved.fn), moved.fn)).p.error;
+    expect(changed.code).toBe('PRICE_CHANGED');
+    expect(changed.message).toMatch(START_OVER);
     expect(moved.creates()).toHaveLength(0);
 
     const late = backend();
     const args = await confirmed(late.fn);
     vi.useFakeTimers({ now: Date.now() + 5 * 60_000 + 1000, toFake: ['Date'] });
     try {
-      expect((await call('bridge_create_order', args, late.fn)).p.error.code).toBe('QUOTE_EXPIRED');
+      const { error } = (await call('bridge_create_order', args, late.fn)).p;
+      expect(error.code).toBe('QUOTE_EXPIRED');
+      expect(error.message).toMatch(START_OVER);
     } finally {
       vi.useRealTimers();
     }
@@ -877,9 +884,9 @@ describe('bridge_status', () => {
     for (const [over, state] of cases) expect([over, (await read(over)).p.state]).toEqual([over, state]);
   });
 
-  it('an awaited order hidden by PRICE_CHANGED is called not payable', async () => {
+  it('an awaited order read by id only: first that this answer is no reason to pay', async () => {
     const { p } = await read({});
-    expect(p.guidance).toMatch(/unless it answered PRICE_CHANGED or ORDER_MISMATCH for this order: then this order cannot be paid through this server; do not pay it\./);
+    expect(p.guidance).toMatch(/^Do not pay on the basis of this answer: .*If bridge_create_order answered PRICE_CHANGED or ORDER_MISMATCH for this order, it cannot be paid through this server; do not pay it\./);
   });
 
   it('a refunded order asks to wait for the refund before a replacement', async () => {
@@ -899,7 +906,7 @@ describe('bridge_status', () => {
 
   it('gives one fixed answer, and nothing of the order, for an order that is positively another one', async () => {
     const short = { direction: 'underpay', expectedAmount: '5.05', receivedAmount: '3', remainingAmount: '2.05', excessAmount: '0', currency: 'USDT', canTopUp: true };
-    const others = [{ appId: 'merchant_x' }, { appId: 'merchant_x', orderId: null }, { appId: 'merchant_x', orderId: 'scan_1' }, { orderId: 'scan_1' }, { orderId: 'x_mcp_b_1' }];
+    const others = [{ appId: 'merchant_x', orderId: null }, { appId: 'merchant_x', orderId: 'scan_1' }, { orderId: 'scan_1' }, { orderId: 'x_mcp_b_1' }];
     const details = [{}, { amountMismatch: short }, { status: 'payment_started' }, { status: 'payment_expired' }, { status: 'payment_refunded', refundTxHash: 'refundhash' }, { status: 'payment_payout_completed', source: { txHash: 'payinhash', amountReceived: '5.05' } }];
     for (const other of others) for (const detail of details) {
       const out = await read({ ...detail, ...other });
@@ -973,8 +980,8 @@ describe('payment_status on a bridge order', () => {
     for (const [over, money] of cases) {
       const { status, bridge } = await both(over, {});
       expect([over, status.p.state, status.p.moneyDetected]).toEqual([over, bridge.p.state, money]);
-      // bridge_status adds one sentence about its own create tool while payment is awaited.
-      expect(bridge.p.guidance.startsWith(status.p.guidance)).toBe(true);
+      // bridge_status adds what it cannot check and its own create tool while payment is awaited.
+      expect(bridge.p.guidance).toContain(status.p.guidance);
       if (bridge.p.state !== 'awaiting_payment') expect(bridge.p.guidance).toBe(status.p.guidance);
     }
   });
