@@ -296,10 +296,10 @@ export const GIFT_CONNECT_HELP =
 const credentialHelp = (scope: string): string =>
   `This tool needs your Rozo gift buyer credential (gb_live_...). Open ${CONNECT_AGENT_URL}, sign in with Rozo Wallet (Passkey) and create one in the "Connect an agent" panel, ` +
   'then set it on this MCP connector as header "X-Rozo-Gift-Buyer-Token: gb_live_..." (or "Authorization: Bearer gb_live_..."); the MCP client must support custom request headers. ' +
-  'It is shown once and must never be pasted into the chat or a tool argument. It works until it expires (30 days) or is revoked on that page, also after signing out of rozo.ai. ' +
+  'It is shown once and must never be pasted into the chat or a tool argument. It works until its 30 days are over or it is revoked on that page; signing out of rozo.ai or signing in with another wallet does not stop it. ' +
   scope +
   'The web session token itself cannot be used here: it is signed for one single request and expires within 60 seconds.';
-export const CREDENTIAL_REQUIRED = credentialHelp('It can quote, order and read orders, but never claim: card codes are claimable only on the owner\'s Passkey page. ');
+export const CREDENTIAL_REQUIRED = credentialHelp('It can quote, order and read orders, but never claim: the buyer claims card codes on https://gift.rozo.ai with their Passkey. ');
 /** The same help while only the catalog tools are registered. */
 const CATALOG_CREDENTIAL_REQUIRED = credentialHelp('Through this connector it is used only to read the gift card catalog. ');
 export const MALFORMED =

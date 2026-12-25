@@ -200,8 +200,8 @@ To use them:
    headers; one that does not cannot use these tools.
 3. Never paste the token into a chat, including the chat with your agent.
 
-Without a token the tools answer with this setup guidance. A token works until it expires (30 days) or you revoke it on
-that page; signing out of rozo.ai does not stop it.
+Without a token the tools answer with this setup guidance. A token works until its 30 days are over or you revoke it
+on that page. Signing out of rozo.ai does not stop it, and neither does signing in with another wallet.
 
 Six optional tools expose the gift catalog and delegated purchases
 through the MPP Router gift purchase API, behind two Worker variables (`true` or `1` is on):
@@ -302,7 +302,7 @@ server instructions do not mention those. The Router API has its own switches an
   removed at any depth and the same credential shapes are masked. Ids such as `steak_house_usa` are left as they are.
 - Buyer credential: a revocable delegation credential `gb_live_...`, created by the user at
   https://rozo.ai/connect-agent while signed in with Rozo Wallet (Passkey). It cannot claim
-  cards: codes are claimable only on the owner's Passkey page. Set it on the connection, never in the chat or a tool argument:
+  cards: the buyer claims codes on https://gift.rozo.ai with their Passkey. Set it on the connection, never in the chat or a tool argument:
 
   ```bash
   claude mcp add --transport http rozo-checkout 'https://mcp.rozo.ai/mcp?src=claude-code' \

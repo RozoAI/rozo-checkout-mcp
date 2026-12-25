@@ -988,7 +988,7 @@ describe('current purchase API: ids, custom amounts, quota errors, descriptions'
     expect(out.payload.error.message).toMatch(/not public/);
     expect(out.payload.error.message).toMatch(/"Connect an agent" panel/);
     expect(out.payload.error.message).toMatch(/never be pasted into the chat/);
-    expect(out.payload.error.message).toMatch(/only on the owner's Passkey page/);
+    expect(out.payload.error.message).toMatch(/the buyer claims card codes on https:\/\/gift\.rozo\.ai with their Passkey/);
   });
 
   it('descriptions are product-neutral and warn against speculative quotes; so do the instructions', async () => {
