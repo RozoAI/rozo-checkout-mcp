@@ -224,6 +224,7 @@ describe('tightened before opening', () => {
       expect(await summary(['25'])).toMatch(/No custom face_amount can be ordered now\. Use purchase_schema .* then gift_quote/);
       const none = await summary([]);
       expect(none).toMatch(/Not purchasable now: no package or amount can be chosen/);
+      expect(none).not.toContain('buyable');
       expect(none).not.toMatch(/in steps of|then gift_quote/);
     }
   });

@@ -829,11 +829,21 @@ describe('current purchase API: ids, custom amounts, quota errors, descriptions'
     expect(out.summary).toMatch(/Packages: none\. Custom face_amount from 15 to 250 USD in steps of 5\. Use purchase_schema .* then gift_quote\.$/);
   });
 
-  it('the amount check of gift_quote does not depend on the content of the purchase schema', async () => {
-    const hollow = { type: 'object', required: ['product_id', 'source'], properties: {} };
-    const { fn, calls } = shop({ status: 200, json: { ...openai(), purchase_schema: hollow } });
-    expect((await call('gift_quote', ARGS, fn)).payload).toEqual(shown(customQuote));
-    expect(posts(calls)).toHaveLength(1);
+  it('an incomplete purchase schema is refused by gift_product_detail and, before any quote is requested, by gift_quote', async () => {
+    const changes: ((p: any) => void)[] = [
+      (p) => { for (const key of Object.keys(p)) delete p[key]; },
+      (p) => delete p.product_id, (p) => (p.product_id.const = 'steam-usa'), (p) => delete p.package_id, (p) => p.package_id.enum.pop(),
+      (p) => delete p.face_amount, (p) => (p.face_amount['x-maximum'] = '500'), (p) => delete p.source, (p) => delete p.source['x-allowed-pairs'], (p) => delete p.source.properties.chainId,
+    ];
+    for (const change of changes) {
+      const d: any = structuredClone(openai());
+      change(d.purchase_schema.properties);
+      const { fn, calls } = shop({ status: 200, json: d });
+      for (const [tool, args] of [['gift_product_detail', { product_id: 'openai-usa' }], ['gift_quote', ARGS]] as const) {
+        expect((await call(tool, args, fn)).payload.error.code, `${tool} ${JSON.stringify(d.purchase_schema)}`).toBe('PRODUCT_INCOMPLETE');
+      }
+      expect(calls.map((c) => c.method)).toEqual(['GET', 'GET']);
+    }
   });
 
   it('gift_quote sends face_amount instead of package_id, unchanged', async () => {
@@ -875,7 +885,7 @@ describe('current purchase API: ids, custom amounts, quota errors, descriptions'
       ['throw', 'OUTCOME_UNKNOWN'], [{ status: 500, text: 'x' }, 'OUTCOME_UNKNOWN'], [{ status: 302, text: '' }, 'OUTCOME_UNKNOWN'], [{ status: 404, json: { error: 'NOT_FOUND' } }, 'NOT_FOUND'],
       [{ status: 200, json: null }, 'OUTCOME_UNKNOWN'], [{ status: 200, text: 'x' }, 'OUTCOME_UNKNOWN'], [{ status: 200, json: { ...openai(), packages: undefined } }, 'OUTCOME_UNKNOWN'],
       [{ status: 200, json: { ...openai(), product_id: 'steam-usa' } }, 'PRODUCT_MISMATCH'], [{ status: 200, json: { ...openai(), product_id: undefined } }, 'PRODUCT_MISMATCH'],
-      [{ status: 200, json: openai(null) }, 'BAD_VALUE'], [{ status: 200, json: openai({ ...RANGE, max: 250 }) }, 'BAD_VALUE'], [{ status: 200, json: openai({}) }, 'BAD_VALUE'],
+      [{ status: 200, json: openai(null) }, 'BAD_VALUE'], [{ status: 200, json: openai({ ...RANGE, max: 250 }) }, 'PRODUCT_INCOMPLETE'], [{ status: 200, json: openai({}) }, 'PRODUCT_INCOMPLETE'],
     ] as [Reply, string][]) {
       const { fn, calls } = shop(d);
       const out = await call('gift_quote', ARGS, fn);
@@ -1697,7 +1707,7 @@ describe('results are an allowlist of documented fields', () => {
   });
 
   it('a claim link that is not the documented one is not shown', async () => {
-    for (const url of ['https://evil.example/claim-pk/' + b.orderId, 'https://evilrozo.ai/claim-pk/' + b.orderId, `https://gift.rozo.ai/claim-pk/${BRANDS[1]!.orderId}`, `https://gift.rozo.ai/claim-pk/${b.orderId}?code=ABCD`]) {
+    for (const url of ['https://evil.example/claim-pk/' + b.orderId, 'https://rozo.ai/claim-pk/' + b.orderId, 'https://other.rozo.ai/claim-pk/' + b.orderId, 'https://evilrozo.ai/claim-pk/' + b.orderId, `https://gift.rozo.ai/claim-pk/${BRANDS[1]!.orderId}`, `https://gift.rozo.ai/claim-pk/${b.orderId}?code=ABCD`]) {
       const out = await call('gift_order_status', { order_id: b.orderId }, fixed({ status: 200, json: { ...ready(b), next_action: { type: 'open_owner_claim_page', url } } }).fn);
       expect(out.raw).not.toContain(url);
       expect(out.summary).toContain('ready to claim on the Rozo gift page');

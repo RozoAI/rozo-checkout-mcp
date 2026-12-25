@@ -92,6 +92,16 @@ const without = ({ network_fee_note: _n, ...rest }: Record<string, unknown>) => 
 
 // ---- Tests ----
 
+/** A complete purchase schema: gift_quote reads the detail for a custom amount and refuses an incomplete one. */
+const schemaOf = (range: Record<string, string>, packages: string[] = [], origin?: unknown) => ({
+  type: 'object',
+  properties: {
+    product_id: { const: 'netflix-usa' }, package_id: { type: 'string', enum: packages },
+    face_amount: { type: 'string', 'x-minimum': range.min, 'x-maximum': range.max, 'x-step': range.step, ...(origin !== undefined ? { 'x-step-origin': origin } : {}) },
+    source: { type: 'object', properties: { chainId: { enum: ['8453'] } }, 'x-allowed-pairs': [{ chainId: '8453', tokenSymbol: 'USDC' }] },
+  },
+});
+
 describe('gift_quote', () => {
   it('payable: every field, for a package, a custom amount and a coin with an estimate', async () => {
     const sol = { chainId: '900', tokenSymbol: 'SOL' };
@@ -103,9 +113,10 @@ describe('gift_quote', () => {
       expect(calls).toHaveLength(1);
     }
     const custom = quoteBody({ package_id: null, amount_type: 'custom' });
+    const range = { min: '15', max: '250', step: '5', currency: 'USD' };
     const detail = {
       product_id: 'netflix-usa', brand: 'Netflix', category: 'gift_card', country: 'US', face_currency: 'USD', inventory_status: 'available', observed_at: null, purchase_status: 'buyable',
-      packages: [], range: { min: '15', max: '250', step: '5', currency: 'USD' }, purchase_schema: { type: 'object' },
+      packages: [], range, purchase_schema: schemaOf(range),
     };
     const { package_id: _p, ...rest } = QUOTE;
     const out = await call('gift_quote', { ...rest, face_amount: '30' }, api((m) => ({ status: 200, json: m === 'GET' ? detail : custom })).fn);
@@ -169,7 +180,7 @@ describe('gift_quote: custom amounts', () => {
     const detail = {
       product_id: 'netflix-usa', brand: 'Netflix', category: 'gift_card', country: 'US', face_currency: range.currency, inventory_status: 'available', observed_at: null, purchase_status: 'buyable',
       packages: packages.map((face) => ({ package_id: `netflix-usa<&>${face}`, face_amount: face })), range,
-      purchase_schema: { type: 'object', properties: { face_amount: { type: 'string', 'x-minimum': range.min, 'x-maximum': range.max, 'x-step': range.step, ...(origin !== undefined ? { 'x-step-origin': origin } : {}) } } },
+      purchase_schema: schemaOf(range, packages.map((face) => `netflix-usa<&>${face}`), origin),
     };
     const { fn, calls } = api((m) => ({ status: 200, json: m === 'GET' ? detail : quoteBody({ package_id: null, amount_type: 'custom', face: { amount: face_amount, currency: range.currency } }) }));
     const { package_id: _p, ...rest } = QUOTE;
@@ -225,10 +236,10 @@ describe('gift_quote: custom amounts', () => {
     }
   });
 
-  it('a range without a usable step is no range', async () => {
+  it('a range without a usable step is an incomplete product', async () => {
     for (const step of ['0', '0.00', '-1', 'x', '0.001']) {
       const out = await ask('25', { ...USD, step }, ['10']);
-      expect(out.payload.error.message).toMatch(/does not take a custom amount/);
+      expect(out.payload.error.code).toBe('PRODUCT_INCOMPLETE');
       expect(out.quoted).toBe(false);
     }
   });

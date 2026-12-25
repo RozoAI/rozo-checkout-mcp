@@ -188,135 +188,58 @@ Upstream endpoints (identical request shapes to the CLI, all keyless):
 
 Buyers can check regional availability of gift cards, for example Netflix or OpenAI/ChatGPT in the US, in [Rozo chat](https://rozo.ai/chat). The order determines the supported payment assets.
 
-Six optional tools expose the gift catalog and delegated purchases
-through the MPP Router gift purchase API, behind two Worker variables (`true` or `1` is on):
+Six optional tools use the MPP Router gift purchase API, behind two Worker variables (`true` or `1` is on):
 
-- `EXPOSE_GIFT_TOOLS` registers `gift_catalog_search` and `gift_product_detail`. Both only read the catalog and never
-  make a supplier invoice. Alone, no text names the other tools, and the user is sent to the Rozo website to buy.
+- `EXPOSE_GIFT_TOOLS` registers `gift_catalog_search` and `gift_product_detail`, which only read the catalog.
 - `EXPOSE_GIFT_ORDER_TOOLS` also registers `gift_quote`, `gift_create_order`, `gift_order_status` and
-  `gift_list_orders`. A payable quote reserves a real supplier invoice, so quotes belong to this group. It has no
-  effect unless `EXPOSE_GIFT_TOOLS` is on, and stays off until this group has passed its own review.
+  `gift_list_orders`. It has no effect unless `EXPOSE_GIFT_TOOLS` is on.
 
-Neither is set in `wrangler.toml`, so `tools/list` does not show these tools
-and the server instructions do not mention them. The Router API has its own switches and answers a plain
-404 while it is dark; the tools then return `GIFT_NOT_AVAILABLE`.
+Neither is set in `wrangler.toml`, so `tools/list` does not show these tools and the server instructions do not mention
+them. Turning them on is a manual, owner-approved deploy, with its own approval for the order tools.
 
 | Tool | Input | What it does |
 | --- | --- | --- |
-| `gift_catalog_search` | `{ query?, country?, limit?, cursor? }` | `GET /v1/catalog`: catalog products with `inventory_status` (`available`, `sold_out` or `unknown`: the stock at `observed_at`) and `purchase_status` (`buyable` or `browse_only`: whether the product is open for sale, not whether it is in stock). Most products are listed only with `country`. Pages of `limit` (1 to 100, default 50); pass `next_cursor` as `cursor` for the next one. Anonymous when the catalog is public. |
-| `gift_product_detail` | `{ product_id }` | `GET /v1/catalog/{product_id}`: packages as last read from the supplier, the custom amount `range` when there is one, and the purchase schema (accepted `package_id` values and payment sources). `product_id` is 1 to 128 of `a-z 0-9 _ -`. Anonymous when the catalog is public. |
-| `gift_quote` | `{ product_id, package_id or face_amount, chainId, tokenSymbol }` | `POST /v1/quotes`, exactly one of `package_id` and `face_amount`: `payable` (has a `quote_id` to order before `expires_at`) or `indicative` (estimate only, cannot be ordered). Pays nothing, but each payable quote reserves a real supplier invoice: one quote per confirmed user choice, never to browse prices. The Router has no quote request that reserves nothing. |
-| `gift_create_order` | `{ quote_id, product_id, total, chainId, tokenSymbol, idempotency_key }` | `POST /v1/orders` with `payment_method: "wallet"`, `delivery: { channel: "chat" }` and the `Idempotency-Key` header. Only after the user has seen and confirmed the payable quote. `idempotency_key` is required: one new UUID per purchase confirmation, reused unchanged on any retry. `product_id`, `total`, `chainId` and `tokenSymbol` repeat the quote the user confirmed; they are not sent, only compared with the order. A new order returns the payment instruction in `next_action.payment`, or `next_action.type` `wait` while it is being prepared (then see `gift_order_status`); the user pays it once from their own wallet. |
-| `gift_order_status` | `{ order_id, product_id?, total?, chainId?, tokenSymbol? }` | `GET /v1/orders/{order_id}`: the four separate stages `payment_status`, `payout`, `supplier_settlement`, `fulfillment_status`, and `next_action`. The payment instruction of an unpaid order needs the last four arguments, the values of the quote the user confirmed: they are not sent, only compared. |
-| `gift_list_orders` | none | `GET /v1/orders`: this buyer's orders, newest first (at most 20, no further pages), as last stored. Never with a payment instruction. |
+| `gift_catalog_search` | `{ query?, country?, limit?, cursor? }` | Lists catalog products. Most are listed only with `country`. |
+| `gift_product_detail` | `{ product_id }` | Packages, the custom amount range when there is one, and the purchase schema with the accepted payment sources. |
+| `gift_quote` | `{ product_id, package_id or face_amount, chainId, tokenSymbol }` | A quote for one package or custom amount. It pays nothing, but a payable quote reserves a real supplier invoice, so it is not for browsing prices. |
+| `gift_create_order` | `{ quote_id, product_id, total, chainId, tokenSymbol, idempotency_key }` | Creates the order after the user has confirmed the payable quote. A retry uses the same `quote_id` and `idempotency_key`. |
+| `gift_order_status` | `{ order_id, product_id?, total?, chainId?, tokenSymbol? }` | The state of one order. The payment instruction of an unpaid order needs the last four arguments, the values the user confirmed. |
+| `gift_list_orders` | none | This buyer's orders as last stored, without payment instructions. |
 
-- Results carry the documented Router fields as structured JSON (`structuredContent`, also as JSON text)
-  plus a one-line summary. Unknown fields, free-text notes and the Router's `message` are dropped. For `next_action.type == "pay"` the summary repeats only the server-returned
-  payment instruction; for `open_owner_claim_page` it gives the URL, when the Router sent a valid one for this order, and says only the original buyer can
-  claim there with their Passkey.
-- A search answer without `items` or with any incomplete item, or a product detail that cannot be read, is an
-  error (`OUTCOME_UNKNOWN`), never an empty or partial result. A detail that does not name the requested product is refused (`PRODUCT_MISMATCH`). A
-  `next_cursor` that is not ahead of the page asked for is not offered.
-- Availability is only what the Router says. A summary calls an item `buyable` only when it is `buyable` and
-  `available`, with the time of the check; `sold_out` is shown as not to be bought now and `unknown` as unknown.
-- `gift_product_detail` answers `PRODUCT_INCOMPLETE` when a readable detail has a purchase schema that does not name the product, exactly the
-  listed packages, the range (when there is one) and the payment sources. A complete detail that is `browse_only`, sold
-  out, of unknown stock, or without an amount or payment source to choose says so and does not lead to a purchase.
-- Custom amounts: `face_amount` is the card value in the card currency, a decimal string (never a number), for products whose detail has a `range`.
-  `gift_quote` reads the detail first and refuses an amount outside min and max or off the step without asking for a
-  quote, and names the nearest valid amounts (`nearest`). The step counts from `x-step-origin`, or from min without one (one that
-  cannot be read refuses the amount with `PRODUCT_INCOMPLETE`);
-  an amount equal to a package is fine. When the detail cannot be read, is for another product or has neither a usable
-  range nor a package of that amount, no quote is requested. The Router's `INPUT_REQUIRED` reason (`below_min`,
-  `above_max`, `off_grid`, `no_range`, `format`) is explained.
-- Payment gate: a payment instruction is returned, in the summary and in the structured result, only when the order
-  awaits payment (`awaiting_funds`, `pending`, no payout and no supplier settlement), `payment_detected` is not true, `pay_by` is more than two
-  minutes ahead (`window_closing`, see the guards below)
-  and every field is valid: amount as an exact decimal string, address and memo complete at any length, no unknown
-  field. Otherwise `next_action` is `{ type: "do_not_pay", reason }`. The Router's fees are listed and nothing is added
-  up here; the amount to send is only `next_action.payment.amount`. The checks run one after another and `reason` is the first
-  that fails.
-- Only a new order (201) and `gift_order_status` can hold a payment instruction. A list and a repeated
-  `gift_create_order` return the stored order, which may have been paid since. They never show it as unpaid or
-  expired (`payment_status` is then `not_refreshed`) nor as ready to claim (`fulfillment_status` is then
-  `not_refreshed`), and `next_action` is `{ type: "read_order_status" }`, except where the stored order already says to wait after
-  a payment, to contact support, not to pay, or that nothing is left to do. Read the order
-  with `gift_order_status` before paying or ordering again; a list alone never shows that a new order is safe.
-  A stored review or finished state is shown with the note that it may be out of date.
-- An order whose product, total, chain or token is not what the caller gave as confirmed shows `do_not_pay`
-  (`not_as_confirmed`), in `gift_create_order` and in `gift_order_status`. Without all four values `gift_order_status`
-  shows no instruction either (`confirmation_missing`, with their names in `pass`, when nothing else is against paying). An order that is created as `wait`
-  gets its instruction only this way. SOL has no price to compare with, so the user confirms that amount.
-- Two engineering guards of this server (constants in `src/gift.ts`, not Router rules):
-  - `PAY_MARGIN_MS`, 2 minutes: no payment instruction in the last two minutes before `pay_by` (`window_closing`). A
-    payment confirmed after `pay_by` is not applied automatically and needs manual review, and a transfer takes time to
-    confirm.
-  - `PAY_MAX_EXTRA_PERCENT` and `PAY_MAX_EXTRA_FLAT`, 10%, plus 10 but never more than the total itself: a stablecoin
-    amount must be between the order total and that limit, else `amount_unexpected`. Stablecoins are priced 1:1 and only
-    the network and bridge fee is added. The guard bounds an instruction to 2.1 times a total up to 10, and to 10% plus 10
-    above a larger one. It does not catch every wrong amount or misplaced decimal point: the user confirms the amount.
-- A list without `orders`, or with an entry without a valid `order_id`, is an error (`OUTCOME_UNKNOWN`), never "no orders".
-- Payment sources offered: USDC and USDT on Ethereum, BNB Chain, Polygon and Arbitrum; USDC on Base; USDC, USDT and SOL
-  on Solana. One table (`OFFERED` in `src/gift.ts`) serves both `gift_quote` and the payment gate and holds the one
-  accepted contract and the decimals per token. The product's `purchase_schema` says which are open.
-- An order opened elsewhere on another chain shows `do_not_pay` (`chain_not_offered_here`) in `gift_order_status`,
-  without payment details: the text says first not to pay again if a payment was already sent, then that an unpaid order
-  is paid on the page where it was created; a token or contract that matches no row gives `token_not_recognised`.
-- The payment address must be valid on its chain (EVM: `0x` and 40 hex digits, and a mixed-case one must have the right checksum; Solana: 32 bytes) and must not be a burn address or a
-  known token contract, else `bad_destination`; an address on the block list gives `blocked_destination`. Stated decimals
-  other than the token's give `decimals_mismatch`, an amount written with more decimals than the token has gives
-  `amount_precision` (also when the instruction states none). SOL is accepted only with the token address `native`.
-- A quote whose product, package or face amount, chain or token is not the requested one is `not_orderable`
-  (`quote_mismatch`), and so is one that does not repeat the product id or the chosen package id.
-- A quote answer that cannot be read or confirmed, or that has already expired, says that a supplier invoice may already be reserved and to ask for
-  the same quote at most once more.
-- A quote whose status is neither `payable` nor `indicative` is `OUTCOME_UNKNOWN`, whatever else it says (this is checked first); an indicative one never has a `quote_id`.
-- An amount (face, total, fees, estimate) is never cut or rounded: one that is not an exact decimal string is left out and reads `?` in the
-  summary. A payable quote with an
-  amount that is not exact, or with a missing, invalid or past `expires_at`, becomes `status: "not_orderable"`
-  without a `quote_id`.
-- Not covered: Stellar and TON. The payment instruction does not say whether its address belongs to one order or is
-  shared and needs a memo, so `gift_quote` refuses both until the Router marks it.
-- An order answer whose `order_id` is not the requested one is refused as a whole (`ORDER_MISMATCH`).
-- Not covered: Lightning. An invoice carries its own amount and expiry, which this server does not decode, so
-  `gift_quote` refuses it.
-- Not covered: ETH, BNB and POL. The Router names these coins by the zero address, which is never accepted here.
-- Not covered: TRON, Arc and Celo. This repo records no token contract for them to check an instruction against.
-- Not covered: ZEC. The Router offers it only on a beta request.
-- Every tool checks its arguments as sent, before they are parsed. An argument it does not take, or a credential (`gb_live_`, `ac_live_` or
-  `ac_test_` + 43 characters, `ak_` + at least 20) anywhere in a name or value, gets one fixed answer
-  (`GIFT_ARGUMENTS_REFUSED`) that repeats neither: nothing is sent, and a pasted credential has to be revoked.
-- No tool can claim or reveal a card code. Only documented fields are returned; as a second layer,
-  card material keys (`pin`, `card_code`, `claim_code`, `redemption_code`, `ack_token`, `secret`, `delivery`) are
-  removed at any depth and the same credential shapes are masked. Ids such as `steak_house_usa` are left as they are.
-- Buyer credential: a revocable delegation credential `gb_live_...`, created by the user in the
-  "Connect an agent" panel on the Rozo gift page while signed in with Rozo Wallet (Passkey). It cannot claim
-  cards: codes are claimable only on the owner's Passkey page. Set it on the connection, never in the chat or a tool argument:
+The tool answers are the source of truth for error codes, reasons and what to do next. In particular, follow the answer
+when an outcome is unknown: do not pay, and do not start another purchase.
 
-  ```bash
-  claude mcp add --transport http rozo-checkout 'https://mcp.rozo.ai/mcp?src=claude-code' \
-    --header "X-Rozo-Gift-Buyer-Token: gb_live_..."
-  ```
+**Buyer credential.** A revocable credential `gb_live_...`, created by the user in the "Connect an agent" panel on the
+Rozo gift page while signed in with Rozo Wallet (Passkey). Set it on the connection, never in the chat or a tool argument:
 
-  The delegation credential is the only buyer credential an MCP connection can hold, by design: the web
-  session token (EdDSA JWS) is minted by the Rozo backend for one request and expires within 60 seconds, so
-  it is never sent on (`GIFT_CREDENTIAL_MALFORMED` in `X-Rozo-Gift-Buyer-Token`; in `Authorization` it is not read as a
-  gift credential, so the tools behave as without one).
-  `Authorization: Bearer gb_live_...` also works; `ak_` (x402) and `ac_` (Agent Checkout) bearers keep going
-  to their own tools. An empty or malformed `X-Rozo-Gift-Buyer-Token` is refused (`GIFT_CREDENTIAL_MALFORMED`), never
-  replaced by the other header. The credential is forwarded only to `https://apiserver.mpprouter.dev` as
-  `Authorization: Bearer`, with redirects refused; it is never stored, logged or echoed. Without it the
-  catalog tools try anonymously and the buyer tools return `GIFT_CREDENTIAL_REQUIRED` with these steps.
-- Documented Router errors keep their `error` code and these fields, as far as they can be read and apply here: `UNAUTHENTICATED`, `NOT_FOUND`, `INPUT_REQUIRED`
-  (`fields`, `allowed`), `UNSUPPORTED_SOURCE` (`allowed`), `IDEMPOTENCY_CONFLICT`, `QUOTE_ALREADY_ORDERED`,
-  `REQUOTE_REQUIRED` (`reason`), `PURCHASE_PAUSED` (`reason`), `RATE_LIMITED` and
-  `DELEGATION_QUOTA_REACHED` (`retry_after` from a `Retry-After` in seconds, repeated in the message). Messages are
-  fixed texts of this server. A failure without a documented code, or with status 500 or above (except `PURCHASE_PAUSED`), is `OUTCOME_UNKNOWN`; a 429 without a code is `RATE_LIMITED`. After an order POST with an unknown outcome: do not pay, do
-  not quote again; retry with the same `quote_id` and `idempotency_key`, or check `gift_list_orders` and then
-  `gift_order_status`. A quote POST that
-  fails this way may have reserved an invoice, and the message says so. The server never retries a POST itself.
-- Enabling them is a manual deploy like any other (`npx wrangler deploy --var EXPOSE_GIFT_TOOLS:true`, owner
-  approved; `EXPOSE_GIFT_ORDER_TOOLS` needs its own approval); the deploy process is unchanged.
+```bash
+claude mcp add --transport http rozo-checkout 'https://mcp.rozo.ai/mcp?src=claude-code' \
+  --header "X-Rozo-Gift-Buyer-Token: gb_live_..."
+```
+
+`Authorization: Bearer gb_live_...` also works when that header is absent. The server sends the credential only to
+`https://apiserver.mpprouter.dev` and does not store or log it. The four order tools need it.
+
+**Payment coins.** USDC and USDT on Ethereum, BNB Chain, Polygon and Arbitrum; USDC on Base; USDC, USDT and SOL on
+Solana. The product's purchase schema says which of them are open for it.
+
+**Before a payment instruction is shown**, `gift_create_order` and `gift_order_status` check that:
+
+- the order still awaits payment and its payment window has more than two minutes left;
+- product, total, chain and token are the ones passed as confirmed by the user;
+- the token contract is the one recorded here for that coin, and the address is valid on its chain and not on the
+  block list;
+- a stablecoin amount is not below the order total, and not above it by more than 10% plus 10 (on a total below 10:
+  10% plus the total itself). An amount in SOL is not compared with the total.
+
+These checks do not catch every wrong amount, so the user confirms the exact amount before sending it. The user pays
+from their own wallet; this server cannot move funds.
+
+**Limits.** The Router limits quotes and orders; an answer that refuses for a limit says so.
+
+**Claiming.** No tool claims or shows a card code. The buyer claims the card on https://gift.rozo.ai with their Passkey.
+
+**Support.** See [Support](#support).
 
 ### Bridge (beta)
 

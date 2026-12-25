@@ -822,7 +822,7 @@ function nextActionView(o: any, nowMs: number, confirmed: Confirmed | null): Rec
     return { type: 'pay', payment: checked.payment, pay_by: na.pay_by };
   }
   if (na?.type === 'open_owner_claim_page') {
-    const url = typeof na.url === 'string' && /^https:\/\/(?:[a-z0-9-]+\.)*rozo\.ai\/claim-pk\/[0-9a-f-]{36}$/.test(na.url) && na.url.endsWith(`/${o.order_id}`) ? na.url : undefined;
+    const url = typeof na.url === 'string' && /^https:\/\/gift\.rozo\.ai\/claim-pk\/[0-9a-f-]{36}$/.test(na.url) && na.url.endsWith(`/${o.order_id}`) ? na.url : undefined;
     return { type: na.type, ...(url ? { url } : {}) };
   }
   return fields({ type: oneOf('claim_with_guest_session', 'wait', 'requote', 'contact_support', 'none'), poll_after_seconds: count })(na);
@@ -1097,10 +1097,11 @@ function stockText(i: any): string {
   return i.inventory_status === 'available' ? `in stock when last checked${at}` : i.inventory_status === 'sold_out' ? `sold out when last checked${at}` : 'stock unknown';
 }
 
-function catalogLine(i: any): string {
+/** orderable: false when a detail shows that nothing can be ordered now, so the line does not say "buyable". */
+function catalogLine(i: any, orderable = true): string {
   const status =
     i.purchase_status !== 'buyable' ? `browse_only, not purchasable now, ${stockText(i)}`
-    : i.inventory_status === 'available' ? `buyable, ${stockText(i)}`
+    : i.inventory_status === 'available' ? `${orderable ? 'buyable, ' : ''}${stockText(i)}`
     : i.inventory_status === 'sold_out' ? `${stockText(i)}, cannot be bought now`
     : `${stockText(i)}, not confirmed as available`;
   return `${s(i.brand)} (${s(i.product_id)}, ${s(i.country)}, ${s(i.face_currency)}, ${status})`;
@@ -1254,7 +1255,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
           ? ` More products: repeat this search with cursor "${j.next_cursor}".`
           : raw.next_cursor !== null && raw.next_cursor !== undefined ? ' More products exist: narrow the search.' : '';
         return items.length
-          ? `${items.length}${of} gift card product(s): ${items.map(catalogLine).join('; ')}. Use gift_product_detail for packages.${more}`
+          ? `${items.length}${of} gift card product(s): ${items.map((i: any) => catalogLine(i)).join('; ')}. Use gift_product_detail for packages.${more}`
           : `No gift card products ${cursor ? 'on this page' : 'match'}.`;
       });
     },
@@ -1282,12 +1283,12 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         return d;
       }, (j, raw) => {
         const pk: any[] = j.packages;
-        const custom = orderableRange(j, raw);
+        const custom = orderableRange(j, raw), blocked = notForSale(j, raw);
         const payableHere = j.purchase_schema.properties.source['x-allowed-pairs'].length > 0;
         return (
-          `${catalogLine(j)}. Packages: ${pk.map((p: any) => `${s(p?.package_id)} (face ${s(p?.face_amount)} ${s(j.face_currency)})`).join(', ') || 'none'}. ` +
+          `${catalogLine(j, blocked === null)}. Packages: ${pk.map((p: any) => `${s(p?.package_id)} (face ${s(p?.face_amount)} ${s(j.face_currency)})`).join(', ') || 'none'}. ` +
           (custom ? `Custom face_amount ${rangeText(custom)}. ` : j.range ? 'No custom face_amount can be ordered now. ' : '') +
-          (notForSale(j, raw) ??
+          (blocked ??
             (!orders ? BUY_ON_WEBSITE
             : payableHere ? 'Use purchase_schema for accepted payment sources, then gift_quote.'
             : 'None of its payment sources is offered through this connector; the user can buy on the Rozo website.'))
@@ -1332,7 +1333,8 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         const detail = await read(`/v1/catalog/${encodeURIComponent(id)}`, cred, (raw) => {
           badOrigin = originUnreadable(raw);
           const d = requestedProduct(raw, id);
-          if (d && new Set(d.packages.map((p: any) => p.package_id)).size !== d.packages.length) throw new ProductIncomplete();
+          // The same check as gift_product_detail: what it refuses to show is not quoted either.
+          if (d && !hasPurchaseDetails(raw, d)) throw new ProductIncomplete();
           return d;
         }, () => '');
         if (detail.isError) return detail;
