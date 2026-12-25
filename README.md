@@ -203,6 +203,9 @@ and the server instructions do not mention them. The Router API has its own swit
 - A quote or order amount (face, total, fees, estimate) is shown complete or not at all. A payable quote with an
   amount that is not exact, or with a missing, invalid or past `expires_at`, becomes `status: "not_orderable"`
   without a `quote_id`.
+- A Stellar or TON instruction without a memo shows `do_not_pay` (`memo_missing`): the address may be shared, and the
+  Router does not say when it belongs to one order only.
+- An order answer whose `order_id` is not the requested one is refused as a whole (`ORDER_MISMATCH`).
 - Not covered: Lightning. An invoice carries its own amount and expiry, which this server does not decode, so
   `gift_quote` refuses it and an order opened with it elsewhere shows `do_not_pay` (`lightning_not_shown_here`).
 - Every tool refuses unknown arguments. It also refuses a call whose arguments contain a credential (`gb_live_`, `ac_live_` or `ac_test_` + 43

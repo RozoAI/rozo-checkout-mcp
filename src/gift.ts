@@ -276,6 +276,10 @@ function errorMessage(code: string, info: Record<string, any>): string {
 const UNKNOWN_CREATE =
   'The outcome is UNKNOWN: the order may already exist. Retry gift_create_order with the SAME quote_id and the SAME idempotency_key ' +
   '(never a new key), or check gift_list_orders.';
+const ORDER_MISMATCH =
+  'The answer is not for the requested order, so nothing from it is shown and nothing may be paid. Do not order again: check gift_list_orders later, or contact Rozo support.';
+/** The Router answered with an order other than the requested one. */
+class OrderMismatch extends Error {}
 const UNKNOWN_READ = 'The gift purchase API could not be reached or gave an answer that could not be read. Check again later.';
 
 interface GiftResponse {
@@ -319,7 +323,8 @@ async function giftCall(
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: controller.signal,
-      redirect: 'error',
+      // workerd rejects redirect: 'error', which would fail every call; 'manual' returns the 3xx, refused below.
+      redirect: 'manual',
     });
     text = await res.text();
   } catch {
@@ -327,7 +332,6 @@ async function giftCall(
   } finally {
     clearTimeout(timer);
   }
-  // Defence in depth for fetch implementations that ignore redirect: 'error'.
   if (res.status >= 300 && res.status < 400) throw new GiftUnreachable('redirect refused');
   let json: any = null;
   try {
@@ -429,7 +433,7 @@ const amountOf: Shape = (v) => amountFields(v) ?? {};
 /** Every amount the user has to confirm is there and exact. Optional ones count only when the Router sent them. */
 const amountsComplete = (x: any): boolean =>
   ['face', 'total', 'service_fee'].every((k) => x[k]) &&
-  ['face', 'total', 'service_fee', 'network_fee', 'source_estimate'].every((k) => x[k] === undefined || (typeof x[k].amount === 'string' && typeof x[k].currency === 'string'));
+  ['face', 'supplier', 'total', 'service_fee', 'network_fee', 'source_estimate'].every((k) => x[k] === undefined || (typeof x[k].amount === 'string' && typeof x[k].currency === 'string'));
 const sourceOf = fields({ chainId: chain, tokenSymbol: symbol });
 /** A complete pair or nothing: half a pair would mislead. */
 const pairOf: Shape = (v) => {
@@ -476,7 +480,7 @@ const quoteFields = fields({
 function quoteView(raw: unknown, nowMs: number): Record<string, any> | undefined {
   const q = quoteFields(raw);
   if (!q || q.status !== 'payable') return q;
-  const complete = q.quote_id && q.source?.chainId && q.source.tokenSymbol && amountsComplete(q);
+  const complete = q.quote_id && q.source?.chainId && q.source.tokenSymbol && q.supplier && amountsComplete(q);
   const expires = typeof q.expires_at === 'string' ? Date.parse(q.expires_at) : NaN;
   const reason = !complete ? 'amount_not_exact' : Number.isNaN(expires) ? 'expires_at_invalid' : expires <= nowMs ? 'expired' : null;
   return reason ? { ...q, status: 'not_orderable', reason, quote_id: null } : q;
@@ -538,6 +542,15 @@ function paymentOf(na: any): Record<string, unknown> | null {
   return { ...p };
 }
 
+/**
+ * Chains whose deposit address can be shared, so that only a memo (Stellar) or
+ * comment (TON) tells the payment apart. The Router also gives some orders
+ * their own address and then sends no memo, but its instruction does not say
+ * which case it is, so one without a memo is not shown.
+ */
+const MEMO_CHAINS: ReadonlySet<string> = new Set(['1500', '1600']);
+const memoMissing = (p: any): boolean => MEMO_CHAINS.has(String(p?.chainId)) && (p.memo === undefined || p.memo === null || p.memo === '');
+
 /** Why an order must not be paid now, or null when it is in the Router's awaiting-payment state. */
 function notPayable(o: any): string | null {
   if (o.payment_detected !== undefined && o.payment_detected !== false) return 'payment_detected';
@@ -559,7 +572,7 @@ function notPayable(o: any): string | null {
 function nextActionView(o: any, nowMs: number): Record<string, unknown> | undefined {
   const na = o.next_action;
   if (na?.type === 'pay') {
-    const reason = notPayable(o) ?? (time(na.pay_by) !== undefined && Date.parse(na.pay_by) <= nowMs ? 'expired' : paysLightning(na.payment) ? 'lightning_not_shown_here' : null);
+    const reason = notPayable(o) ?? (time(na.pay_by) !== undefined && Date.parse(na.pay_by) <= nowMs ? 'expired' : paysLightning(na.payment) ? 'lightning_not_shown_here' : memoMissing(na.payment) ? 'memo_missing' : null);
     const payment = reason || !amountsComplete(orderFields(o)) ? null : paymentOf(na);
     return payment ? { type: 'pay', payment, pay_by: na.pay_by } : { type: 'do_not_pay', reason: reason ?? 'instruction_invalid' };
   }
@@ -575,6 +588,12 @@ function orderView(raw: unknown, nowMs: number): Record<string, any> | undefined
   if (!out) return undefined;
   const next = nextActionView(raw, nowMs);
   return next ? { ...out, next_action: next } : out;
+}
+/** One order fetched by its id: an answer for any other order, or without an id, is refused as a whole. */
+function requestedOrder(raw: unknown, id: string, nowMs: number): Record<string, any> | undefined {
+  const o = orderView(raw, nowMs);
+  if (o && o.order_id?.toLowerCase() !== id.toLowerCase()) throw new OrderMismatch();
+  return o;
 }
 const ordersView = (raw: unknown, nowMs: number) => fields({ orders: list((o) => orderView(o, nowMs)) })(raw);
 
@@ -604,6 +623,8 @@ const DO_NOT_PAY: Record<string, string> = {
   expired: `Next: do NOT pay. The payment window of this order has passed. If nothing was sent, get a new quote with gift_quote; if a payment was sent, contact Rozo support (${SUPPORT.email}) with the order_id.`,
   lightning_not_shown_here:
     'Next: do NOT pay from here. This order is paid over Lightning, which this connector does not show. The user can pay it on the page where they created the order; check gift_order_status afterwards.',
+  memo_missing:
+    `Next: do NOT pay. Payments on this network can need a memo or comment, and the instruction came without one, so a payment might not be credited. The user can check this order on the Rozo gift page, or contact Rozo support (${SUPPORT.email}) with the order_id.`,
   not_awaiting_payment: `Next: do NOT pay. This order is not waiting for a payment. Check gift_order_status again; ${ASK_SUPPORT}`,
   instruction_invalid: `Next: do NOT pay. The payment instruction is incomplete or cannot be shown exactly here. Check gift_order_status again; ${ASK_SUPPORT}`,
 };
@@ -729,8 +750,8 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       const payload = view(res.json);
       if (!payload) return fail('OUTCOME_UNKNOWN', UNKNOWN_READ, { httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
       return result(summarize(payload, res.json), payload);
-    } catch {
-      return fromThrown('read');
+    } catch (e) {
+      return e instanceof OrderMismatch ? fail('ORDER_MISMATCH', ORDER_MISMATCH) : fromThrown('read');
     }
   }
 
@@ -893,6 +914,8 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
           'idempotency-key': idempotency_key,
         });
         if (res.status < 200 || res.status >= 300) return fromResponse('create', res, keyInfo);
+        // The documented order has no quote_id. If the Router sends one, it has to be the one ordered here.
+        if (res.json && typeof res.json === 'object' && Object.hasOwn(res.json, 'quote_id') && res.json.quote_id !== qid) return fail('ORDER_MISMATCH', ORDER_MISMATCH, keyInfo);
         const payload = orderView(res.json, now());
         if (!payload?.order_id) return fail('OUTCOME_UNKNOWN', UNKNOWN_CREATE, { ...keyInfo, httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
         const replay = res.status === 200 ? ' (existing order for this quote; not a new purchase)' : '';
@@ -918,7 +941,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (typeof cred !== 'string') return cred;
       const id = order_id.trim();
       if (!UUID_RE.test(id)) return fail('BAD_VALUE', 'order_id must be a UUID.');
-      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, (raw) => orderView(raw, now()), summarizeOrder);
+      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, (raw) => requestedOrder(raw, id, now()), summarizeOrder);
     },
   );
 

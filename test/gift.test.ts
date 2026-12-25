@@ -312,7 +312,7 @@ describe('credential handling', () => {
       for (const c of calls) {
         expect(c.headers.authorization).toBe(`Bearer ${GB}`);
         expect(c.url.startsWith(`${GIFT_ORIGIN}/v1/`)).toBe(true);
-        expect(c.redirect).toBe('error');
+        expect(c.redirect).toBe('manual'); // workerd throws on 'error'
         expect(JSON.stringify(c.body ?? {})).not.toContain('gb_');
         expect(c.url).not.toContain('gb_');
       }
@@ -887,6 +887,59 @@ describe('summaries never lead to a wrong payment', () => {
     await refuse(payOrder(p), 'instruction_invalid', /incomplete or cannot be shown exactly/);
   });
 
+  it('a Stellar or TON instruction without a memo is not shown', async () => {
+    for (const p of [{ chainId: '1500' }, { chainId: '1500', tokenSymbol: 'XLM', tokenAddress: '' }, { chainId: '1600', tokenSymbol: 'USDT' }]) {
+      for (const memo of [undefined, null, '']) {
+        await refuse(payOrder({ ...p, memo }), 'memo_missing', /came without one, so a payment might not be credited/);
+      }
+      await refuse(payOrder({ ...p, memo: 12345678 }), 'instruction_invalid', /incomplete/);
+      const shown = await status(payOrder({ ...p, memo: '12345678' }));
+      expect(shown.payload.next_action).toMatchObject({ type: 'pay', payment: { memo: '12345678' } });
+      expect(shown.summary).toContain(' with memo 12345678 by ');
+    }
+    // Other chains have an address per order and carry no memo.
+    expect((await status(unpaid(b))).payload.next_action.type).toBe('pay');
+  });
+
+  it('a redirect is refused and never followed', async () => {
+    for (const code of [301, 302, 303, 307, 308]) {
+      for (const [name, args] of [['gift_order_status', { order_id: b.orderId }], ['gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }]] as const) {
+        const { fn, calls } = fixed({ status: code, json: unpaid(b), headers: { location: 'https://example.com/' } });
+        const out = await call(name, args, fn);
+        expect(out.payload.error.code).toBe('OUTCOME_UNKNOWN');
+        expect(out.raw).not.toMatch(/pay exactly|receiverAddress|example\.com/);
+        expect(calls).toHaveLength(1);
+      }
+    }
+  });
+
+  it('an answer for another order is refused as a whole', async () => {
+    const other = BRANDS[1]!;
+    for (const order of [unpaid(other), ready(other), { ...unpaid(b), order_id: undefined }, { ...unpaid(b), order_id: null }, { ...unpaid(b), order_id: 'x' }, {}]) {
+      const out = await status(order);
+      expect(out.isError).toBe(true);
+      expect(out.payload.error.code).toBe('ORDER_MISMATCH');
+      expect(out.raw).not.toMatch(/pay exactly|receiverAddress|0xcdcd|next_action|claim-pk|Netflix|Steam/);
+      expect(out.raw).not.toContain(other.orderId);
+    }
+    // Ids compare without letter case.
+    expect((await call('gift_order_status', { order_id: b.orderId.toUpperCase() }, fixed({ status: 200, json: unpaid(b) }).fn)).isError).toBe(false);
+    const create = (extra: Record<string, unknown>, code: number) =>
+      call('gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }, fixed({ status: code, json: { ...unpaid(b), ...extra } }).fn);
+    for (const code of [200, 201]) {
+      const wrong = await create({ quote_id: other.quoteId }, code);
+      expect(wrong.payload).toMatchObject({ error: { code: 'ORDER_MISMATCH' }, idempotency_key: 'key-00000001' });
+      expect(wrong.raw).not.toMatch(/pay exactly|receiverAddress|0xcdcd/);
+      expect((await create({ quote_id: b.quoteId }, code)).payload).toEqual(unpaid(b));
+      expect((await create({ order_id: undefined }, code)).payload.error.code).toBe('OUTCOME_UNKNOWN');
+    }
+  });
+
+  it('a payable quote without a supplier amount is not orderable', async () => {
+    const out = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' }, fixed({ status: 200, json: { ...quote(b), supplier: undefined } }).fn);
+    expect(out.payload).toMatchObject({ status: 'not_orderable', reason: 'amount_not_exact', quote_id: null });
+  });
+
   it('a Lightning order opened elsewhere shows no invoice, on create, status and list', async () => {
     const ln = { chainId: 'lightning', tokenSymbol: 'BTC', tokenAddress: '', amount: '0.00031', receiverAddress: INVOICE };
     // Also when only the chain or only the destination says Lightning.
@@ -1265,7 +1318,7 @@ describe('an amount is shown complete or not at all', () => {
   });
 
   const BAD = [long(31, 18), long(30, 19), 30.5, null, undefined, '1e3', ''].map(usdc).concat(['30.5', null, { amount: '1', currency: 'US DC' }] as any[]);
-  it.each(['face', 'total', 'service_fee', 'network_fee', 'source_estimate'])('a quote whose %s is not exact cannot be confirmed or ordered', async (field) => {
+  it.each(['face', 'supplier', 'total', 'service_fee', 'network_fee', 'source_estimate'])('a quote whose %s is not exact cannot be confirmed or ordered', async (field) => {
     for (const bad of BAD) {
       const out = await askQuote({ [field]: bad });
       expect(out.payload).toMatchObject({ status: 'not_orderable', reason: 'amount_not_exact', quote_id: null });
