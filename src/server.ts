@@ -11,6 +11,56 @@ import type { ClientForward } from './client-ip';
 import { SERVER_NAME, VERSION } from './version';
 import { ORDER_CAP_USD, capCreditsText, capInvoiceText } from './coins';
 
+/**
+ * What a tool can do, for GET /version:
+ *   read                  looks something up
+ *   quote                 prices something
+ *   create_order          a write: creates or advances an order, opens an invoice, or spends a balance
+ *   payment_instructions  the answer can carry what to pay, or what to sign
+ */
+export type Capability = 'read' | 'quote' | 'create_order' | 'payment_instructions';
+
+/** Every tool registered below, the hidden ones included. test/version.test.ts fails for a tool without a row. */
+export const TOOL_CAPABILITIES: Readonly<Record<string, readonly Capability[]>> = {
+  // registerTools
+  supported_coins: ['read'],
+  quote_invoice: ['quote'],
+  create_deposit_order: ['create_order', 'payment_instructions'],
+  payment_status: ['read'],
+  payment_options: ['read'],
+  list_crypto_merchants: ['read'],
+  find_crypto_merchant: ['read'],
+  // registerX402Tools
+  x402_topup: ['create_order', 'payment_instructions'],
+  x402_sign: ['create_order', 'payment_instructions'],
+  // registerAgentCheckoutTools
+  agent_checkout_request_payment: ['create_order'],
+  agent_checkout_request_status: ['read'],
+  // registerGiftTools
+  gift_catalog_search: ['read'],
+  gift_product_detail: ['read'],
+  // A payable quote opens a supplier invoice.
+  gift_quote: ['quote', 'create_order'],
+  gift_create_order: ['create_order', 'payment_instructions'],
+  gift_order_status: ['read', 'payment_instructions'],
+  // Stored orders: never with an instruction, see storedOrderView.
+  gift_list_orders: ['read'],
+  // registerUpiTools
+  upi_create_checkout: ['create_order', 'payment_instructions'],
+  // registerBridgeTools
+  bridge_supported: ['read'],
+  bridge_quote: ['quote'],
+  bridge_create_order: ['create_order', 'payment_instructions'],
+  bridge_status: ['read'],
+  // registerFundingTools
+  funding_capabilities: ['read'],
+  stellar_wallet_quote: ['quote'],
+  stellar_wallet_create_order: ['create_order', 'payment_instructions'],
+  stellar_wallet_order_status: ['read', 'payment_instructions'],
+  stellar_wallet_get_signing_request: ['create_order', 'payment_instructions'],
+  stellar_wallet_submit_signed: ['create_order'],
+};
+
 export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () => number; agentKey?: AgentKey; forward?: ClientForward; x402?: boolean; agentCheckout?: boolean; acCredential?: AcCredential; gift?: boolean; giftOrders?: boolean; giftCredential?: GiftCredential; bridge?: boolean; bridgeMaxOrderUsd?: unknown }): McpServer {
   const x402 = opts.x402 === true;
   const agentCheckout = opts.agentCheckout === true;
