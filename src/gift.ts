@@ -465,14 +465,15 @@ function notPayable(o: any): string | null {
 
 /**
  * next_action as shown to the agent. The only place a payment instruction can
- * pass: the order awaits payment, none was detected, and every field is valid.
+ * pass: the order awaits payment, none was detected, pay_by is still ahead of
+ * nowMs, and every field is valid.
  * Otherwise a `pay` action becomes { type: "do_not_pay", reason } with no
  * payable field, in the structured result as well as in the summary.
  */
-function nextActionView(o: any): Record<string, unknown> | undefined {
+function nextActionView(o: any, nowMs: number): Record<string, unknown> | undefined {
   const na = o.next_action;
   if (na?.type === 'pay') {
-    const reason = notPayable(o);
+    const reason = notPayable(o) ?? (time(na.pay_by) !== undefined && Date.parse(na.pay_by) <= nowMs ? 'expired' : null);
     const payment = reason ? null : paymentOf(na);
     return payment ? { type: 'pay', payment, pay_by: na.pay_by } : { type: 'do_not_pay', reason: reason ?? 'instruction_invalid' };
   }
@@ -483,13 +484,13 @@ function nextActionView(o: any): Record<string, unknown> | undefined {
   return fields({ type: oneOf('claim_with_guest_session', 'wait', 'requote', 'contact_support', 'none'), poll_after_seconds: count })(na);
 }
 
-function orderView(raw: unknown): Record<string, any> | undefined {
+function orderView(raw: unknown, nowMs: number): Record<string, any> | undefined {
   const out = orderFields(raw);
   if (!out) return undefined;
-  const next = nextActionView(raw);
+  const next = nextActionView(raw, nowMs);
   return next ? { ...out, next_action: next } : out;
 }
-const ordersView = fields({ orders: list(orderView) });
+const ordersView = (raw: unknown, nowMs: number) => fields({ orders: list((o) => orderView(o, nowMs)) })(raw);
 
 /** One-paragraph summary of an order, from orderView output only (never from a raw Router order). */
 function summarizeOrder(o: any): string {
@@ -514,7 +515,7 @@ const DO_NOT_PAY: Record<string, string> = {
   payment_detected: PAYMENT_SEEN,
   payment_received: 'Next: do NOT pay. A payment for this order was already received; check again later with gift_order_status.',
   under_review: `Next: do NOT pay. This order needs manual review; contact Rozo support (${SUPPORT.email}) with the order_id.`,
-  expired: `Next: do NOT pay. This order has expired. If nothing was sent, get a new quote with gift_quote; if a payment was sent, contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  expired: `Next: do NOT pay. The payment window of this order has passed. If nothing was sent, get a new quote with gift_quote; if a payment was sent, contact Rozo support (${SUPPORT.email}) with the order_id.`,
   not_awaiting_payment: `Next: do NOT pay. This order is not waiting for a payment. Check gift_order_status again; ${ASK_SUPPORT}`,
   instruction_invalid: `Next: do NOT pay. The payment instruction is incomplete or cannot be shown exactly here. Check gift_order_status again; ${ASK_SUPPORT}`,
 };
@@ -596,9 +597,11 @@ function catalogLine(i: any): string {
 export interface GiftContext {
   fetchFn: FetchLike;
   credential: GiftCredential;
+  now?: () => number;
 }
 
 export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
+  const now = ctx.now ?? (() => Date.now());
   const optionalCred = (): { cred: string | null } | ToolResult => {
     if (ctx.credential.state === 'malformed') return fail('GIFT_CREDENTIAL_MALFORMED', MALFORMED);
     return { cred: ctx.credential.state === 'ok' ? ctx.credential.value : null };
@@ -730,10 +733,12 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (typeof cred !== 'string') return cred;
       const id = product_id.trim();
       if (!PRODUCT_RE.test(id)) return fail('BAD_VALUE', PRODUCT_ID_HELP);
-      const pkg = (package_id ?? '').trim();
-      const face = face_amount ?? '';
-      if (!pkg === !face) return fail('BAD_VALUE', INPUT_REASONS.send_exactly_one!);
-      if (face) {
+      // Exactly one by presence; an empty string counts as sent and is then an invalid value.
+      if ((package_id === undefined) === (face_amount === undefined)) return fail('BAD_VALUE', INPUT_REASONS.send_exactly_one!);
+      const pkg = package_id?.trim();
+      if (pkg === '') return fail('BAD_VALUE', 'package_id must not be empty; use a package_id from gift_product_detail.');
+      const face = face_amount;
+      if (face !== undefined) {
         if (!hundredths(face)) return fail('BAD_VALUE', INPUT_REASONS.format!);
         // Check the range first, so an impossible amount never reaches the quote endpoint.
         const detail = await giftCall(ctx.fetchFn, 'GET', `/v1/catalog/${encodeURIComponent(id)}`, cred).catch(() => null);
@@ -741,7 +746,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         const refused = detail?.status === 200 ? outsideRange(face, detailView(detail.json)) : null;
         if (refused) return refused;
       }
-      const body = { product_id: id, ...(face ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId).trim(), tokenSymbol: tokenSymbol.trim() } };
+      const body = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId).trim(), tokenSymbol: tokenSymbol.trim() } };
       return read('/v1/quotes', cred, quoteView, summarizeQuote, 'POST', body);
     },
   );
@@ -783,7 +788,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
           'idempotency-key': idempotency_key,
         });
         if (res.status < 200 || res.status >= 300) return fromResponse('create', res, keyInfo);
-        const payload = orderView(res.json);
+        const payload = orderView(res.json, now());
         if (!payload?.order_id) return fail('OUTCOME_UNKNOWN', UNKNOWN_CREATE, { ...keyInfo, httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
         const replay = res.status === 200 ? ' (existing order for this quote; not a new purchase)' : '';
         return result(summarizeOrder(payload) + replay, payload);
@@ -808,7 +813,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (typeof cred !== 'string') return cred;
       const id = order_id.trim();
       if (!UUID_RE.test(id)) return fail('BAD_VALUE', 'order_id must be a UUID.');
-      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, orderView, summarizeOrder);
+      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, (raw) => orderView(raw, now()), summarizeOrder);
     },
   );
 
@@ -823,7 +828,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     async () => {
       const cred = requiredCred();
       if (typeof cred !== 'string') return cred;
-      return read('/v1/orders', cred, ordersView, (j) => {
+      return read('/v1/orders', cred, (raw) => ordersView(raw, now()), (j) => {
         const orders = Array.isArray(j.orders) ? j.orders : [];
         return orders.length ? `${orders.length} order(s). ${orders.map((o: any) => summarizeOrder(o)).join(' | ')}` : 'No gift card orders yet.';
       });

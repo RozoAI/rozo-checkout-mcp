@@ -43,7 +43,7 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
   registerTools(server, { api: makeApi(opts.fetchFn), src: opts.src, now: opts.now, fetchFn: opts.fetchFn });
   if (x402) registerX402Tools(server, { fetchFn: opts.fetchFn, connectionKey: opts.agentKey ?? null });
   if (agentCheckout) registerAgentCheckoutTools(server, { fetchFn: opts.fetchFn, credential: opts.acCredential ?? { state: 'missing' } });
-  if (gift) registerGiftTools(server, { fetchFn: opts.fetchFn, credential: opts.giftCredential ?? { state: 'missing' } });
+  if (gift) registerGiftTools(server, { fetchFn: opts.fetchFn, credential: opts.giftCredential ?? { state: 'missing' }, now: opts.now });
   registerUpiTools(server, { fetchFn: opts.fetchFn, src: opts.src, now: opts.now });
   if (bridge) registerBridgeTools(server, { fetchFn: opts.fetchFn, now: opts.now, forward: opts.forward ?? null });
   registerFundingTools(server,{ fetchFn: opts.fetchFn, now: opts.now, forward: opts.forward ?? null });

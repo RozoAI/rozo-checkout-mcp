@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleMcp, type Env } from '../src/index';
 import { GIFT_ORIGIN, giftCredentialFromRequest, maskCredentials, result, scrub } from '../src/gift';
 import { X402_BASE } from '../src/x402';
@@ -13,6 +13,11 @@ const HDR = { 'x-rozo-gift-buyer-token': GB };
 const GIFT_TOOLS = ['gift_catalog_search', 'gift_create_order', 'gift_list_orders', 'gift_order_status', 'gift_product_detail', 'gift_quote'];
 
 // ---- Fixtures: captured Router responses (rtr examples / OpenAPI examples) ----
+
+/** Fixed clock: inside the payment window of the fixtures (pay_by 10:50). Date only, so timeouts still run. */
+const NOW = Date.parse('2026-12-08T10:05:00.000Z');
+beforeEach(() => void vi.useFakeTimers({ now: NOW, toFake: ['Date'] }));
+afterEach(() => void vi.useRealTimers());
 
 const catalogItem = (product_id: string, brand: string) => ({
   product_id, brand, category: 'gift_card', country: 'US', face_currency: 'USD', inventory_status: 'available', observed_at: '2026-12-08T10:00:00.000Z', purchase_status: 'buyable',
@@ -730,11 +735,14 @@ describe('current purchase API: ids, custom amounts, quota errors, descriptions'
   it('needs exactly one of package_id and face_amount, and a plain amount', async () => {
     const { fn, calls } = router();
     const { face_amount: _omit, ...none } = ARGS;
-    for (const args of [none, { ...ARGS, package_id: 'openai-usa<&>20' }, { ...none, package_id: ' ' }]) {
+    for (const args of [none, { ...ARGS, package_id: 'openai-usa<&>20' }, { ...none, package_id: 'openai-usa<&>20', face_amount: '' }, { ...ARGS, package_id: '' }]) {
       const out = await call('gift_quote', args, fn);
       expect(out.payload.error).toEqual({ code: 'BAD_VALUE', message: 'Send exactly one of package_id and face_amount.' });
     }
-    for (const face_amount of ['0', '0.00', '-5', '1e3', '25.001', '25.000000000000001', '$25', '025', ' 25', '25.', '.5']) {
+    for (const package_id of ['', ' ']) {
+      expect((await call('gift_quote', { ...none, package_id }, fn)).payload.error).toEqual({ code: 'BAD_VALUE', message: expect.stringMatching(/package_id must not be empty/) });
+    }
+    for (const face_amount of ['', '0', '0.00', '-5', '1e3', '25.001', '25.000000000000001', '$25', '025', ' 25', '25.', '.5']) {
       expect((await call('gift_quote', { ...ARGS, face_amount }, fn)).payload.error.message).toMatch(/plain positive decimal/);
     }
     for (const face_amount of [25, 0, 25.000000000000001]) {
@@ -862,7 +870,7 @@ describe('summaries never lead to a wrong payment', () => {
     [{ paid: { amount: '1', currency: 'USDC' } }, 'payment_received', /already received/],
     [{ payment_status: 'review_required', fulfillment_status: 'review_required' }, 'under_review', /manual review/],
     [{ fulfillment_status: 'review_required' }, 'under_review', /manual review/],
-    [{ payment_status: 'expired' }, 'expired', /has expired/],
+    [{ payment_status: 'expired' }, 'expired', /payment window of this order has passed/],
     [{ payment_detected: true }, 'payment_detected', /funds were already seen/],
     [{ payment_detected: 'yes' }, 'payment_detected', /funds were already seen/],
     ...['processing', 'ready_to_claim', 'completed'].map((f) => [{ fulfillment_status: f }, 'not_awaiting_payment', /not waiting for a payment/]),
@@ -893,6 +901,34 @@ describe('summaries never lead to a wrong payment', () => {
     for (const next_action of [{ type: 'pay' }, { type: 'pay', payment: [] }, { ...unpaid(b).next_action, pay_by: undefined }, { ...unpaid(b).next_action, pay_by: 'soon' }, { ...unpaid(b).next_action, pay_by: '2026-13-45T10:50:00.000Z' }]) {
       await refuse({ ...unpaid(b), next_action }, 'instruction_invalid', /incomplete/);
     }
+  });
+
+  it('pay_by: payable just before, never at or after it, on create, status and list', async () => {
+    const payBy = Date.parse('2026-12-08T10:50:00.000Z');
+    vi.setSystemTime(payBy - 1);
+    const outs = [
+      await status(unpaid(b)),
+      await call('gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }, fixed({ status: 201, json: unpaid(b) }).fn),
+    ];
+    for (const out of outs) {
+      expect(out.summary).toContain('pay exactly');
+      expect(out.payload).toEqual(unpaid(b));
+    }
+    const listed = await call('gift_list_orders', {}, fixed({ status: 200, json: { orders: [unpaid(b), unpaid(b)] } }).fn);
+    expect(listed.payload).toEqual({ orders: [unpaid(b), unpaid(b)] });
+    for (const at of [payBy, payBy + 1]) {
+      vi.setSystemTime(at);
+      await refuse(unpaid(b), 'expired', /payment window of this order has passed.*get a new quote/);
+    }
+  });
+
+  it('the window is checked when the answer arrives, not when the call starts', async () => {
+    const { fn } = mockFetch(() => {
+      vi.setSystemTime(Date.parse('2026-12-08T10:50:00.000Z'));
+      return { status: 200, json: unpaid(b) };
+    });
+    const out = await call('gift_order_status', { order_id: b.orderId }, fn);
+    expect(out.payload.next_action).toEqual({ type: 'do_not_pay', reason: 'expired' });
   });
 
   it('shows the memo "0" and a long decimal amount verbatim', async () => {

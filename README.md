@@ -196,7 +196,7 @@ and the server instructions do not mention them. The Router API has its own swit
   (an amount equal to a package is fine). When the detail or its range is not available the Router decides, and
   its `INPUT_REQUIRED` reason (`below_min`, `above_max`, `off_grid`, `no_range`, `format`) is explained.
 - Payment gate: a payment instruction is returned, in the summary and in the structured result, only when the order
-  awaits payment (`awaiting_funds`, `pending`, no payout and no supplier settlement), `payment_detected` is not true
+  awaits payment (`awaiting_funds`, `pending`, no payout and no supplier settlement), `payment_detected` is not true, `pay_by` is still ahead
   and every field is valid: amount as an exact decimal string, address and memo complete at any length, no unknown
   field. Otherwise `next_action` is `{ type: "do_not_pay", reason }`. The Router's fees are listed and nothing is added
   up here; the amount to send is only `next_action.payment.amount`.
