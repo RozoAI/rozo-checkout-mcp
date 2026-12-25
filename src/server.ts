@@ -4,7 +4,7 @@ import { registerTools } from './tools';
 import { registerX402Tools, type AgentKey } from './x402';
 import { registerFundingTools } from './funding';
 import { registerAgentCheckoutTools, type AcCredential } from './agent-checkout';
-import { GIFT_CONNECT_HELP, registerGiftTools, type GiftCredential } from './gift';
+import { GIFT_CONNECT_HELP, giftOrderTerms, registerGiftTools, type GiftCredential } from './gift';
 import { registerUpiTools } from './upi';
 import { bridgeTerms, registerBridgeTools } from './bridge';
 import type { ClientForward } from './client-ip';
@@ -82,7 +82,7 @@ export function buildServer(opts: { fetchFn: FetchLike; src: string; now?: () =>
           : '') +
         (gift
           ? (opts.giftOrders === true
-            ? 'Gift cards (beta): gift_catalog_search -> gift_product_detail (browse amounts here) -> the user chooses -> gift_quote once per confirmed choice (each payable quote reserves a real supplier invoice; never quote speculatively) -> show the payable quote and get the user\'s explicit confirmation -> gift_create_order (one new idempotency_key per confirmation, reused on retries) -> the user pays next_action.payment once -> gift_order_status. Card codes are claimed only by the original buyer on the claim page with their Passkey; no tool reveals them. '
+            ? 'Gift cards (beta): gift_catalog_search -> gift_product_detail (browse amounts here) -> the user chooses -> gift_quote once per confirmed choice (each payable quote reserves a real supplier invoice; never quote speculatively) -> show the payable quote and get the user\'s explicit confirmation -> gift_create_order (one new idempotency_key per confirmation, reused on retries) -> the user pays next_action.payment once -> gift_order_status. Card codes are claimed only by the original buyer on the claim page with their Passkey; no tool reveals them. ' + giftOrderTerms(bridge)
             : 'Gift cards (beta, read only): gift_catalog_search -> gift_product_detail (packages and amounts). Buying is not available through this connector; to buy, the user continues on the Rozo website. ') +
             GIFT_CONNECT_HELP
           : '') +

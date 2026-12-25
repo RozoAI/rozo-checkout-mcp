@@ -48,6 +48,11 @@ const SCHEMAS_0_8_0: Record<string, string> = {
   bridge_status: '85123cf94758a64180f9f433f4782a1a59f746e7d62789313838aaed6cd7cc8a',
 };
 const CATALOG_TOOLS = ['gift_catalog_search', 'gift_product_detail'];
+/** The same digests of the catalog tools, on since 0.9.0. */
+const SCHEMAS_0_9_0: Record<string, string> = {
+  gift_catalog_search: '8a23c438ee05058c8acc1d3ab6288aa575af769c1152bbdbcbde91f9258e9dfb',
+  gift_product_detail: 'ba69ad77f65ced49b498bfaa3dd1652e11c526f3fa646826c39507d58959686a',
+};
 const ORDER_TOOLS = ['gift_quote', 'gift_create_order', 'gift_order_status', 'gift_list_orders'];
 
 const TOKEN = `gb_live_${'a'.repeat(43)}`;
@@ -74,38 +79,63 @@ const version = async (env: Env) => (await (await worker.fetch(new Request('http
 afterEach(() => vi.unstubAllGlobals());
 
 describe('the committed configuration', () => {
-  it('sets the bridge flag with its limit and the gift catalog flag, and nothing else', () => {
-    expect(COMMITTED).toEqual({ EXPOSE_BRIDGE_TOOLS: 'true', BRIDGE_MAX_ORDER_USD: '10000', EXPOSE_GIFT_TOOLS: 'true' });
+  it('sets the bridge flag with its limit and the two gift card flags, and nothing else', () => {
+    expect(COMMITTED).toEqual({ EXPOSE_BRIDGE_TOOLS: 'true', BRIDGE_MAX_ORDER_USD: '10000', EXPOSE_GIFT_TOOLS: 'true', EXPOSE_GIFT_ORDER_TOOLS: 'true' });
   });
 
-  it('shows the 18 tools of 0.8.0 with unchanged input schemas, plus the two gift catalog tools', async () => {
-    const schemas = { ...SCHEMAS_0_7_0, ...SCHEMAS_0_8_0 };
+  it('shows the 20 tools of 0.9.0 with unchanged input schemas, plus the four gift order tools', async () => {
+    const schemas = { ...SCHEMAS_0_7_0, ...SCHEMAS_0_8_0, ...SCHEMAS_0_9_0 };
     const before = Object.keys(schemas);
-    expect(before).toHaveLength(18);
+    expect(before).toHaveLength(20);
     const names = (await listed(COMMITTED)).map((t) => t.name);
-    expect(names).toHaveLength(before.length + CATALOG_TOOLS.length); // 18 + 2
-    expect([...names].sort()).toEqual([...before, ...CATALOG_TOOLS].sort());
+    expect(names).toHaveLength(before.length + ORDER_TOOLS.length); // 20 + 4
+    expect([...names].sort()).toEqual([...before, ...ORDER_TOOLS].sort());
 
     const v = await version(COMMITTED);
     expect(v.tools.map((t: any) => t.name)).toEqual(names);
-    expect(v.flags).toEqual({ bridge: true, gift_catalog: true, gift_orders: false, x402: false, agent_checkout: false });
-    const old = v.tools.filter((t: any) => !CATALOG_TOOLS.includes(t.name));
+    expect(v.flags).toEqual({ bridge: true, gift_catalog: true, gift_orders: true, x402: false, agent_checkout: false });
+    const old = v.tools.filter((t: any) => !ORDER_TOOLS.includes(t.name));
     expect(Object.fromEntries(old.map((t: any) => [t.name, t.inputSchemaSha256]))).toEqual(schemas);
   });
 
-  it('turning the gift catalog, or the bridge, on changes no other tool in any field', async () => {
-    const { EXPOSE_GIFT_TOOLS: _on, ...before } = COMMITTED;
+  it('turning on the gift order tools changes no earlier tool but the two catalog descriptions; the other flags change none', async () => {
+    const { EXPOSE_GIFT_ORDER_TOOLS: _orders, ...catalog } = COMMITTED;
+    const { EXPOSE_GIFT_TOOLS: _on, ...before } = catalog;
     const without = (tools: any[], names: string[]) => tools.filter((t) => !names.includes(t.name));
-    expect(without(await listed(COMMITTED), CATALOG_TOOLS)).toEqual(await listed(before));
+    const [now, was] = [without(await listed(COMMITTED), ORDER_TOOLS), await listed(catalog)];
+    expect(now.filter((t, i) => JSON.stringify(t) !== JSON.stringify(was[i])).map((t) => t.name)).toEqual(CATALOG_TOOLS);
+    expect(now.map((t) => ({ ...t, description: '' }))).toEqual(was.map((t) => ({ ...t, description: '' })));
+    for (const t of now.filter((x) => CATALOG_TOOLS.includes(x.name))) expect(t.description).not.toContain('Buying is not available');
+    expect(without(was, CATALOG_TOOLS)).toEqual(await listed(before));
     expect(without(await listed(before), BRIDGE_TOOLS)).toEqual(await listed({}));
   });
 
-  it('the gift order tools stay unregistered: a call finds no tool and nothing is sent', async () => {
+  it('without the order flag (rollback) the order tools are gone: a call finds no tool and nothing is sent', async () => {
     const calls = vi.fn();
     vi.stubGlobal('fetch', calls);
+    const { EXPOSE_GIFT_ORDER_TOOLS: _orders, ...catalog } = COMMITTED;
+    expect((await version(catalog)).flags).toMatchObject({ gift_catalog: true, gift_orders: false });
     for (const name of ORDER_TOOLS) {
-      const out = await rpc(COMMITTED, 'tools/call', { name, arguments: {} }, { 'x-rozo-gift-buyer-token': TOKEN });
+      const out = await rpc(catalog, 'tools/call', { name, arguments: {} }, { 'x-rozo-gift-buyer-token': TOKEN });
       expect([name, out.isError, out.content[0].text]).toEqual([name, true, expect.stringMatching(/not found/)]);
+    }
+    expect(calls).not.toHaveBeenCalled();
+  });
+
+  it('gift order tools without a token: how to set one up, and nothing is sent', async () => {
+    const calls = vi.fn();
+    vi.stubGlobal('fetch', calls);
+    const id = '11111111-2222-4333-8444-555555555555';
+    const order = { product_id: 'netflix-usa', total: '30.5', chainId: '8453', tokenSymbol: 'USDC' };
+    for (const [name, args] of [
+      ['gift_quote', { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', chainId: '8453', tokenSymbol: 'USDC' }],
+      ['gift_create_order', { quote_id: id, ...order, idempotency_key: id }],
+      ['gift_order_status', { order_id: id }],
+      ['gift_list_orders', {}],
+    ] as const) {
+      const out = await rpc(COMMITTED, 'tools/call', { name, arguments: args });
+      expect([name, out.structuredContent.error.code]).toEqual([name, 'GIFT_CREDENTIAL_REQUIRED']);
+      for (const part of SETUP) expect(out.content[0].text).toContain(part);
     }
     expect(calls).not.toHaveBeenCalled();
   });
@@ -129,11 +159,11 @@ describe('the committed configuration', () => {
     expect(seen).toEqual([[search, null], [`GET ${GIFT_ORIGIN}/v1/catalog/netflix-usa`, null], [search, `Bearer ${TOKEN}`]]);
   });
 
-  it('without the variables (rollback) the bridge and the catalog are gone: 14 tools, flags false, a call finds no tool', async () => {
+  it('without the variables (rollback) the bridge and the gift card tools are gone: 14 tools, flags false, a call finds no tool', async () => {
     const v = await version({});
     expect(v.tools).toHaveLength(14);
-    expect([v.flags.bridge, v.flags.gift_catalog]).toEqual([false, false]);
-    for (const name of [...BRIDGE_TOOLS, ...CATALOG_TOOLS]) {
+    expect([v.flags.bridge, v.flags.gift_catalog, v.flags.gift_orders]).toEqual([false, false, false]);
+    for (const name of [...BRIDGE_TOOLS, ...CATALOG_TOOLS, ...ORDER_TOOLS]) {
       const out = await rpc({}, 'tools/call', { name, arguments: {} });
       expect([name, out.isError, out.content[0].text]).toEqual([name, true, expect.stringMatching(/not found/)]);
     }
@@ -172,13 +202,20 @@ describe('public wording', () => {
     expect(await instructionsOf({ ...COMMITTED, BRIDGE_MAX_ORDER_USD: '25' })).toContain('Limit: 25 USDC per order');
   });
 
-  it('gift cards: how to connect is in the instructions, README.md and llms.txt; buying is not offered', async () => {
+  it('gift cards: how to connect and the terms of buying are in the instructions, README.md and llms.txt', async () => {
     const instructions = await instructionsOf(COMMITTED);
     for (const part of SETUP) expect(instructions).toContain(part);
-    expect(instructions).toContain('Buying is not available through this connector');
-    expect(instructions).not.toMatch(new RegExp(ORDER_TOOLS.join('|')));
+    // From the table in src/gift.ts, so a change there shows up here.
+    expect(instructions).toContain('USDC or USDT on Ethereum; USDC or USDT on BNB Chain; USDC or USDT on Polygon; USDC on Base; USDC or USDT on Arbitrum; USDC, USDT or SOL on Solana; the product');
+    const TERMS = ['Stellar, TON, TRON, Lightning and native ETH, BNB and POL', 'too low, too high, late or in the wrong asset', 'no automatic refund', 'https://gift.rozo.ai', 'never receives the card code'];
+    for (const part of TERMS) expect(instructions).toContain(part);
+    expect(instructions).not.toContain('Buying is not available');
+    // The way through the bridge is named only while the bridge is on.
+    expect(instructions).toContain('bridge it to their own Base wallet');
+    const { EXPOSE_BRIDGE_TOOLS: _bridge, ...noBridge } = COMMITTED;
+    expect(await instructionsOf(noBridge)).not.toMatch(/bridge/i);
     for (const file of ['README.md', 'public/llms.txt']) {
-      for (const part of [...SETUP.slice(0, 2), 'uying is not available through this server yet']) expect([file, read(file).includes(part)]).toEqual([file, true]);
+      for (const part of [...SETUP.slice(0, 2), ...TERMS]) expect([file, read(file).replace(/\s+/g, ' ').includes(part)]).toEqual([file, true]);
     }
   });
 

@@ -8,15 +8,28 @@ text change the patch version. "Hidden" tools are not registered on the public s
 
 ### Changed
 
-- Gift order tools (hidden): a payment instruction is shown only when the order matches the product, total, chain and
+- Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
+
+## [0.10.0] - 2026-12-25
+
+### Added
+
+- The four gift card order tools are public: `gift_quote`, `gift_create_order`, `gift_order_status` and `gift_list_orders`.
+  A quote, then an order, then the user pays from their own wallet. The public server has 24 tools (20 + 4).
+- Payable with USDC or USDT on Ethereum, BNB Chain, Polygon or Arbitrum, USDC on Base, and USDC, USDT or SOL on Solana, as
+  far as the product allows. The agent never receives the card code: the buyer claims it on https://gift.rozo.ai with
+  their Passkey.
+
+### Changed
+
+- Gift order tools: a payment instruction is shown only when the order matches the product, total, chain and
   token the user confirmed (new arguments of `gift_create_order` and `gift_order_status`), its amount fits the total and
   the payment window has more than two minutes left.
-- Gift order tools (hidden): `gift_list_orders` and a repeated `gift_create_order` never show an order as unpaid, expired or
+- Gift order tools: `gift_list_orders` and a repeated `gift_create_order` never show an order as unpaid, expired or
   ready to claim; `gift_order_status` has the live state.
-- Gift order tools (hidden): a custom amount is checked against range and step before a quote, and an unreadable quote or
+- Gift order tools: a custom amount is checked against range and step before a quote, and an unreadable quote or
   order answer is an unknown outcome with what to do next.
-- Gift order tools (hidden): clearer warnings for an order on a chain not offered here, an expired quote and a repeated create.
-- Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
+- Gift order tools: clearer warnings for an order on a chain not offered here, an expired quote and a repeated create.
 
 ## [0.9.0] - 2026-12-25
 

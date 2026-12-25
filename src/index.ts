@@ -42,7 +42,7 @@ export interface Env {
   EXPOSE_GIFT_TOOLS?: string;
   /** "1" / "true" also registers gift_quote (each payable quote reserves a supplier invoice),
    *  gift_create_order, gift_order_status and gift_list_orders. Has no effect unless
-   *  EXPOSE_GIFT_TOOLS is on. Unset = hidden; not set in wrangler.toml. */
+   *  EXPOSE_GIFT_TOOLS is on. Unset = hidden. On in wrangler.toml since 0.10.0. */
   EXPOSE_GIFT_ORDER_TOOLS?: string;
   /** "1" / "true" registers the four bridge tools (bridge_supported, bridge_quote, bridge_create_order,
    *  bridge_status). Unset = hidden. On in wrangler.toml since 0.8.0. */
