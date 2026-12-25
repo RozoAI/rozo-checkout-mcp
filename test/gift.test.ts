@@ -930,9 +930,10 @@ describe('summaries never lead to a wrong payment', () => {
           expect(out.raw).not.toMatch(/\b5042\b|\b42220\b/);
         }
         const addresses = [...TABLE.map((r) => r[2]), '', 'native', ZERO, token, TRON_USDT];
-        let seen = false;
-        for (const tokenAddress of addresses) seen ||= (await status(rowOrder([chainId, token, tokenAddress]))).payload.next_action.type === 'pay';
-        if (seen) shownPairs.push(`${chainId} ${token}`);
+        const orders = addresses.map((tokenAddress) => rowOrder([chainId, token, tokenAddress]));
+        const listed = await call('gift_list_orders', {}, fixed({ status: 200, json: { orders } }).fn);
+        expect(listed.payload.orders).toHaveLength(addresses.length);
+        if (listed.payload.orders.some((o: any) => o.next_action.type === 'pay')) shownPairs.push(`${chainId} ${token}`);
       }
     }
     expect(quotable.sort()).toEqual(TABLE.map(([c, t]) => `${c} ${t}`).sort());
