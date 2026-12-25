@@ -100,13 +100,16 @@ export const BRIDGE_APP_ID = 'rozoAgent';
 export const BRIDGE_ORDER_PREFIX = 'mcp_b_';
 
 /**
- * Was this order made by bridge_create_order? The API returns the appId and orderId it was created with. 'unclear' when
- * either is not there to read: such an order may be a bridge order, so it is never told to top up.
+ * Was this order made by bridge_create_order? The API returns the appId and orderId it was created with. Another
+ * appId is always another order; orderId is optional there. 'unclear' when the appId, or the orderId of an order of the
+ * bridge's own app, is not there to read: it may be a bridge order, so it is never told to top up.
  */
 export function orderOrigin(o: any): 'bridge' | 'other' | 'unclear' {
   const [appId, orderId] = [o?.appId, o?.orderId];
-  if (typeof appId !== 'string' || !appId || typeof orderId !== 'string' || !orderId) return 'unclear';
-  return appId === BRIDGE_APP_ID && orderId.startsWith(BRIDGE_ORDER_PREFIX) ? 'bridge' : 'other';
+  if (typeof appId !== 'string' || !appId) return 'unclear';
+  if (appId !== BRIDGE_APP_ID) return 'other';
+  if (typeof orderId !== 'string' || !orderId) return 'unclear';
+  return orderId.startsWith(BRIDGE_ORDER_PREFIX) ? 'bridge' : 'other';
 }
 
 export function isBridgeOrder(o: any): boolean {

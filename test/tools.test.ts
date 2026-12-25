@@ -322,6 +322,14 @@ describe('money that did not settle the order (2026-12-16)', () => {
     const p = await status({ appId: 'merchant_x', orderId: 'order-1', status: 'payment_unpaid', expiresAt: PAST, source: { chainId: '8453', tokenSymbol: 'USDC' }, amountMismatch: { ...under, currency: 'USDC', canTopUp: true } });
     expect(p.guidance).toMatch(/exactly the missing amount to the same address, network and token/);
   });
+  it('an order of another app without an orderId keeps the top-up text', async () => {
+    const p = await status({ appId: 'merchant_openrouter', orderId: null, status: 'payment_unpaid', expiresAt: PAST, source: { chainId: '8453', tokenSymbol: 'USDC' }, amountMismatch: { ...under, currency: 'USDC', canTopUp: true } });
+    expect(p.unsettledPayin.canTopUp).toBe(true);
+    expect(p.guidance).toBe(
+      'Underpaid: received 0.00032875 of 0.00035501 USDC, 0.00002626 USDC missing. While the order is open, sending exactly the missing amount to the same address, network and token completes it. ' +
+        'Otherwise: The money is not lost. The ROZO team handles it, usually within 24 hours. Do NOT pay again and do not create a new order for this bill.',
+    );
+  });
   it('overpaid, late, held and custody-only states all say do not pay again', async () => {
     const over = { direction: 'overpay', expectedAmount: '5', receivedAmount: '6', excessAmount: '1', currency: 'USDT' };
     for (const [extra, kind] of [

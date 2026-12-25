@@ -916,9 +916,10 @@ describe('payment_status on a bridge order', () => {
     expect(JSON.parse(plain)).toMatchObject({ coinbaseSettled: false, coinbaseStatus: 'ACTIVE', unsettledPayin: { canTopUp: true } });
     expect(plain).toContain('sending exactly the missing amount');
     expect(plain).not.toContain('"state"');
-    const unclear = [{ appId: undefined }, { orderId: undefined }, { orderId: null }, { orderId: '' }, { orderId: 1 }, { appId: null }, { appId: 1 }, { appId: 'merchant_x', orderId: undefined }];
+    const unclear = [{ appId: undefined }, { orderId: undefined }, { orderId: null }, { orderId: '' }, { orderId: 1 }, { appId: null }, { appId: '' }, { appId: 1 }, { appId: undefined, orderId: undefined }];
     const noTime = (s: string) => s.replace(/"expiresAt": "[^"]*"/, '');
-    for (const over of [{ appId: 'merchant_x' }, { orderId: 'scan_1' }, { orderId: 'x_mcp_b_1' }]) expect(noTime(await read(over))).toBe(noTime(plain));
+    const other = [{ orderId: 'scan_1' }, { orderId: 'x_mcp_b_1' }, ...[undefined, null, '', 1, 'order-2', BODY.orderId].map((orderId) => ({ appId: 'merchant_x', orderId }))];
+    for (const over of other) expect(noTime(await read(over))).toBe(noTime(plain));
     for (const over of unclear) {
       for (const status of ['payment_unpaid', 'payment_expired']) {
         const text = await read({ ...over, status });
