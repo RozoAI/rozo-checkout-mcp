@@ -204,9 +204,9 @@ and the server instructions do not mention them. The Router API has its own swit
 | `gift_catalog_search` | `{ query?, country?, limit?, cursor? }` | `GET /v1/catalog`: catalog products with `inventory_status` (`available`, `sold_out` or `unknown`: the stock at `observed_at`) and `purchase_status` (`buyable` or `browse_only`: whether the product is open for sale, not whether it is in stock). Most products are listed only with `country`. Pages of `limit` (1 to 100, default 50); pass `next_cursor` as `cursor` for the next one. Anonymous when the catalog is public. |
 | `gift_product_detail` | `{ product_id }` | `GET /v1/catalog/{product_id}`: packages as last read from the supplier, the custom amount `range` when there is one, and the purchase schema (accepted `package_id` values and payment sources). `product_id` is 1 to 128 of `a-z 0-9 _ -`. Anonymous when the catalog is public. |
 | `gift_quote` | `{ product_id, package_id or face_amount, chainId, tokenSymbol }` | `POST /v1/quotes`, exactly one of `package_id` and `face_amount`: `payable` (has a `quote_id` to order before `expires_at`) or `indicative` (estimate only, cannot be ordered). Pays nothing, but each payable quote reserves a real supplier invoice: one quote per confirmed user choice, never to browse prices. The Router has no quote request that reserves nothing. |
-| `gift_create_order` | `{ quote_id, idempotency_key }` | `POST /v1/orders` with `payment_method: "wallet"`, `delivery: { channel: "chat" }` and the `Idempotency-Key` header. Only after the user has seen and confirmed the payable quote. `idempotency_key` is required: one new UUID per purchase confirmation, reused unchanged on any retry. Returns the payment instruction in `next_action.payment`; the user pays it once from their own wallet. |
+| `gift_create_order` | `{ quote_id, product_id, total, chainId, tokenSymbol, idempotency_key }` | `POST /v1/orders` with `payment_method: "wallet"`, `delivery: { channel: "chat" }` and the `Idempotency-Key` header. Only after the user has seen and confirmed the payable quote. `idempotency_key` is required: one new UUID per purchase confirmation, reused unchanged on any retry. `product_id`, `total`, `chainId` and `tokenSymbol` repeat the quote the user confirmed; they are not sent, only compared with the order. A new order returns the payment instruction in `next_action.payment`; the user pays it once from their own wallet. |
 | `gift_order_status` | `{ order_id }` | `GET /v1/orders/{order_id}`: the four separate stages `payment_status`, `payout`, `supplier_settlement`, `fulfillment_status`, and `next_action`. |
-| `gift_list_orders` | none | `GET /v1/orders`: this buyer's orders, newest first (at most 20). |
+| `gift_list_orders` | none | `GET /v1/orders`: this buyer's orders, newest first (at most 20, no further pages). Never with a payment instruction. |
 
 - Results carry the documented Router fields as structured JSON (`structuredContent`, also as JSON text)
   plus a one-line summary. Unknown fields, free-text notes and the Router's `message` are dropped. For `next_action.type == "pay"` the summary repeats only the server-returned
@@ -221,15 +221,24 @@ and the server instructions do not mention them. The Router API has its own swit
   listed packages, the range (when there is one) and the payment sources. A complete detail that is `browse_only`, sold
   out, of unknown stock, or without an amount or payment source to choose says so and does not lead to a purchase.
 - Custom amounts: `face_amount` is the card value in the card currency, a decimal string (never a number), for products whose detail has a `range`.
-  `gift_quote` reads the detail first and refuses an amount outside min and max without asking for a quote
-  (an amount equal to a package is fine). When the detail cannot be read, is for another product or has neither a usable
+  `gift_quote` reads the detail first and refuses an amount outside min and max or off the step without asking for a
+  quote, and names the nearest valid amounts (`nearest`). The step counts from `x-step-origin`, or from min without one;
+  an amount equal to a package is fine. When the detail cannot be read, is for another product or has neither a usable
   range nor a package of that amount, no quote is requested. The Router's `INPUT_REQUIRED` reason (`below_min`,
   `above_max`, `off_grid`, `no_range`, `format`) is explained.
 - Payment gate: a payment instruction is returned, in the summary and in the structured result, only when the order
-  awaits payment (`awaiting_funds`, `pending`, no payout and no supplier settlement), `payment_detected` is not true, `pay_by` is still ahead
+  awaits payment (`awaiting_funds`, `pending`, no payout and no supplier settlement), `payment_detected` is not true, `pay_by` is more than two
+  minutes ahead (`window_closing`: a payment confirmed after `pay_by` is not applied automatically)
   and every field is valid: amount as an exact decimal string, address and memo complete at any length, no unknown
   field. Otherwise `next_action` is `{ type: "do_not_pay", reason }`. The Router's fees are listed and nothing is added
   up here; the amount to send is only `next_action.payment.amount`.
+- Only a new order (201) and `gift_order_status` can hold a payment instruction. A list and a repeated
+  `gift_create_order` return the stored order, which may be paid already, so they show
+  `{ type: "read_order_status", pay_by }` instead.
+- An order whose product, total, chain or token is not what the caller gave as confirmed shows `do_not_pay`
+  (`not_as_confirmed`). A stablecoin amount below the order total, or more than 10% plus 10 above it, gives
+  `amount_unexpected`; SOL has no price to compare with, so the user confirms that amount.
+- A list without `orders`, or with an entry that is no order, is an error (`OUTCOME_UNKNOWN`), never "no orders".
 - Payment sources offered: USDC and USDT on Ethereum, BNB Chain, Polygon and Arbitrum; USDC on Base; USDC, USDT and SOL
   on Solana. One table (`OFFERED` in `src/gift.ts`) serves both `gift_quote` and the payment gate and holds the one
   accepted contract and the decimals per token. The product's `purchase_schema` says which are open.
@@ -280,8 +289,9 @@ and the server instructions do not mention them. The Router API has its own swit
   (`fields`, `allowed`), `UNSUPPORTED_SOURCE` (`allowed`), `IDEMPOTENCY_CONFLICT`, `QUOTE_ALREADY_ORDERED`,
   `REQUOTE_REQUIRED` (`reason`), `PURCHASE_PAUSED` (`reason`), `RATE_LIMITED` and
   `DELEGATION_QUOTA_REACHED` (`retry_after` from `Retry-After`, repeated in the message). Messages are
-  fixed texts of this server. An order POST that fails without a documented answer is `OUTCOME_UNKNOWN`: retry with the
-  same `quote_id` and `idempotency_key`, or check `gift_list_orders`. The server never retries a POST itself.
+  fixed texts of this server. An order POST that fails without a documented answer is `OUTCOME_UNKNOWN`: do not pay, do
+  not quote again; retry with the same `quote_id` and `idempotency_key`, or check `gift_list_orders`. A quote POST that
+  fails this way may have reserved an invoice, and the message says so. The server never retries a POST itself.
 - Enabling them is a manual deploy like any other (`npx wrangler deploy --var EXPOSE_GIFT_TOOLS:true`, owner
   approved; `EXPOSE_GIFT_ORDER_TOOLS` needs its own approval); the deploy process is unchanged.
 
