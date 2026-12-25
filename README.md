@@ -81,8 +81,8 @@ This server holds no private keys, signs nothing and sends nothing. It only:
 3. reads order status.
 
 The user pays from their own wallet. An order that is never funded expires and costs nothing.
-No stored state; each request is handled statelessly. The only server secret is the IP-forwarding secret below. The two x402 tools
-are the one exception to "no auth": they forward the caller's own agent key (see below) to Rozo and
+No stored state; each request is handled statelessly. The only server secret is the IP-forwarding secret below. The x402 and gift card tools
+are the exceptions to "no auth": they forward the caller's own agent key or gift buyer token (see below) to Rozo and
 nothing else.
 
 ## Untrusted tool output
@@ -179,7 +179,7 @@ compromised-address list, and at least 10 minutes must remain on the order, the 
 native coin, the price lock (`quoteExpiresAt`). Native coins are also checked against the invoice's
 `supportedSources` and the USD limits before any order is created.
 
-Upstream endpoints (identical request shapes to the CLI, all keyless):
+Upstream endpoints (identical request shapes to the CLI, all keyless; the gift card endpoints and their buyer token are in the next section):
 
 - `POST https://apiserver.mpprouter.dev/v1/services/rozo-agent-api/quote-invoice`
 - `POST https://apiserver.mpprouter.dev/v1/services/rozo-agent-api/create-invoice`
