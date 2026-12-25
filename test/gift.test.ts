@@ -6,7 +6,7 @@ import { AC_BASE } from '../src/agent-checkout';
 
 const GB = 'gb_live_' + 'Ab-' + 'c'.repeat(20) + '_' + 'D'.repeat(19); // synthetic, 43 chars after the prefix
 const GB2 = 'gb_live_' + 'Q'.repeat(20) + '_-' + 'z'.repeat(21);
-const AK = 'ak_testkey_1234567890';
+const AK = 'ak_testkey_' + '1234567890'.repeat(2); // synthetic, 28 chars after the prefix
 const AC = 'ac_test_' + 'A'.repeat(20) + '_-' + 'b'.repeat(21);
 const ON: Env = { EXPOSE_GIFT_TOOLS: 'true' };
 const HDR = { 'x-rozo-gift-buyer-token': GB };
@@ -538,7 +538,7 @@ describe('idempotency_key that looks like a credential', () => {
     for (const k of bad) {
       const out = await call('gift_create_order', { quote_id: BRANDS[0]!.quoteId, idempotency_key: k }, fn);
       expect(out.isError).toBe(true);
-      expect(out.payload.error.code).toBe([GB, GB2, AC, GB.toUpperCase()].includes(k) ? 'CREDENTIAL_IN_ARGUMENT' : 'BAD_VALUE');
+      expect(out.payload.error.code).toBe(k.startsWith('key-') ? 'BAD_VALUE' : 'CREDENTIAL_IN_ARGUMENT');
       expect(out.payload.idempotency_key).toBeUndefined();
       expect(out.raw).not.toContain(k);
       expect(out.raw).not.toMatch(/gb_live_[A-Za-z0-9_-]{8}/i);
@@ -580,8 +580,10 @@ describe('output boundary', () => {
   });
 
   it('finds a credential glued after an underscore, a letter or a digit, in text and structuredContent', async () => {
+    const forms = (s: string) => [`see ${s}.`, `token:${s}`, `(${s})`];
     for (const s of [GB, AC, AK]) {
-      for (const glued of [`buyer_token_${s}`, `x${s}`, `9${s}`, `see ${s}.`]) {
+      // ak_ has no fixed length, so it counts only at the start of a token.
+      for (const glued of [...forms(s), ...(s === AK ? [] : [`buyer_token_${s}`, `x${s}`, `9${s}`])]) {
         expect(maskCredentials(glued)).not.toContain(s);
         expect(maskCredentials(glued)).toContain(`${s.slice(0, 2)}_<redacted>`);
         const err = await call('gift_list_orders', {}, fixed({ status: 409, json: { error: 'REQUOTE_REQUIRED', reason: glued } }).fn);
@@ -886,9 +888,9 @@ describe('summaries never lead to a wrong payment', () => {
     // An amount that is not an exact decimal string.
     { amount: 30.86 }, { amount: 30 }, { amount: null }, { amount: undefined }, { amount: '' }, { amount: '0' }, { amount: '0.00' }, { amount: '1e3' }, { amount: '-1' }, { amount: '1,5' }, { amount: ' 1' }, { amount: '01' }, { amount: '1.' },
     // A memo that is present but not usable.
-    { memo: 0 }, { memo: 12345678 }, { memo: null }, { memo: '' }, { memo: false }, { memo: `a${AK}` }, { memo: 'a\u200bb' },
+    { memo: 0 }, { memo: 12345678 }, { memo: null }, { memo: '' }, { memo: false }, { memo: AK }, { memo: `a${GB}` }, { memo: 'a\u200bb' },
     // Destination, chain and token.
-    { receiverAddress: `UQ${AK}xyz` }, { receiverAddress: '' }, { receiverAddress: undefined }, { receiverAddress: 'x'.repeat(129) }, { tokenAddress: `x${AK}` }, { tokenAddress: undefined },
+    { receiverAddress: AK }, { receiverAddress: `UQ${AC}xyz` }, { receiverAddress: '' }, { receiverAddress: undefined }, { receiverAddress: 'x'.repeat(129) }, { tokenAddress: AK }, { tokenAddress: `x${GB}` }, { tokenAddress: undefined },
     { chainId: 8453 }, { chainId: 'base' }, { tokenSymbol: 'US DC' }, { rozoPaymentId: undefined }, { decimals: '6' },
     { chainId: 'lightning', tokenSymbol: 'BTC', tokenAddress: '', receiverAddress: 'lnbc1short' },
     // A field this server does not know may matter for the payment.
@@ -1069,7 +1071,7 @@ describe('a credential in any tool argument is refused before any request', () =
     const AK20 = `ak_${'k'.repeat(19)}9`; // the shortest ak_ body the guard refuses
     const cut = (c: string, gap: string) => `${c.slice(0, 6)}${gap}${c.slice(6, 20)}${gap}${c.slice(20)}`;
     const values = [
-      GB, GB2, AC, AK20, `see ${GB} please`, `token:${AC}`, `(${AK20})`, GB.toUpperCase(), AC.replace('test', 'live'),
+      GB, GB2, AC, AK20, `see ${GB} please`, `x${GB}`, `9${AC}`, `buyer_token_${GB}`, `token:${AC}`, `(${AK20})`, GB.toUpperCase(), AC.replace('test', 'live'),
       cut(GB, '\u200b '), cut(GB, ' '), cut(AC, '\n'), `see ${cut(GB, ' ')}`, cut(AK20, '\u200b'), cut(AK20, '\n'),
     ];
     for (const tool of tools) {
@@ -1105,6 +1107,24 @@ describe('a credential in any tool argument is refused before any request', () =
       for (const [name, args] of [['gift_order_status', { order_id: id }], ['gift_create_order', { quote_id: id, idempotency_key: 'key-00000001' }]] as const) {
         expect((await call(name, args, fn)).payload.error.code).toBe('BAD_VALUE');
       }
+    }
+  });
+
+  it('ids from search and detail come back verbatim and can be quoted', async () => {
+    for (const id of ['steak_house_usa', 'black_friday', 'mac_os', 'big_steak_house_restaurants_and_grill_usa']) {
+      const b: Brand = { ...BRANDS[0]!, product_id: id, pkg: `${id}<&>30`, packages: [`${id}<&>30`] };
+      const search = { items: [catalogItem(id, id)] };
+      const found = await call('gift_catalog_search', { query: id }, fixed({ status: 200, json: search }).fn);
+      expect(found.payload).toEqual(search);
+      expect(found.summary).toContain(`(${id}, `);
+      const got = await call('gift_product_detail', { product_id: found.payload.items[0].product_id }, fixed({ status: 200, json: detail(b) }).fn);
+      expect(got.payload).toEqual(detail(b));
+      expect(got.summary).toContain(b.pkg);
+      const { fn, calls } = fixed({ status: 200, json: quote(b) });
+      const quoted = await call('gift_quote', { product_id: got.payload.product_id, package_id: got.payload.packages[0].package_id, chainId: '8453', tokenSymbol: 'USDC' }, fn);
+      expect(calls[0]!.body).toMatchObject({ product_id: id, package_id: b.pkg });
+      expect(quoted.payload).toEqual(shown(quote(b)));
+      for (const out of [found, got, quoted]) expect(out.raw).not.toContain('redacted');
     }
   });
 

@@ -202,11 +202,12 @@ and the server instructions do not mention them. The Router API has its own swit
   up here; the amount to send is only `next_action.payment.amount`.
 - A quote or order amount (face, total, fees, estimate) is shown complete or not at all. A payable quote with an
   amount that is not exact becomes `status: "not_orderable"` without a `quote_id`.
-- Every tool refuses a call whose arguments contain a credential (`gb_live_`, `ac_live_` or `ac_test_` + 43 characters, `ak_` + at least 20, at the start of a word) before any request
+- Every tool refuses a call whose arguments contain a credential (`gb_live_`, `ac_live_` or `ac_test_` + 43
+  characters anywhere, `ak_` + at least 20 at the start of a word) before any request
   (`CREDENTIAL_IN_ARGUMENT`), and asks the user to revoke that credential and create a new one.
 - No tool can claim or reveal a card code. Only documented fields are returned; as a second layer,
   card material keys (`pin`, `card_code`, `claim_code`, `redemption_code`, `ack_token`, `secret`, `delivery`) are
-  removed at any depth and credential shapes are masked.
+  removed at any depth and the same credential shapes are masked. Ids such as `steak_house_usa` are left as they are.
 - Buyer credential: a revocable delegation credential `gb_live_...`, created by the user in the
   "Connect an agent" panel on the Rozo gift page while signed in with Rozo Wallet (Passkey). It cannot claim
   cards: codes are claimable only on the owner's Passkey page. Set it on the connection, never in the chat or a tool argument:

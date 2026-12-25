@@ -36,7 +36,6 @@ import { z } from 'zod';
 import type { FetchLike } from './api';
 import { SUPPORT } from './support';
 import { CREDENTIAL_RE as AC_CREDENTIAL_RE } from './agent-checkout';
-import { KEY_RE as AK_KEY_RE } from './x402';
 import { CLIENT_LABEL } from './version';
 
 export const GIFT_ORIGIN = 'https://apiserver.mpprouter.dev';
@@ -151,28 +150,32 @@ const arg = (max: number, help?: string) => z.string(argError(help)).max(max, ar
 const body = (re: RegExp) => re.source.replace(/^\^/, '').replace(/\$$/, '');
 
 /**
- * Credentials by their exact issued shape, found anywhere in a string (no
- * word boundary, so one glued after "_", a letter or a digit is still found):
- * the gift delegation credential (TOKEN_RE), the Agent Checkout credential
- * (agent-checkout CREDENTIAL_RE) and the x402 agent key (x402 KEY_RE, which
- * has a minimum length only). Shorter look-alikes such as "ac_summer2026" and
- * the bare "gb_live_..." in help text are left untouched.
+ * Credential shapes, strict enough that an id such as steak_house_usa passes
+ * unchanged in both directions (search result -> quote argument):
+ * - gb_live_ (TOKEN_RE) and ac_live_ / ac_test_ (agent-checkout CREDENTIAL_RE)
+ *   with their issued 43 characters, anywhere, also glued to other characters;
+ * - the x402 agent key ak_, at the start of a token, with at least AK_MIN
+ *   characters. x402 KEY_RE accepts 8, which ordinary ids would also match.
  */
-const CREDENTIAL_SHAPES = new RegExp(`${body(TOKEN_RE)}|${body(AC_CREDENTIAL_RE)}|${body(AK_KEY_RE)}`, 'g');
+const AK_MIN = 20;
+const TOKEN_START = '(?<![A-Za-z0-9_-])';
+
+/** Results: the whole credential, written without gaps. */
+const CREDENTIAL_SHAPES = new RegExp(
+  `${body(TOKEN_RE)}|${body(AC_CREDENTIAL_RE)}|${TOKEN_START}ak_[A-Za-z0-9_-]{${AK_MIN},}`,
+  'gi',
+);
 
 /**
- * Stricter than CREDENTIAL_SHAPES, for arguments only: a legitimate id such as
- * steak_house_usa must pass. The prefix starts a token, and the body has its
- * issued length: gb_live_ and ac_live_ / ac_test_ + 43 (TOKEN_RE here,
- * CREDENTIAL_RE in agent-checkout). x402 KEY_RE has a loose minimum of 8, so
- * ak_ needs 20 here. `gap` characters may split the credential; for ak_ that
- * excludes spaces, or ordinary words after "ak_" would count as its body.
+ * Arguments: the same shapes, also when `gap` characters split the credential.
+ * For ak_ the gap excludes spaces, or ordinary words after "ak_" would count
+ * as its body.
  */
 const split = (prefix: string, length: number, gap: string) => `${[...prefix].join(gap)}(?:${gap}[A-Za-z0-9_-]){${length}}`;
 const INVISIBLE = '[\\p{Cc}\\p{Cf}]*';
 const GAP = '[\\p{Cc}\\p{Cf}\\s]*';
 const CREDENTIAL_ARGUMENT = new RegExp(
-  `(?<![A-Za-z0-9_-])(?:${['gb_live_', 'ac_live_', 'ac_test_'].map((p) => split(p, 43, GAP)).join('|')}|${split('ak_', 20, INVISIBLE)})`,
+  `${['gb_live_', 'ac_live_', 'ac_test_'].map((p) => split(p, 43, GAP)).join('|')}|${TOKEN_START}${split('ak_', AK_MIN, INVISIBLE)}`,
   'iu',
 );
 
