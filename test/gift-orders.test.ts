@@ -85,6 +85,8 @@ async function call(name: string, args: unknown, fn: typeof fetch) {
 }
 const QUOTE = { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', chainId: '8453', tokenSymbol: 'USDC' };
 const CREATE = { quote_id: QUOTE_ID, product_id: 'netflix-usa', total: '30.5', chainId: '8453', tokenSymbol: 'USDC', idempotency_key: KEY };
+const { quote_id: _q, idempotency_key: _k, ...CONFIRMED } = CREATE;
+const STATUS = { order_id: ORDER_ID, ...CONFIRMED };
 const NO_INSTRUCTION = /pay exactly|receiverAddress|0xcdcd|5{43}/;
 const without = ({ network_fee_note: _n, ...rest }: Record<string, unknown>) => rest;
 
@@ -141,6 +143,15 @@ describe('gift_quote', () => {
     const out = await call('gift_quote', QUOTE, api({ status: 200, json: { ...indicativeBody('purchase_paused'), quote_id: QUOTE_ID } }).fn);
     expect(out.payload).toMatchObject({ status: 'indicative', quote_id: null });
     expect(out.raw).not.toContain(QUOTE_ID);
+  });
+
+  it('every quote answer that cannot be read says that an invoice may be reserved and allows one more try', async () => {
+    const bodies = [{}, [], null, 'x', { status: 'payable' }, quoteBody({ status: undefined }), quoteBody({ product_id: undefined }), quoteBody({ quote_id: null }), quoteBody({ quote_id: 'x' }), quoteBody({ total: undefined }), quoteBody({ total: { amount: 30.5, currency: 'USDC' } }), quoteBody({ source: undefined }), quoteBody({ expires_at: null }), quoteBody({ expires_at: 'soon' })];
+    for (const json of bodies) {
+      const out = await call('gift_quote', QUOTE, api({ status: 200, json }).fn);
+      expect(out.summary, JSON.stringify(json)).toMatch(/invoice may (already be|have been) reserved.*at most once more/);
+      expect(out.raw).not.toContain(QUOTE_ID);
+    }
   });
 
   it('an unknown outcome says that an invoice may be reserved and that nothing may be paid', async () => {
@@ -336,12 +347,12 @@ describe('recovery after a lost answer', () => {
       expect(out.payload).toMatchObject({ order_id: ORDER_ID, payment_status: 'not_refreshed', next_action: { type: 'read_order_status' } });
       expect(out.raw).not.toMatch(NO_INSTRUCTION);
     }
-    expect((await call('gift_order_status', { order_id: ORDER_ID }, fn)).payload.next_action.type).toBe('pay');
+    expect((await call('gift_order_status', STATUS, fn)).payload.next_action.type).toBe('pay');
     paid = true;
     const listed = await call('gift_list_orders', {}, fn);
     expect(listed.payload.orders).toMatchObject([{ order_id: ORDER_ID, payment_status: 'not_refreshed', next_action: { type: 'read_order_status' } }]);
     expect(listed.raw).not.toMatch(NO_INSTRUCTION);
-    const read = await call('gift_order_status', { order_id: ORDER_ID }, fn);
+    const read = await call('gift_order_status', STATUS, fn);
     expect(read.payload).toMatchObject({ payment_status: 'received', next_action: { type: 'wait' } });
     expect(read.raw).not.toMatch(NO_INSTRUCTION);
     expect((await call('gift_create_order', CREATE, fn)).payload).toMatchObject({ payment_status: 'received', next_action: { type: 'wait' } });
@@ -352,7 +363,7 @@ describe('recovery after a lost answer', () => {
 describe('gift_order_status and gift_list_orders', () => {
   it.each(STATES)('%s: every field, and only an unpaid order can be paid', async (name, extra, text) => {
     const body = orderBody(extra);
-    const one = await call('gift_order_status', { order_id: ORDER_ID }, api({ status: 200, json: body }).fn);
+    const one = await call('gift_order_status', STATUS, api({ status: 200, json: body }).fn);
     expect(one.payload).toEqual(body);
     expect(one.summary).toMatch(text);
     expect(NO_INSTRUCTION.test(one.raw)).toBe(name === 'unpaid');
@@ -360,15 +371,58 @@ describe('gift_order_status and gift_list_orders', () => {
     // The list is a stored state: never "unpaid" or "expired", never a reason to pay or to buy again.
     const seen = name === 'payment seen, not confirmed';
     const open = ['awaiting_funds', 'expired'].includes(body.payment_status);
-    expect(listed.payload.orders).toEqual([open ? { ...body, payment_status: 'not_refreshed', ...(seen ? {} : { next_action: { type: 'read_order_status' } }) } : body]);
+    if (name === 'delivered') {
+      // It may have been claimed since.
+      expect(listed.payload.orders).toEqual([{ ...body, fulfillment_status: 'not_refreshed', next_action: { type: 'read_order_status' } }]);
+      expect(listed.summary).toMatch(/Whether the card can be claimed also comes only from gift_order_status.*Rozo claim page/);
+      expect(listed.raw).not.toMatch(/ready_to_claim|ready to claim|claim-pk/);
+    } else expect(listed.payload.orders).toEqual([open ? { ...body, payment_status: 'not_refreshed', ...(seen ? {} : { next_action: { type: 'read_order_status' } }) } : body]);
     if (open && !seen) expect(listed.summary).toMatch(/Before the user pays or orders again, call gift_order_status/);
     expect(listed.summary).toMatch(/this list alone never shows that an order is unpaid or that a new order is safe/);
     expect(listed.raw).not.toMatch(/awaiting_funds|"expired"|gift_quote/);
     expect(listed.raw).not.toMatch(NO_INSTRUCTION);
   });
 
+  it('the instruction needs the four confirmed values, and the order has to match them', async () => {
+    const ask = (args: Record<string, unknown>, extra: Record<string, unknown> = {}) => call('gift_order_status', { order_id: ORDER_ID, ...args }, api({ status: 200, json: orderBody(extra) }).fn);
+    const partial = Object.keys(CONFIRMED).map((k) => Object.fromEntries(Object.entries(CONFIRMED).filter(([x]) => x !== k)));
+    for (const args of [{}, ...partial]) {
+      const out = await ask(args);
+      expect(out.payload.next_action).toEqual({ type: 'do_not_pay', reason: 'confirmation_missing', pass: ['product_id', 'total', 'chainId', 'tokenSymbol'] });
+      expect(out.summary).toMatch(/do NOT pay yet.*with this order_id and product_id, total, chainId and tokenSymbol.*not from this answer.*ask the user/);
+      expect(out.raw).not.toMatch(NO_INSTRUCTION);
+    }
+    for (const other of [{ product_id: 'steam-usa' }, { total: '30.49' }, { total: '30,5' }, { total: '' }, { chainId: '900' }, { chainId: '1500' }, { tokenSymbol: 'USDT' }]) {
+      const out = await ask({ ...CONFIRMED, ...other });
+      expect(out.payload.next_action, JSON.stringify(other)).toEqual({ type: 'do_not_pay', reason: 'not_as_confirmed' });
+      expect(out.summary).toMatch(/Never try other values/);
+      expect(out.raw).not.toMatch(NO_INSTRUCTION);
+    }
+    expect((await ask({ ...CONFIRMED, total: '30.50', chainId: 8453, tokenSymbol: 'usdc' })).payload.next_action).toEqual(PAY);
+    // Any other state is told without them, and also when they differ.
+    for (const args of [{}, { ...CONFIRMED, total: '99' }]) {
+      for (const [name, extra, text] of STATES) if (!['unpaid', 'opening, no instruction yet'].includes(name)) expect((await ask(args, extra)).summary, name).toMatch(text);
+    }
+  });
+
+  it('an order created as "wait" with the quote of another coin never shows its instruction', async () => {
+    const sol = { ...PAY, payment: { ...PAYMENT, chainId: '900', tokenAddress: BRIDGE_CHAINS.solana.usdc, receiverAddress: SOL_DEPOSIT } };
+    const made = await call('gift_create_order', CREATE, api({ status: 201, json: orderBody({ next_action: WAIT }) }).fn);
+    expect(made.payload.next_action).toEqual(WAIT);
+    expect(made.summary).toMatch(/network and coin are not checked yet.*gift_order_status with this order_id and the product_id, total, chainId and tokenSymbol/);
+    const opened = api({ status: 200, json: orderBody({ next_action: sol }) }).fn;
+    for (const [args, reason] of [[STATUS, 'not_as_confirmed'], [{ order_id: ORDER_ID }, 'confirmation_missing']] as const) {
+      const out = await call('gift_order_status', args, opened);
+      expect(out.payload.next_action).toMatchObject({ type: 'do_not_pay', reason });
+      expect(out.raw).not.toMatch(NO_INSTRUCTION);
+    }
+    // Another product or total is seen while it still waits.
+    const early = await call('gift_order_status', { ...STATUS, total: '31' }, api({ status: 200, json: orderBody({ next_action: WAIT }) }).fn);
+    expect(early.payload.next_action).toEqual({ type: 'do_not_pay', reason: 'not_as_confirmed' });
+  });
+
   it('a stablecoin amount that does not fit the total is not shown', async () => {
-    const status = (amount: string, total = '30.5') => call('gift_order_status', { order_id: ORDER_ID }, api({ status: 200, json: orderBody({ total: usdc(total), next_action: { ...PAY, payment: { ...PAYMENT, amount } } }) }).fn);
+    const status = (amount: string, total = '30.5') => call('gift_order_status', { ...STATUS, total }, api({ status: 200, json: orderBody({ total: usdc(total), next_action: { ...PAY, payment: { ...PAYMENT, amount } } }) }).fn);
     for (const amount of ['30.499999', '0.30', '43.550001', '305', '30550000']) {
       const out = await status(amount);
       expect(out.payload.next_action, amount).toEqual({ type: 'do_not_pay', reason: 'amount_unexpected' });

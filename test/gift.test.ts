@@ -61,6 +61,15 @@ const quote = (b: Brand, status: 'payable' | 'indicative' = 'payable') => ({
 });
 /** Arguments of gift_create_order: the quote and what the user confirmed of it. unpaid() is always paid with USDC on Base. */
 const buy = (b: Brand, idempotency_key: string) => ({ quote_id: b.quoteId, product_id: b.product_id, total: b.total, chainId: '8453', tokenSymbol: 'USDC', idempotency_key });
+/** What gift_order_status needs for the instruction of an order: the values of the order itself, as if the user had confirmed exactly them. */
+const confirmedFor = (o: any) => {
+  const p = o?.next_action?.payment;
+  const text = (v: unknown, re: RegExp, other: string) => (typeof v === 'string' && re.test(v) ? v : other);
+  return {
+    product_id: text(o?.product_id, /^[a-z0-9_-]{1,128}$/, 'netflix-usa'), total: text(o?.total?.amount, /^[\d.]{1,60}$/, '30.81'),
+    chainId: text(p?.chainId, /^\d{1,12}$/, '8453'), tokenSymbol: text(p?.tokenSymbol, /^[A-Za-z0-9]{1,16}$/, 'USDC'),
+  };
+};
 /** An unpaid order as a list or a repeated create shows it: not as unpaid, no payment instruction, only where to read it. */
 const stored = (o: any) => ({ ...o, payment_status: 'not_refreshed', next_action: { type: 'read_order_status' } });
 /** What the tools return for a Router body: the same, without the free-text note. */
@@ -380,12 +389,12 @@ describe.each(BRANDS)('happy path: $name', (b) => {
 });
 
 describe('gift_list_orders', () => {
-  it('lists both brands unchanged', async () => {
+  it('lists both brands, without the stored claim state', async () => {
     const { fn, calls } = router();
     const out = await call('gift_list_orders', {}, fn);
     expect(calls[0]!.url).toBe(`${GIFT_ORIGIN}/v1/orders`);
     expect(calls[0]!.method).toBe('GET');
-    expect(out.payload).toEqual({ orders: BRANDS.map(ready) });
+    expect(out.payload).toEqual({ orders: BRANDS.map((b) => ({ ...ready(b), fulfillment_status: 'not_refreshed', next_action: { type: 'read_order_status' } })) });
     expect(out.summary).toMatch(/^2 order\(s\)/);
     expect(out.summary).toContain('Netflix');
     expect(out.summary).toContain('Steam');
@@ -979,7 +988,7 @@ describe('summaries never lead to a wrong payment', () => {
   const payOrder = (payment: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
     ...unpaid(b), ...extra, next_action: { type: 'pay', payment: { ...unpaid(b).next_action.payment, ...payment }, pay_by: '2026-12-08T10:50:00.000Z' },
   });
-  const status = async (order: unknown) => call('gift_order_status', { order_id: b.orderId }, fixed({ status: 200, json: order }).fn);
+  const status = async (order: unknown) => call('gift_order_status', { order_id: b.orderId, ...confirmedFor(order) }, fixed({ status: 200, json: order }).fn);
   const INVOICE = 'lnbc310u1' + 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'.repeat(20); // synthetic, 649 chars
 
   it('shows a long memo complete', async () => {
@@ -1689,7 +1698,7 @@ describe('a credential in any tool argument is refused before any request', () =
     gift_product_detail: { product_id: 'netflix-usa' },
     gift_quote: { product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', face_amount: '25', chainId: '8453', tokenSymbol: 'USDC' },
     gift_create_order: buy(BRANDS[0]!, 'key-00000001'),
-    gift_order_status: { order_id: BRANDS[0]!.orderId },
+    gift_order_status: { order_id: BRANDS[0]!.orderId, product_id: 'netflix-usa', total: '30.81', chainId: '8453', tokenSymbol: 'USDC' },
     gift_list_orders: {},
   };
 
@@ -1882,7 +1891,7 @@ describe('an amount is shown complete or not at all', () => {
   const b = BRANDS[0]!;
   const Q = { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' };
   const askQuote = (extra: Record<string, unknown>) => call('gift_quote', Q, fixed({ status: 200, json: { ...quote(b), ...extra } }).fn);
-  const askOrder = (extra: Record<string, unknown>) => call('gift_order_status', { order_id: b.orderId }, fixed({ status: 200, json: { ...unpaid(b), ...extra } }).fn);
+  const askOrder = (extra: Record<string, unknown>) => call('gift_order_status', { order_id: b.orderId, ...confirmedFor({ ...unpaid(b), ...extra }) }, fixed({ status: 200, json: { ...unpaid(b), ...extra } }).fn);
   const usdc = (amount: unknown) => ({ amount, currency: 'USDC' });
   /** `whole` integer digits and `frac` decimals, with a recognizable end. */
   const long = (whole: number, frac: number) => `${'9'.repeat(whole)}.${'1'.repeat(frac - 1)}7`;

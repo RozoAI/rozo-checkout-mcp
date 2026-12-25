@@ -205,7 +205,7 @@ and the server instructions do not mention them. The Router API has its own swit
 | `gift_product_detail` | `{ product_id }` | `GET /v1/catalog/{product_id}`: packages as last read from the supplier, the custom amount `range` when there is one, and the purchase schema (accepted `package_id` values and payment sources). `product_id` is 1 to 128 of `a-z 0-9 _ -`. Anonymous when the catalog is public. |
 | `gift_quote` | `{ product_id, package_id or face_amount, chainId, tokenSymbol }` | `POST /v1/quotes`, exactly one of `package_id` and `face_amount`: `payable` (has a `quote_id` to order before `expires_at`) or `indicative` (estimate only, cannot be ordered). Pays nothing, but each payable quote reserves a real supplier invoice: one quote per confirmed user choice, never to browse prices. The Router has no quote request that reserves nothing. |
 | `gift_create_order` | `{ quote_id, product_id, total, chainId, tokenSymbol, idempotency_key }` | `POST /v1/orders` with `payment_method: "wallet"`, `delivery: { channel: "chat" }` and the `Idempotency-Key` header. Only after the user has seen and confirmed the payable quote. `idempotency_key` is required: one new UUID per purchase confirmation, reused unchanged on any retry. `product_id`, `total`, `chainId` and `tokenSymbol` repeat the quote the user confirmed; they are not sent, only compared with the order. A new order returns the payment instruction in `next_action.payment`; the user pays it once from their own wallet. |
-| `gift_order_status` | `{ order_id }` | `GET /v1/orders/{order_id}`: the four separate stages `payment_status`, `payout`, `supplier_settlement`, `fulfillment_status`, and `next_action`. |
+| `gift_order_status` | `{ order_id, product_id?, total?, chainId?, tokenSymbol? }` | `GET /v1/orders/{order_id}`: the four separate stages `payment_status`, `payout`, `supplier_settlement`, `fulfillment_status`, and `next_action`. The payment instruction of an unpaid order needs the last four arguments, the values of the quote the user confirmed: they are not sent, only compared. |
 | `gift_list_orders` | none | `GET /v1/orders`: this buyer's orders, newest first (at most 20, no further pages), as last stored. Never with a payment instruction. |
 
 - Results carry the documented Router fields as structured JSON (`structuredContent`, also as JSON text)
@@ -235,10 +235,13 @@ and the server instructions do not mention them. The Router API has its own swit
   up here; the amount to send is only `next_action.payment.amount`.
 - Only a new order (201) and `gift_order_status` can hold a payment instruction. A list and a repeated
   `gift_create_order` return the stored order, which may have been paid since. They never show it as unpaid or
-  expired: `payment_status` is then `not_refreshed` and `next_action` is `{ type: "read_order_status" }`. Read the order
+  expired (`payment_status` is then `not_refreshed`) nor as ready to claim (`fulfillment_status` is then
+  `not_refreshed`), and `next_action` is `{ type: "read_order_status" }`. Read the order
   with `gift_order_status` before paying or ordering again; a list alone never shows that a new order is safe.
 - An order whose product, total, chain or token is not what the caller gave as confirmed shows `do_not_pay`
-  (`not_as_confirmed`). SOL has no price to compare with, so the user confirms that amount.
+  (`not_as_confirmed`), in `gift_create_order` and in `gift_order_status`. Without all four values `gift_order_status`
+  shows no instruction either (`confirmation_missing`, with their names in `pass`). An order that is created as `wait`
+  gets its instruction only this way. SOL has no price to compare with, so the user confirms that amount.
 - Two engineering guards of this server (constants in `src/gift.ts`, not Router rules):
   - `PAY_MARGIN_MS`, 2 minutes: no payment instruction in the last two minutes before `pay_by` (`window_closing`). A
     payment confirmed after `pay_by` is not applied automatically and needs manual review, and a transfer takes time to
@@ -258,6 +261,8 @@ and the server instructions do not mention them. The Router API has its own swit
   `amount_precision` (also when the instruction states none). SOL is accepted only with the token address `native`.
 - A quote whose product, package or face amount, chain or token is not the requested one is `not_orderable`
   (`quote_mismatch`), and so is one that does not repeat the product id or the chosen package id.
+- A quote answer that cannot be read or confirmed says that a supplier invoice may already be reserved and to ask for
+  the same quote at most once more.
 - A quote whose status is neither `payable` nor `indicative` is `OUTCOME_UNKNOWN`; an indicative one never has a `quote_id`.
 - A quote or order amount (face, total, fees, estimate) is shown complete or not at all. A payable quote with an
   amount that is not exact, or with a missing, invalid or past `expires_at`, becomes `status: "not_orderable"`

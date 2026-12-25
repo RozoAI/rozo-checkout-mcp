@@ -790,9 +790,11 @@ const PAY_MARGIN_MS = 2 * 60_000;
  * Otherwise a `pay` action becomes { type: "do_not_pay", reason } with no
  * payable field, in the structured result as well as in the summary.
  *
- * For a stored order (a list, a repeated create) see storedOrderView, which never lets a `pay` through.
+ * confirmed: what the caller says the user confirmed. Without it, or when the product, total, chain or token of the order
+ * differs, there is no instruction either. For a stored order (a list, a repeated create) see storedOrderView, which
+ * never lets a `pay` through.
  */
-function nextActionView(o: any, nowMs: number): Record<string, unknown> | undefined {
+function nextActionView(o: any, nowMs: number, confirmed: Confirmed | null): Record<string, unknown> | undefined {
   const na = o.next_action;
   if (na?.type === 'pay') {
     const chainId = na.payment?.chainId;
@@ -806,7 +808,10 @@ function nextActionView(o: any, nowMs: number): Record<string, unknown> | undefi
       : amountsComplete(orderFields(o)) ? null
       : 'instruction_invalid');
     const checked = reason ? { reason } : paymentOf(na, o.total);
-    return 'payment' in checked ? { type: 'pay', payment: checked.payment, pay_by: na.pay_by } : { type: 'do_not_pay', reason: checked.reason };
+    if (!('payment' in checked)) return { type: 'do_not_pay', reason: checked.reason };
+    if (!confirmed) return { type: 'do_not_pay', reason: 'confirmation_missing', pass: [...CONFIRMED_ARGS] };
+    if (!asConfirmed(orderFields(o), o, confirmed)) return { type: 'do_not_pay', reason: 'not_as_confirmed' };
+    return { type: 'pay', payment: checked.payment, pay_by: na.pay_by };
   }
   if (na?.type === 'open_owner_claim_page') {
     const url = typeof na.url === 'string' && /^https:\/\/(?:[a-z0-9-]+\.)*rozo\.ai\/claim-pk\/[0-9a-f-]{36}$/.test(na.url) && na.url.endsWith(`/${o.order_id}`) ? na.url : undefined;
@@ -815,36 +820,42 @@ function nextActionView(o: any, nowMs: number): Record<string, unknown> | undefi
   return fields({ type: oneOf('claim_with_guest_session', 'wait', 'requote', 'contact_support', 'none'), poll_after_seconds: count })(na);
 }
 
+/** An order that will ask for a payment later: the Router still prepares its instruction. */
+const notOpenYet = (o: any): boolean => o.next_action?.type === 'wait' && o.payment_status === 'awaiting_funds' && o.payment_detected !== true;
 /** An order the Router answered for just now: a new one (201), or one read by its id. */
-function orderView(raw: unknown, nowMs: number): Record<string, any> | undefined {
+function orderView(raw: unknown, nowMs: number, confirmed: Confirmed | null): Record<string, any> | undefined {
   const out = orderFields(raw);
   if (!out) return undefined;
-  const next = nextActionView(raw, nowMs);
+  const next = nextActionView(raw, nowMs, confirmed);
+  // Not open for payment yet: the product and total can be compared already, the source once there is an instruction.
+  if (confirmed && notOpenYet({ ...out, next_action: next }) && !asConfirmed(out, raw, confirmed)) return { ...out, next_action: { type: 'do_not_pay', reason: 'not_as_confirmed' } };
   return next ? { ...out, next_action: next } : out;
 }
 /** Reasons that rest on the stored state, or whose text lets the user pay elsewhere: a stored order may be paid already. */
-const STATE_REASONS: ReadonlySet<unknown> = new Set(['expired', 'window_closing', 'not_awaiting_payment', 'chain_not_offered_here']);
+const STATE_REASONS: ReadonlySet<unknown> = new Set(['expired', 'window_closing', 'not_awaiting_payment', 'chain_not_offered_here', 'confirmation_missing']);
 /**
  * An order as the Router stored it (a list, a repeated create), without a new look for a payment: it may have been
  * paid since. So it is never shown as unpaid or expired, nor with a payment instruction or the advice to quote again:
- * payment_status is then "not_refreshed" and next_action sends the caller to gift_order_status. What a stored order
- * says about a payment that was seen, a review or a finished order stays as it is.
+ * payment_status is then "not_refreshed" and next_action sends the caller to gift_order_status. Nor is it shown as
+ * ready to claim, because it may have been claimed since. What a stored order says about a payment that was seen, a
+ * review or a finished order stays as it is.
  */
 function storedOrderView(raw: unknown, nowMs: number): Record<string, any> | undefined {
-  const o = orderView(raw, nowMs);
+  const o = orderView(raw, nowMs, null);
   if (!o) return undefined;
   const seen = o.payment_status === 'received' || o.payment_status === 'review_required' || o.payment_detected === true || Object.hasOwn(o, 'paid');
   if (o.payment_status !== 'received' && o.payment_status !== 'review_required') o.payment_status = 'not_refreshed';
+  if (o.fulfillment_status === 'ready_to_claim') o.fulfillment_status = 'not_refreshed';
   if (o.payment_detected === false) delete o.payment_detected;
   const next = o.next_action, type = next?.type;
   const keep =
     type === 'do_not_pay' ? !STATE_REASONS.has(next.reason)
-    : type === 'contact_support' || (seen && type !== undefined && type !== 'pay' && type !== 'requote');
+    : type === 'contact_support' || (seen && (type === 'wait' || type === 'none'));
   return keep ? o : { ...o, next_action: { type: 'read_order_status' } };
 }
 /** One order fetched by its id: an answer for any other order, or without an id, is refused as a whole. */
-function requestedOrder(raw: unknown, id: string, nowMs: number): Record<string, any> | undefined {
-  const o = orderView(raw, nowMs);
+function requestedOrder(raw: unknown, id: string, nowMs: number, confirmed: Confirmed | null): Record<string, any> | undefined {
+  const o = orderView(raw, nowMs, confirmed);
   if (o && o.order_id?.toLowerCase() !== id.toLowerCase()) throw new OrderMismatch();
   return o;
 }
@@ -854,9 +865,16 @@ function ordersView(raw: any, nowMs: number): Record<string, any> | undefined {
   const orders = raw.orders.map((o: unknown) => storedOrderView(o, nowMs));
   return orders.some((o: any) => !o?.order_id) ? undefined : { orders };
 }
-/** What the user confirmed: the values of the payable quote, repeated in gift_create_order. */
+/** What the user confirmed: the values of the payable quote, repeated in gift_create_order and gift_order_status. */
 interface Confirmed { product_id: string; total: string; chainId: string; tokenSymbol: string }
-/** Whether a created order (view, and raw for its instruction) is the confirmed one. The order itself does not name its quote. */
+const CONFIRMED_ARGS = ['product_id', 'total', 'chainId', 'tokenSymbol'] as const;
+/** The confirmed values of a call, or null unless all four are there. */
+function confirmedOf(args: { product_id?: string; total?: string; chainId?: string | number; tokenSymbol?: string }): Confirmed | null {
+  const { product_id, total, chainId, tokenSymbol } = args;
+  if (product_id === undefined || total === undefined || chainId === undefined || tokenSymbol === undefined) return null;
+  return { product_id: product_id.trim(), total: total.trim(), chainId: String(chainId), tokenSymbol: tokenSymbol.toUpperCase() };
+}
+/** Whether an order (view, and raw for its instruction) is the confirmed one. The order itself does not name its quote. */
 function asConfirmed(o: any, raw: any, c: Confirmed): boolean {
   const p = raw?.next_action?.type === 'pay' ? raw.next_action.payment : undefined;
   return (
@@ -872,7 +890,7 @@ function summarizeOrder(o: any): string {
     `payment_status ${s(o?.payment_status)}; payout ${s(o?.payout?.status)}; supplier_settlement ${s(o?.supplier_settlement?.status)}; ` +
     `fulfillment_status ${s(o?.fulfillment_status)}.`;
   if (o?.payment_detected === true) return `${head} ${PAYMENT_SEEN}`;
-  return `${head} ${nextActionText(o?.next_action)}`;
+  return `${head} ${nextActionText(o?.next_action)}${notOpenYet(o) ? NOT_OPEN_YET : ''}`;
 }
 
 /**
@@ -882,6 +900,8 @@ function summarizeOrder(o: any): string {
  */
 const PAYMENT_SEEN =
   'Next: funds were already seen for this order and are being confirmed. Do NOT pay again and do not create a replacement order; check again later with gift_order_status.';
+const NOT_OPEN_YET =
+  ' The payment instruction is not ready, so its network and coin are not checked yet. For it, call gift_order_status with this order_id and the product_id, total, chainId and tokenSymbol of the quote the user confirmed.';
 const ASK_SUPPORT = `if it stays like this, contact Rozo support (${SUPPORT.email}) with the order_id.`;
 /** Reasons of a do_not_pay action (see nextActionView). */
 const DO_NOT_PAY: Record<string, string> = {
@@ -901,7 +921,10 @@ const DO_NOT_PAY: Record<string, string> = {
   window_closing: `Next: do NOT pay. The payment window is about to close, and a payment that is confirmed too late is not applied automatically. If nothing was sent, wait until this order has expired and get a new quote with gift_quote; if a payment was sent, do not pay again and check gift_order_status.`,
   not_as_confirmed:
     'Next: do NOT pay. The product, total or payment source of this order is not the one given as confirmed by the user; perhaps another quote_id was used. Do not create another order now. ' +
-    'Tell the user what this order is for. Only if they want exactly this order, read it with gift_order_status and get their confirmation of its payment instruction.',
+    'Tell the user what this order is for. Never try other values to make the instruction appear: only if the user says that they want this order, and names its product, total, network and coin, call gift_order_status with those.',
+  confirmation_missing:
+    'Next: do NOT pay yet. The payment instruction is shown only when it can be compared with what the user confirmed. Call gift_order_status again with this order_id and product_id, total, chainId and tokenSymbol (total is total.amount of the quote). ' +
+    'Take them from the quote the user confirmed, not from this answer; if you do not have them, ask the user. If a payment was already sent, do NOT pay again.',
   memo_missing:
     `Next: do NOT pay. Payments on this network can need a memo or comment, and the instruction came without one, so a payment might not be credited. The user can check this order on the Rozo gift page, or contact Rozo support (${SUPPORT.email}) with the order_id.`,
   not_awaiting_payment: `Next: do NOT pay. This order is not waiting for a payment. Check gift_order_status again; ${ASK_SUPPORT}`,
@@ -922,7 +945,7 @@ function nextActionText(na: any): string {
     );
   }
   if (type === 'read_order_status') {
-    return 'Next: this is the stored order; it does not show whether it was paid since. Before the user pays or orders again, call gift_order_status with this order_id for the live state and the payment instruction. If the user has already sent a payment, do NOT pay again.';
+    return 'Next: this is the stored order; it does not show whether it was paid since. Before the user pays or orders again, call gift_order_status with this order_id for the live state; for a payment instruction it also needs the product_id, total, chainId and tokenSymbol the user confirmed. If the user has already sent a payment, do NOT pay again. Whether the card can be claimed also comes only from gift_order_status; claiming is done by the original buyer on the Rozo claim page.';
   }
   if (type === 'open_owner_claim_page') {
     return (
@@ -1009,16 +1032,19 @@ function rangeText(r: any): string {
   return `from ${s(r?.min)} to ${s(r?.max)} ${s(r?.currency)} in steps of ${s(r?.step)}`;
 }
 
+/** Said with every quote answer that cannot be read or confirmed: the quote may exist at the Router all the same. */
+const INVOICE_MAYBE = 'A supplier invoice may already be reserved for it and counts toward the limits, so ask for the same quote at most once more, after a minute; do not try other amounts or coins to get around this. The user can also buy on the Rozo website.';
+
 function summarizeQuote(q: any): string {
   const base = `Quote for ${s(q?.product_id)} ${choiceText(q)}: face ${money(q?.face)}, total ${money(q?.total)}${feeText(q)}${q?.source_estimate ? `; estimated amount to send ${money(q.source_estimate)}` : ''}; source ${s(q?.source?.tokenSymbol)} on ${chainLabel(q?.source?.chainId)}.`;
   if (q?.status === 'not_orderable' && q.reason === 'quote_mismatch') {
-    return 'The answer is not clearly a quote for what was asked, so do NOT ask the user to confirm it and do not order it. Try gift_quote again later, or the user can buy on the Rozo website.';
+    return 'The answer is not clearly a quote for what was asked, so do NOT ask the user to confirm it and do not order it. ' + INVOICE_MAYBE;
   }
   if (q?.status === 'not_orderable' && q.reason === 'expired') {
     return `Quote for ${s(q.product_id)}: it has already expired, so do NOT ask the user to confirm it and do not order it. Request one new quote with gift_quote only if the user still wants to buy.`;
   }
   if (q?.status === 'not_orderable') {
-    return `Quote for ${s(q.product_id)}: it cannot be shown exactly here, so do NOT ask the user to confirm it and do not order it. Try gift_quote again later, or the user can buy on the Rozo website.`;
+    return `Quote for ${s(q.product_id)}: it cannot be shown exactly here, so do NOT ask the user to confirm it and do not order it. ${INVOICE_MAYBE}`;
   }
   if (q?.status === 'payable') {
     return (
@@ -1094,7 +1120,13 @@ const ORDER_SHAPES = {
     tokenSymbol: TOKEN_ARG.describe('source.tokenSymbol of that quote.'),
     idempotency_key: arg(128).describe('One UUID per purchase confirmation (8 to 128 chars of A-Z a-z 0-9 _ -, never containing gb_, ak_ or ac_). Reuse it unchanged on retries.'),
   },
-  gift_order_status: { order_id: arg(64).describe('order_id from gift_create_order or gift_list_orders.') },
+  gift_order_status: {
+    order_id: arg(64).describe('order_id from gift_create_order or gift_list_orders.'),
+    product_id: arg(128).optional().describe('product_id of the quote the user confirmed. Send it with total, chainId and tokenSymbol to get the payment instruction of an unpaid order; without all four there is none.'),
+    total: arg(60).optional().describe('total.amount of the quote the user confirmed, for example "30.5".'),
+    chainId: CHAIN_ARG.optional().describe('source.chainId of the quote the user confirmed.'),
+    tokenSymbol: TOKEN_ARG.optional().describe('source.tokenSymbol of the quote the user confirmed.'),
+  },
   gift_list_orders: {},
 };
 
@@ -1290,7 +1322,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'An indicative quote cannot be ordered. Needs the buyer credential on the MCP connection. ' +
         'idempotency_key is required: generate one new UUID per purchase confirmation and reuse exactly the same key (and quote_id) on any retry of that confirmation; ' +
         'never retry with a different key. product_id, total, chainId and tokenSymbol repeat what the user confirmed; an order that differs is not shown for payment. ' +
-        'If the outcome is unknown, do not pay and do not start another purchase: repeat this same call or check gift_list_orders. The result holds the payment instruction (next_action.payment); a next_action of type do_not_pay means the order must not be paid. The user pays it once from their own wallet. ' +
+        'If the outcome is unknown, do not pay and do not start another purchase: repeat this same call or check gift_list_orders. The result holds the payment instruction (next_action.payment); a next_action of type do_not_pay means the order must not be paid. If it is still wait, the instruction comes later from gift_order_status, called with the same product_id, total, chainId and tokenSymbol. The user pays it once from their own wallet. ' +
         'The card code is never returned here; when ready, only the original buyer claims it on the owner claim page with their Passkey.',
       inputSchema: ORDER_SHAPES.gift_create_order,
       annotations: { title: 'Order a gift card', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -1310,7 +1342,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
           'idempotency_key must not contain gb_, ak_ or ac_: it looks like a credential. Credentials belong on the MCP connection, never in a tool argument. Use a fresh UUID.',
         );
       }
-      const confirmed: Confirmed = { product_id: product_id.trim(), total: total.trim(), chainId: String(chainId), tokenSymbol: tokenSymbol.toUpperCase() };
+      const confirmed = confirmedOf({ product_id, total, chainId, tokenSymbol })!;
       if (!PRODUCT_RE.test(confirmed.product_id)) return fail('BAD_VALUE', PRODUCT_ID_HELP);
       if (atto(confirmed.total) === null) return fail('BAD_VALUE', 'total must be total.amount of the payable quote, a plain decimal such as "30.5".');
       const refusal = sourceRefusal(confirmed.chainId, confirmed.tokenSymbol);
@@ -1324,7 +1356,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         // The documented order has no quote_id. If the Router sends one, it has to be the one ordered here.
         if (res.json && typeof res.json === 'object' && Object.hasOwn(res.json, 'quote_id') && res.json.quote_id !== qid) return fail('ORDER_MISMATCH', ORDER_MISMATCH, keyInfo);
         // Only 201 is a new order; anything else returns the stored one.
-        const payload = (res.status === 201 ? orderView : storedOrderView)(res.json, now());
+        const payload = res.status === 201 ? orderView(res.json, now(), confirmed) : storedOrderView(res.json, now());
         if (!payload?.order_id) return fail('OUTCOME_UNKNOWN', UNKNOWN_CREATE, { ...keyInfo, httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
         if (payload.next_action?.type !== 'do_not_pay' && !asConfirmed(payload, res.json, confirmed)) payload.next_action = { type: 'do_not_pay', reason: 'not_as_confirmed' };
         const replay = res.status !== 201 ? ' (existing order for this quote; not a new purchase)' : '';
@@ -1341,16 +1373,17 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       title: 'Gift card order status',
       description:
         'Read one gift card order: payment_status, payout, supplier_settlement and fulfillment_status (four separate stages) and next_action. Read only. ' +
+        'To get the payment instruction of an unpaid order, also pass product_id, total, chainId and tokenSymbol of the quote the user confirmed: it is shown only when the order matches them. ' +
         'Needs the buyer credential on the MCP connection. Never returns the card code.',
       inputSchema: ORDER_SHAPES.gift_order_status,
       annotations: { title: 'Gift card order status', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    async ({ order_id }) => {
+    async ({ order_id, product_id, total, chainId, tokenSymbol }) => {
       const cred = requiredCred();
       if (typeof cred !== 'string') return cred;
       const id = order_id.trim();
       if (!UUID_RE.test(id)) return fail('BAD_VALUE', 'order_id must be a UUID.');
-      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, (raw) => requestedOrder(raw, id, now()), summarizeOrder);
+      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, (raw) => requestedOrder(raw, id, now(), confirmedOf({ product_id, total, chainId, tokenSymbol })), summarizeOrder);
     },
   );
 
