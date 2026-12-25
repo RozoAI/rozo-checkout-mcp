@@ -30,7 +30,7 @@ text change the patch version. "Hidden" tools are not registered on the public s
 ### Changed
 
 - Gift card tools: the setup guidance names https://rozo.ai/connect-agent, the need for a client with custom request
-  headers, and how long a token works.
+  headers or a bearer token, and how long a token works.
 
 ## [0.8.0] - 2026-12-25
 
