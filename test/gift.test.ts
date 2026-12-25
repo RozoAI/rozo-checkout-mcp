@@ -59,8 +59,8 @@ const quote = (b: Brand, status: 'payable' | 'indicative' = 'payable') => ({
   network_fee_note: 'total is the Base USDC amount the order settles. The source network and bridge fee is added on the source side and shown in next_action.payment.amount after the order is created.',
   expires_at: status === 'payable' ? '2026-12-08T10:15:00.000Z' : null,
 });
-/** Arguments of gift_create_order: the quote and what the user confirmed of it. unpaid() is always paid with USDC on Base. */
-const buy = (b: Brand, idempotency_key: string) => ({ quote_id: b.quoteId, product_id: b.product_id, total: b.total, chainId: '8453', tokenSymbol: 'USDC', idempotency_key });
+/** Arguments of gift_create_order: the quote and what the user confirmed of it. The chain is the one of the quote and of unpaid(). */
+const buy = (b: Brand, idempotency_key: string) => ({ quote_id: b.quoteId, product_id: b.product_id, total: b.total, chainId: b.chainId, tokenSymbol: 'USDC', idempotency_key });
 /** What gift_order_status needs for the instruction of an order: the values of the order itself, as if the user had confirmed exactly them. */
 const confirmedFor = (o: any) => {
   const p = o?.next_action?.payment;
@@ -79,9 +79,10 @@ const orderBase = (b: Brand) => ({
   face: { amount: b.face, currency: 'USD' }, total: { amount: b.total, currency: 'USDC' }, service_fee: { amount: b.fee, currency: 'USDC', bps: 100 },
   created_at: '2026-12-08T10:00:00.000Z', updated_at: '2026-12-08T10:00:00.000Z',
 });
+const USDC_ON: Record<string, string> = { '8453': '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', '42161': BRIDGE_CHAINS.arbitrum.usdc };
 const unpaid = (b: Brand) => ({
   ...orderBase(b), payment_status: 'awaiting_funds', payout: { status: 'none' }, supplier_settlement: { status: 'none' }, fulfillment_status: 'pending',
-  next_action: { type: 'pay', payment: { rozoPaymentId: '9ca1bdd2-139a-4960-86c8-023134987fa2', chainId: '8453', tokenSymbol: 'USDC', tokenAddress: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', amount: b.paid, receiverAddress: '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd' }, pay_by: '2026-12-08T10:50:00.000Z' },
+  next_action: { type: 'pay', payment: { rozoPaymentId: '9ca1bdd2-139a-4960-86c8-023134987fa2', chainId: b.chainId, tokenSymbol: 'USDC', tokenAddress: USDC_ON[b.chainId]!, amount: b.paid, receiverAddress: '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd' }, pay_by: '2026-12-08T10:50:00.000Z' },
 });
 const ready = (b: Brand) => ({
   ...orderBase(b), payment_status: 'received', paid: { amount: b.paid, currency: 'USDC' }, payout: { status: 'completed', tx_hash: '0x' + '1'.repeat(64) },
@@ -347,6 +348,27 @@ describe.each(BRANDS)('happy path: $name', (b) => {
     expect(out.summary).toMatch(/explicit confirmation before calling gift_create_order/);
   });
 
+  it('one purchase stays on its chain: quote, order and status, each built from the answer before', async () => {
+    const { fn, calls } = router(unpaid);
+    const quoted = await call('gift_quote', { product_id: b.product_id, package_id: b.pkg, chainId: b.chainId, tokenSymbol: 'USDC' }, fn);
+    const q = quoted.payload;
+    expect(q).toMatchObject({ status: 'payable', source: { chainId: b.chainId, tokenSymbol: 'USDC' } });
+    const confirmed = { product_id: q.product_id, total: q.total.amount, chainId: q.source.chainId, tokenSymbol: q.source.tokenSymbol };
+    const made = await call('gift_create_order', { quote_id: q.quote_id, ...confirmed, idempotency_key: 'key-00000001' }, fn);
+    expect(calls[1]!.body.quote_id).toBe(q.quote_id);
+    const read = await call('gift_order_status', { order_id: made.payload.order_id, ...confirmed }, fn);
+    for (const out of [made, read]) {
+      expect(out.payload.next_action).toMatchObject({ type: 'pay', payment: { chainId: b.chainId, tokenSymbol: 'USDC', tokenAddress: USDC_ON[b.chainId] } });
+      expect(out.payload.total.amount).toBe(q.total.amount);
+      expect(out.summary).toContain(`(chainId ${b.chainId})`);
+    }
+    // The other brand's chain is not the confirmed one.
+    const other = b.chainId === '8453' ? '42161' : '8453';
+    const wrong = await call('gift_order_status', { order_id: made.payload.order_id, ...confirmed, chainId: other }, fn);
+    expect(wrong.payload.next_action).toEqual({ type: 'do_not_pay', reason: 'not_as_confirmed' });
+    expect(calls).toHaveLength(4);
+  });
+
   it('gift_create_order sends wallet/chat and the Idempotency-Key exactly; shows only the server payment instruction', async () => {
     const { fn, calls } = router();
     const key = `idem-57d21ead-eb5c-4c8e-a744-9a241e988eb1-${b.name}`;
@@ -361,7 +383,7 @@ describe.each(BRANDS)('happy path: $name', (b) => {
     expect(out.payload).toEqual(unpaid(b));
     for (const stage of ['payment_status', 'payout', 'supplier_settlement', 'fulfillment_status', 'next_action']) expect(out.payload).toHaveProperty(stage);
     expect(out.summary).toContain('payment_status awaiting_funds; payout none; supplier_settlement none; fulfillment_status pending');
-    expect(out.summary).toContain(`pay exactly ${b.paid} USDC on Base (chainId 8453)`);
+    expect(out.summary).toContain(`pay exactly ${b.paid} USDC on ${b.chainId === '8453' ? 'Base' : 'Arbitrum'} (chainId ${b.chainId})`);
     expect(out.summary).toContain('to 0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd');
     expect(out.summary).toContain('by 2026-12-08T10:50:00.000Z');
   });
@@ -1057,7 +1079,7 @@ describe('summaries never lead to a wrong payment', () => {
       { chainId: '1600', tokenSymbol: 'USDT' }, { chainId: '9133', tokenSymbol: 'ZEC', tokenAddress: '' }, { chainId: '9000' }, { chainId: '2' }, { chainId: 'base' }, { chainId: '' }, { chainId: ' 8453' },
     ]) {
       for (const memo of [{}, { memo: '12345678' }, { memo: '' }]) {
-        await refuse(payOrder({ ...p, ...memo }), 'chain_not_offered_here', /pay it on the page where they created the order/);
+        await refuse(payOrder({ ...p, ...memo }), 'chain_not_offered_here', /If you already sent a payment for this order, do not pay again; check the order on the page where it was created, or contact Rozo support.*Only if nothing was sent can the user pay it/);
       }
       expect((await status(payOrder(p))).raw).not.toMatch(/lnbc|qpzry9x8|GAAAA/i);
     }
@@ -1382,7 +1404,7 @@ describe('summaries never lead to a wrong payment', () => {
     }
     for (const at of [expires, expires + 1]) {
       vi.setSystemTime(at);
-      await refused({}, 'expired', /already expired.*do not order it/);
+      await refused({}, 'expired', /already expired.*do not order it.*Only if the user still wants to buy.*invoice may already be reserved.*at most once more/);
     }
   });
 

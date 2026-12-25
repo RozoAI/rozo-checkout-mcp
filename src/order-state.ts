@@ -104,6 +104,11 @@ export function isBridgeOrder(o: any): boolean {
   return o?.appId === BRIDGE_APP_ID && typeof o.orderId === 'string' && o.orderId.startsWith(BRIDGE_ORDER_PREFIX);
 }
 
+/** Does this order carry at least one of the two marks? The other one may be lost, so payment_status never asks for a top-up then. */
+export function hasBridgeMark(o: any): boolean {
+  return (typeof o?.appId === 'string' && o.appId.trim() === BRIDGE_APP_ID) || (typeof o?.orderId === 'string' && o.orderId.startsWith(BRIDGE_ORDER_PREFIX));
+}
+
 /**
  * Is this order positively not one of bridge_create_order: another app's, or one of the shared app with another kind of
  * orderId? An appId or orderId that is missing, empty or not a string proves nothing, so it is not enough.
@@ -160,6 +165,10 @@ export function parseExpiry(v: unknown): number {
   return typeof v === 'string' ? Date.parse(v) : NaN;
 }
 
+/** Never a top-up, also when the API allows one. */
+export const underpaidNoTopUp = (u: NonNullable<ReturnType<typeof unsettledPayin>>): string =>
+  `The amount received was short: ${u.received} of ${u.expected} ${u.currency ?? ''}. Do NOT send more, do NOT pay again and do not create a new order. ${CONTACT}`;
+
 /** State and advice of an order. Money that arrived is read the same way as in payment_status. */
 export function bridgeState(o: Record<string, any>, nowMs: number): { state: State; guidance: string } {
   const status = o.status;
@@ -172,7 +181,7 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
   const unsettled = unsettledPayin(o);
   // Never a top-up, also when the API allows one: the deposit address is not validated again here.
   if (unsettled?.kind === 'underpaid') {
-    return { state: 'needs_review', guidance: `The amount received was short: ${unsettled.received} of ${unsettled.expected} ${unsettled.currency ?? ''}. Do NOT send more, do NOT pay again and do not create a new order. ${CONTACT}` };
+    return { state: 'needs_review', guidance: underpaidNoTopUp(unsettled) };
   }
   if (unsettled) return { state: 'needs_review', guidance: unsettledGuidance(unsettled) };
   if (status === 'payment_payout_review') {

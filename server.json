@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.RozoAI/checkout",
   "title": "Rozo Checkout",
-  "description": "Pay OpenRouter with USDC, USDT, ETH, BNB, SOL, BTC and more. Bridge USDC between Base and Stellar.",
+  "description": "Pay OpenRouter and other AI services with USDC, ETH, BTC and more. Bridge USDC Base <-> Stellar.",
   "version": "0.8.0",
   "websiteUrl": "https://checkout.rozo.ai",
   "repository": {

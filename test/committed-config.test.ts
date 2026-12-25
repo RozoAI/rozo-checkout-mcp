@@ -4,7 +4,6 @@ import { readFileSync } from 'node:fs';
 import worker, { type Env } from '../src/index';
 import { INTENTS_BASE } from '../src/api';
 import { fromMicros, toMicros } from '../src/bridge';
-import { COINBASE_LINK_NOTE } from '../src/merchants';
 
 /* What the public server does with the [vars] committed in wrangler.toml. The other tests set their own flags. */
 
@@ -112,8 +111,6 @@ describe('the committed configuration', () => {
 });
 
 describe('public wording', () => {
-  const flat = (path: string) => read(path).replace(/\s+/g, ' ');
-
   it('the terms of the bridge are in the instructions and in the tool descriptions', async () => {
     const instructions = await instructionsOf(COMMITTED);
     const tools = await listed(COMMITTED);
@@ -126,18 +123,6 @@ describe('public wording', () => {
     for (const text of [instructions, of('bridge_create_order'), of('bridge_status')]) expect(text).toContain('refunds are handled manually by support (hi@rozo.ai)');
     // The number is the configured one, not a second copy.
     expect(await instructionsOf({ ...COMMITTED, BRIDGE_MAX_ORDER_USD: '25' })).toContain('Limit: 25 USDC per order');
-  });
-
-  it('one statement on Coinbase links, the same everywhere', async () => {
-    const tools = await listed(COMMITTED);
-    for (const name of ['quote_invoice', 'create_deposit_order', 'list_crypto_merchants']) {
-      expect(tools.find((t) => t.name === name).description).toContain(COINBASE_LINK_NOTE);
-    }
-    expect(await instructionsOf(COMMITTED)).toContain(COINBASE_LINK_NOTE);
-    for (const path of ['README.md', 'public/llms.txt']) {
-      expect(flat(path)).toContain(COINBASE_LINK_NOTE);
-      expect(flat(path).replace(COINBASE_LINK_NOTE, '')).not.toMatch(/venice/i);
-    }
   });
 
   it('server.json has the released version and a description the registry accepts (100 characters)', () => {

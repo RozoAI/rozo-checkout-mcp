@@ -208,10 +208,6 @@ export function payVia(m: Merchant): PayVia {
 /** The one place a response names the link format this server takes. */
 export const PAY_HERE_HOW_TO =
   "Paste the service's payment link (a payments.coinbase.com link) into quote_invoice, then create_deposit_order with any coin from supported_coins.";
-/** The one public statement on Coinbase links of services other than OpenRouter. README.md and public/llms.txt repeat it. */
-export const COINBASE_LINK_NOTE =
-  'Rozo Checkout MCP handles Coinbase payment links and payment sessions. Links of this kind from services such as OpenRouter and Venice AI can be submitted for a quote; ' +
-  'whether a given link can be paid is decided by the quote result. Venice AI top-ups have not been tested end to end.';
 const PAY_HERE_SHORT = "Paste the service's payment link into quote_invoice, then create_deposit_order with any coin from supported_coins.";
 export const NO_EXTRA_ACCOUNT = 'No extra account needed.';
 

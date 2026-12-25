@@ -4,8 +4,9 @@ import { INTENTS_BASE, MPP_BASE } from '../src/api';
 import main from './fixtures/live-output.json';
 
 /**
- * payment_status and create_deposit_order on every order that is not positively a bridge order. The fixture holds the
+ * payment_status on orders of another app, and create_deposit_order on every order that is not positively a bridge order. The fixture holds the
  * answers of the source at 6461b5f, before the bridge rules were hardened: bridge work must not change a byte of them.
+ * Orders with one bridge mark and orders that cannot be told are in bridge-marks.test.ts.
  * A deliberate change of these tools needs a new fixture.
  */
 const NOW = Date.parse('2026-12-25T00:00:00.000Z');
@@ -35,9 +36,11 @@ const ORIGINS: Record<string, unknown>[] = [
   {}, { appId: 'merchant_x' }, { appId: 'merchant_x', orderId: null }, { appId: 'merchant_x', orderId: BRIDGE_ID }, { appId: null, orderId: BRIDGE_ID }, { appId: '', orderId: BRIDGE_ID }, { appId: ['rozoAgent'], orderId: BRIDGE_ID },
   { appId: 'rozoAgent' }, { appId: 'rozoAgent', orderId: null }, { appId: 'rozoAgent', orderId: '' }, { appId: 'rozoAgent', orderId: 1 }, { appId: 'rozoAgent', orderId: [BRIDGE_ID] }, { appId: 'rozoAgent', orderId: 'scan_1' }, { appId: 'rozoAgent', orderId: 'x' + BRIDGE_ID },
 ];
-const TOOLS: [string, Record<string, unknown>][] = [
-  ['payment_status', { rozoPaymentId: ID }],
-  ['create_deposit_order', { url: LINK, chainId: '900', tokenSymbol: 'USDT' }],
+/** Positively another app's, and no bridge mark. */
+const OTHER: Record<string, unknown>[] = [{ appId: 'merchant_openrouter' }, { appId: 'merchant_openrouter', orderId: 'pl_01TEST' }, { appId: 'merchant_x' }, { appId: 'merchant_x', orderId: null }, { appId: 'merchant_x', orderId: 'x' + BRIDGE_ID }];
+const TOOLS: [string, Record<string, unknown>, Record<string, unknown>[]][] = [
+  ['payment_status', { rozoPaymentId: ID }, OTHER],
+  ['create_deposit_order', { url: LINK, chainId: '900', tokenSymbol: 'USDT' }, ORIGINS],
 ];
 
 async function answer(tool: string, args: unknown, payment: unknown): Promise<string> {
@@ -63,17 +66,17 @@ describe('live tools answer as before on orders that are not bridge orders', () 
   beforeEach(() => void vi.useFakeTimers({ now: NOW, toFake: ['Date'] }));
   afterEach(() => void vi.useRealTimers());
 
-  for (const [tool, args] of TOOLS) {
+  for (const [tool, args, origins] of TOOLS) {
     const want = (main as Record<string, { answers: unknown[]; cases: number[] }>)[tool]!;
     const expected = (i: number) => JSON.stringify(want.answers[want.cases[i]!], null, 2);
 
-    it(`${tool}: every case, without an appId and orderId`, async () => {
+    it(`${tool}: every case`, async () => {
       expect(want.cases).toHaveLength(CASES.length);
-      for (const [i, c] of CASES.entries()) expect([i, await answer(tool, args, c)]).toEqual([i, expected(i)]);
+      for (const [i, c] of CASES.entries()) expect([i, await answer(tool, args, { ...c, ...origins[0] })]).toEqual([i, expected(i)]);
     }, 30_000);
 
-    it(`${tool}: every appId and orderId that is not positively a bridge order`, async () => {
-      for (const origin of ORIGINS) for (const [i, c] of CASES.entries()) if (i % 4 === 0 || c.amountMismatch) expect([origin, i, await answer(tool, args, { ...c, ...origin })]).toEqual([origin, i, expected(i)]);
+    it(`${tool}: every appId and orderId`, async () => {
+      for (const origin of origins) for (const [i, c] of CASES.entries()) if (i % 4 === 0 || c.amountMismatch) expect([origin, i, await answer(tool, args, { ...c, ...origin })]).toEqual([origin, i, expected(i)]);
     }, 30_000);
   }
 });

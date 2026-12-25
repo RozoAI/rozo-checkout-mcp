@@ -269,6 +269,16 @@ describe('gift_create_order', () => {
     expect(old.raw).not.toMatch(/expired|gift_quote/);
   });
 
+  it('replayed (200): a review, a finished or a paid order says that it may be out of date', async () => {
+    for (const [name, extra] of STATES) {
+      const out = await call('gift_create_order', CREATE, api({ status: 200, json: orderBody(extra) }).fn);
+      expect(out.summary, name).toMatch(/(may be out of date: call gift_order_status with this order_id|Before the user pays or orders again, call gift_order_status with this order_id).*not a new purchase\)$/);
+      expect(out.raw).not.toMatch(NO_INSTRUCTION);
+      const made = await call('gift_create_order', CREATE, api({ status: 201, json: orderBody(extra) }).fn);
+      expect(made.summary, name).not.toMatch(/out of date/);
+    }
+  });
+
   it('the price changed or the quote ended (409): requote, nothing to pay', async () => {
     for (const reason of ['pricing_changed', 'quote_expired', 'settlement_changed', 'source_unavailable', 'limit_exceeded', 'quote_not_payable']) {
       const out = await call('gift_create_order', CREATE, api({ status: 409, json: { error: 'REQUOTE_REQUIRED', reason } }).fn);

@@ -15,6 +15,7 @@ text change the patch version. "Hidden" tools are not registered on the public s
   ready to claim; `gift_order_status` has the live state.
 - Gift order tools (hidden): a custom amount is checked against range and step before a quote, and an unreadable quote or
   order answer is an unknown outcome with what to do next.
+- Gift order tools (hidden): clearer warnings for an order on a chain not offered here, an expired quote and a repeated create.
 - Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
 
 ## [0.8.0] - 2026-12-25
@@ -30,8 +31,7 @@ text change the patch version. "Hidden" tools are not registered on the public s
 
 ### Changed
 
-- `quote_invoice`, `create_deposit_order`, `list_crypto_merchants` and the server instructions say which Coinbase links can be
-  submitted for a quote. Text only.
+- `payment_status` applies the bridge rules to orders carrying either bridge mark.
 - `bridge_status` with a `quoteId` compares the unpaid order with the quote, the recipient address
   included, and says not to pay an order that differs. With only a `rozoPaymentId` it says first that it cannot check this.
 - Bridge tools: `PRICE_CHANGED`, `QUOTE_EXPIRED` and `QUOTE_CHANGED` say not to pay again if a payment was already

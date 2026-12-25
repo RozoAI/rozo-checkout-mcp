@@ -34,15 +34,17 @@ import {
   bridgeMoneyDetected,
   bridgeState,
   fundsSeen,
+  hasBridgeMark,
   isBounced,
   isBridgeOrder,
   moneyDetected,
+  underpaidNoTopUp,
   unsettledGuidance,
   unsettledPayin,
 } from './order-state';
 import { SUPPORT, normalizeContactEmail } from './support';
 import { paymentOptions } from './payment-options';
-import { COINBASE_LINK_NOTE, NOT_FOUND_MESSAGE, findMerchant, listMerchants, loadDirectory, resolveMerchant } from './merchants';
+import { NOT_FOUND_MESSAGE, findMerchant, listMerchants, loadDirectory, resolveMerchant } from './merchants';
 
 /** Minimum time left on both the Rozo order and the Coinbase link before we hand out a deposit. */
 export const MIN_REMAINING_MS = 10 * 60 * 1000;
@@ -440,8 +442,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         'Answers what a specific OpenRouter top-up or other AI service invoice charges, whether it can still be paid through Rozo Checkout, and which coins can pay it. ' +
         'Takes the payment link URL and returns the merchant, invoice amount, callerPays (the total USD charged: invoice plus the Rozo service fee; also callerPaysAtomicUsdc in 6-decimal units), ' +
         'the breakdown original (invoice face value), serviceFee and feeBps (fee rate in basis points, 100 = 1%), the link expiry, payability and supportedSources: the coins THIS invoice can be paid with. ' +
-        'The exact amount to send in a given coin, which adds bridge and network fees, or the FX spread on a native coin, on top of callerPays, comes from create_deposit_order. Offer a native coin (ETH, BNB, POL, SOL, and the Beta LTC, DOGE, BCH) only when it appears in supportedSources. Creates nothing and moves no funds. ' +
-        COINBASE_LINK_NOTE,
+        'The exact amount to send in a given coin, which adds bridge and network fees, or the FX spread on a native coin, on top of callerPays, comes from create_deposit_order. Offer a native coin (ETH, BNB, POL, SOL, and the Beta LTC, DOGE, BCH) only when it appears in supportedSources. Creates nothing and moves no funds.',
       inputSchema: { url: linkUrlSchema },
       annotations: { title: 'Quote an AI service invoice', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -494,9 +495,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         'For TRON or TON the result carries the receiving address, the exact amount, the TON comment when one is required, the fees and expiresAt, and no rozoPaymentId: track it with payment_status and the url. ' +
         NATIVE_NOTE +
         ' ' +
-        TRON_TON_NOTE +
-        ' ' +
-        COINBASE_LINK_NOTE,
+        TRON_TON_NOTE,
       inputSchema: {
         url: linkUrlSchema,
         chainId: z
@@ -748,22 +747,28 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const id = assertRozoPaymentId(rozoPaymentId);
         const payment = await ctx.api.getPayment(id);
         // A bridge order pays a wallet, not an invoice: the bridge rules decide, and they never ask for a top-up.
-        const bridge = isBridgeOrder(payment) ? bridgeState(payment, now()) : null;
+        const bothMarks = isBridgeOrder(payment);
+        const marked = hasBridgeMark(payment);
         let router: any = null;
         try {
-          if (!bridge) router = await ctx.api.invoiceStatus(id);
+          if (!bothMarks) router = await ctx.api.invoiceStatus(id);
         } catch {
           router = null;
         }
+        const settled = router?.coinbase?.settled === true;
+        // With one mark only, an invoice that the router saw paid still counts: the general answer below says so.
+        const routerPaid = marked && !settled && router?.payin?.confirmed === true;
+        const bridge = bothMarks || (marked && !settled && !routerPaid) ? bridgeState(payment, now()) : null;
         const source = payment?.source ?? {};
         const status = str(payment?.status);
         const unsettled = bridge ? null : unsettledPayin(payment);
+        // Not positively another app's order (a blank appId says nothing): never ask for the missing amount.
+        const noTopUp = unsettled?.kind === 'underpaid' && (marked || typeof payment?.appId !== 'string' || !payment.appId.trim());
         const bounced = isBounced(status);
         const seen = fundsSeen(payment);
         // A refunded order was paid, also when no pay-in is recorded on it.
         const refunded = status === 'payment_refunded';
-        const funded = bridge ? bridgeMoneyDetected(payment) : bounced || refunded || seen || unsettled !== null || moneyDetected(source, status);
-        const settled = router?.coinbase?.settled === true;
+        const funded = bridge ? bridgeMoneyDetected(payment) : bounced || refunded || seen || routerPaid || unsettled !== null || moneyDetected(source, status);
         return ok({
           rozoPaymentId: id,
           status,
@@ -786,7 +791,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             senderAddressMasked: mask(source.senderAddress),
           },
           // A bounced or refunded order is closed upstream, and funds already seen may cover the rest: never advertise a top-up then.
-          ...(unsettled ? { unsettledPayin: bounced || refunded || seen ? { ...unsettled, canTopUp: false } : unsettled } : {}),
+          ...(unsettled ? { unsettledPayin: bounced || refunded || seen || noTopUp ? { ...unsettled, canTopUp: false } : unsettled } : {}),
           payout: { txHash: str(payment?.destination?.txHash, 200), confirmedAt: str(payment?.destination?.confirmedAt) },
           support: SUPPORT,
           guidance: bridge
@@ -802,7 +807,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             : refunded
               ? REFUNDED_GUIDANCE
             : unsettled
-              ? unsettledGuidance(unsettled)
+              ? (noTopUp ? underpaidNoTopUp(unsettled) : unsettledGuidance(unsettled))
             : funded
               ? 'Funds detected. Do NOT pay again; poll again in about 10 seconds.'
               : status === 'payment_expired'
@@ -850,8 +855,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     {
       title: 'List crypto merchants',
       description:
-        'Lists the services in the public ROZO Checkout directory (checkout.rozo.ai/services) and how each is paid with crypto: payVia "this_server" (pay its payment link here) or "web_checkout" (pay on the web page). Optional category filter ("Model provider" or "other"). Reads checkout.rozo.ai/services.json; source says "live" or "snapshot" (bundled copy used when it is unreachable). ' +
-        COINBASE_LINK_NOTE,
+        'Lists the services in the public ROZO Checkout directory (checkout.rozo.ai/services) and how each is paid with crypto: payVia "this_server" (pay its payment link here) or "web_checkout" (pay on the web page). Optional category filter ("Model provider" or "other"). Reads checkout.rozo.ai/services.json; source says "live" or "snapshot" (bundled copy used when it is unreachable).',
       inputSchema: { category: z.string().max(64).optional().describe('Filter: "Model provider" or "other".') },
       annotations: { title: 'List crypto merchants', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
