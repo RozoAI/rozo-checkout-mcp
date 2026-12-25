@@ -1059,6 +1059,15 @@ describe('payment_status on a bridge order', () => {
     }
   });
 
+  it('a settled invoice: nothing more to send, in the text and in canTopUp', async () => {
+    const b = backend({ byId: () => ({ status: 200, json: order(BODY, { appId: 'merchant_openrouter', orderId: 'pl_1', amountMismatch: short }) }) });
+    const router = (async (url: string, init?: RequestInit) =>
+      url.includes('/invoice-status') ? new Response(JSON.stringify({ coinbase: { settled: true, status: 'COMPLETED' } }), { status: 200 }) : b.fn(url, init)) as unknown as typeof fetch;
+    const { p } = await call('payment_status', { rozoPaymentId: ORDER_ID }, router);
+    expect(p).toMatchObject({ coinbaseSettled: true, unsettledPayin: { kind: 'underpaid', canTopUp: false } });
+    expect(p.guidance).toMatch(/Nothing more to send/);
+  });
+
   it('one mark of a bridge order is enough: the bridge rules, never a top-up', async () => {
     const id = BODY.orderId;
     for (const over of [{ appId: undefined }, { appId: null }, { appId: '' }, { appId: 'merchant_x' }, { orderId: undefined }, { orderId: null }, { orderId: 1 }, { orderId: 'scan_1' }, { appId: undefined, orderId: id }]) {
@@ -1070,7 +1079,7 @@ describe('payment_status on a bridge order', () => {
 
   it('no mark and no appId: it may be a bridge order, so never a top-up', async () => {
     for (const orderId of [undefined, null, '', 1, 'order-1']) {
-      for (const appId of [undefined, null, '', 1, ['rozoAgent']]) {
+      for (const appId of [undefined, null, '', ' ', '\t\n', 1, ['rozoAgent']]) {
         const text = await readShort({ appId, orderId });
         expect([appId, orderId, JSON.parse(text)]).toEqual([appId, orderId, expect.objectContaining({ guidance: NO_TOP_UP, unsettledPayin: expect.objectContaining({ kind: 'underpaid', canTopUp: false }) })]);
         expect(text).not.toMatch(TOP_UP);
