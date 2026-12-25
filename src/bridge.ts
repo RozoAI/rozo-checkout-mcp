@@ -141,8 +141,14 @@ export function fromMicros(m: bigint): string {
 /** The one instruction for an order this server does not offer for payment, in bridge_create_order and bridge_status. */
 const DO_NOT_PAY = `cannot be paid through this server; do not pay it. If it was already paid, do not pay again and contact ${SUPPORT.email} with the rozoPaymentId.`;
 const DEAD_ORDER = `${DO_NOT_PAY} If it was not paid, request a new quote within the routes and limits of bridge_supported.`;
+/** bridge_status with only an order id: it has nothing to compare the order with. */
+const NOT_COMPARED =
+  'Do not pay on the basis of this answer: with only the rozoPaymentId it cannot be checked that the recipient, amount and price of this order are the ones the user confirmed. bridge_status with the quoteId compares them.';
+const SEE_AGAIN = 'If nothing was sent, call bridge_create_order with the same quoteId and values to see the deposit instruction again, and pay only if it returns one.';
 /** Also true when a create is refused for a quote that has such an order. */
 const NOTHING_CREATED = `This call created nothing. An order already made for this request ${DEAD_ORDER}`;
+/** For a refusal that leaves no order behind. The payer may still have paid something for the same request. */
+const START_OVER = `If a payment for this request was already sent, do not pay again and contact ${SUPPORT.email}. If nothing was sent, quote again and ask the user to confirm the new quote.`;
 const NOT_CONFIGURED = 'The bridge is not configured on this server: BRIDGE_MAX_ORDER_USD is missing or invalid. Trying again does not help; a new quote is needed once the server is configured.';
 
 /**
@@ -170,24 +176,41 @@ function requireWithinCap(micros: bigint, cap: bigint, what: string): void {
 const routeText = (): string =>
   BRIDGE_ROUTES.map((r) => `${chainOf(r.from).label} ${r.fromToken === chainOf(r.from).usdt ? 'USDT' : 'USDC'} to ${chainOf(r.to).label} USDC`).join('; ') || 'none';
 
+const isListed = (p: Plan): boolean =>
+  BRIDGE_ROUTES.some((r) => r.from === p.from && r.fromToken === sourceContract(p) && r.to === p.to && r.toToken === chainOf(p.to).usdc);
+
 function requireRoute(p: Plan): void {
-  if (!BRIDGE_ROUTES.some((r) => r.from === p.from && r.fromToken === sourceContract(p) && r.to === p.to && r.toToken === chainOf(p.to).usdc)) {
+  if (!isListed(p)) {
     throw new BridgeError('UNSUPPORTED_ROUTE', `${p.token} on ${chainOf(p.from).label} to USDC on ${chainOf(p.to).label} is not available. Available routes: ${routeText()}. ${NOTHING_CREATED}`);
   }
 }
 
-/** Would bridge_create_order show this unpaid order again? Anything unreadable is a no. */
-function isOffered(o: Record<string, any>, cap: bigint | null): boolean {
+/** The payment an order is for, as the order itself states it; null when a part of it cannot be read. */
+function planOfOrder(o: Record<string, any>): Plan | null {
   const src = obj(o.source);
   const dst = obj(o.destination);
-  const amounts = [toMicros(src.amount), toMicros(dst.amount)];
-  if (cap === null || amounts.some((a) => a === null || a > cap)) return false;
-  return BRIDGE_ROUTES.some((r) => {
-    const [from, to] = [chainOf(r.from), chainOf(r.to)];
-    const symbol = r.fromToken === from.usdt ? 'USDT' : 'USDC';
-    return chainIdOf(src) === from.id && src.tokenSymbol === symbol && statedToken(from, src.tokenAddress, r.fromToken, symbol) &&
-      chainIdOf(dst) === to.id && dst.tokenSymbol === 'USDC' && statedToken(to, dst.tokenAddress, r.toToken, 'USDC');
-  });
+  const from = CHAIN_KEYS.find((k) => chainOf(k).id === chainIdOf(src));
+  const to = CHAIN_KEYS.find((k) => chainOf(k).id === chainIdOf(dst));
+  const amount = toMicros(dst.amount);
+  const token = src.tokenSymbol;
+  if (!from || !to || amount === null || typeof dst.receiverAddress !== 'string') return null;
+  if (token !== 'USDC' && !(token === 'USDT' && chainOf(from).usdt)) return null;
+  const { family } = chainOf(to);
+  const address = canonicalAddress(family, family === 'evm' ? dst.receiverAddress.toLowerCase() : dst.receiverAddress);
+  return address ? { to, address, amount, from, token } : null;
+}
+
+/**
+ * Could bridge_create_order show this unpaid order again? Anything unreadable is a no. With the quoteId the order is
+ * compared with the values that were quoted, the recipient address included; without it that cannot be told.
+ */
+async function isOffered(o: Record<string, any>, cap: bigint | null, quoteId: string | undefined): Promise<boolean> {
+  const p = planOfOrder(o);
+  const price = p && priceOf(o, p);
+  if (!p || !price || obj(o.source).receiverAddressContract || cap === null || p.amount > cap || price.send > cap || !isListed(p)) return false;
+  if (quoteId === undefined) return true;
+  const parts = QUOTE_ID_RE.exec(quoteId);
+  return parts !== null && (await quoteDigest(p, price.send, parts[1]!, parts[2]!)) === parts[3];
 }
 
 // ---------------------------------------------------------------- the confirmed payment
@@ -310,6 +333,12 @@ async function newQuoteId(p: Plan, send: bigint, expiresMs: number): Promise<str
   return `bq1_${expires}_${nonce}_${await quoteDigest(p, send, expires, nonce)}`;
 }
 
+/** Is the time to create an order from this quote over? An order it made before has its own expiry. */
+function quoteExpired(quoteId: string, nowMs: number): boolean {
+  const parts = QUOTE_ID_RE.exec(quoteId);
+  return parts === null || parseInt(parts[1]!, 36) <= nowMs;
+}
+
 /** The one upstream orderId of a quote. */
 export async function bridgeOrderId(quoteId: string): Promise<string> {
   return BRIDGE_ORDER_PREFIX + (await sha256Hex(`rozo-mcp-bridge-order:v1\n${quoteId}`)).slice(0, 40);
@@ -411,17 +440,21 @@ export function depositMemo(family: AddressFamily, src: Record<string, any>): { 
   return usable ? { memo, type: type as MemoType } : 'unusable';
 }
 
+/** An order that is not what the user confirmed: the same code and advice in bridge_create_order and bridge_status. */
+function orderMismatch(o: Record<string, any>, nowMs: number, extra: Record<string, unknown>): ToolResult {
+  // Once money may have arrived, or the order is over, the advice is that of its state.
+  const { state, guidance } = bridgeState(o, nowMs);
+  const advice = state === 'awaiting_payment' ? `This order ${DEAD_ORDER}` : `Do NOT pay it. ${guidance}`;
+  return fail('ORDER_MISMATCH', `The order does not match what the user confirmed. ${advice}`, extra);
+}
+
 /** The deposit instruction of an order that is exactly the confirmed payment and can still be paid. */
 function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: string, replayed: boolean, nowMs: number): ToolResult {
   const base = { rozoPaymentId: o.id as string, quoteId, replayed, support: SUPPORT };
   const price = priceOf(o, p);
   const src = obj(o.source);
+  if (!price || src.receiverAddressContract) return orderMismatch(o, nowMs, base);
   const { state, guidance } = bridgeState(o, nowMs);
-  if (!price || src.receiverAddressContract) {
-    // Once money may have arrived, or the order is over, the advice is that of its state, as in bridge_status.
-    const advice = state === 'awaiting_payment' ? `This order ${DEAD_ORDER}` : `Do NOT pay it. ${guidance}`;
-    return fail('ORDER_MISMATCH', `The order does not match what the user confirmed. ${advice}`, base);
-  }
   if (state !== 'awaiting_payment') return fail('ORDER_NOT_PAYABLE', `This quote already has an order and it cannot be paid now. ${guidance}`, { ...base, state });
   if (price.send !== send) {
     return fail(
@@ -582,7 +615,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         if (!parts) return fail('BAD_QUOTE_ID', 'quoteId must be the value returned by bridge_quote. Nothing was created.');
         const send = toMicros(sendAmount.trim());
         if (send === null || (await quoteDigest(p, send, parts[1]!, parts[2]!)) !== parts[3]) {
-          return fail('QUOTE_CHANGED', 'These values are not the ones of this quote. Nothing was created. Use exactly the quoted values, or quote again and ask the user to confirm the new quote.');
+          return fail('QUOTE_CHANGED', `These values are not the ones of this quote. Nothing was created. Use exactly the quoted values, or start over. ${START_OVER}`);
         }
         // Every order shown below has exactly this send amount (orderResult), so this bounds all of them.
         requireWithinCap(send, cap, `The amount to send (${fromMicros(send)} ${p.token})`);
@@ -608,13 +641,13 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
           return orderResult(latest, p, send, quoteId, true, now());
         }
 
-        const expired = () => parseInt(parts[1]!, 36) <= now();
-        const refuseExpired = () => fail('QUOTE_EXPIRED', 'This quote has expired and has no order. Nothing was created. Quote again and ask the user to confirm the new quote.');
+        const expired = () => quoteExpired(quoteId, now());
+        const refuseExpired = () => fail('QUOTE_EXPIRED', `This quote has expired and has no order. Nothing was created, so there is nothing to pay. ${START_OVER}`);
         if (expired()) return refuseExpired();
         const [fresh] = await Promise.all([readQuote(f, p), p.to === 'stellar' ? requireTrustline(f, p.address, p.amount) : null]);
         // Again: a slow answer must not carry an expired quote through.
         if (expired()) return refuseExpired();
-        if (fresh.send !== send) return fail('PRICE_CHANGED', 'The price has changed since this quote. Nothing was created. Quote again and ask the user to confirm the new quote.');
+        if (fresh.send !== send) return fail('PRICE_CHANGED', `The price has changed since this quote. Nothing was created, so there is nothing to pay. ${START_OVER}`);
 
         const res = await callOrNull(f, 'POST', `${INTENTS_BASE}/payments`, requestBody(p, orderId));
         if ((res?.status === 200 || res?.status === 201) && typeof res.json?.id === 'string' && UUID_RE.test(res.json.id) && res.json.orderId === orderId) {
@@ -662,9 +695,16 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         const o = await readOrder(f, id !== undefined ? { id } : { orderId: await bridgeOrderId(quoteId!) });
         if (o === null) return fail('STATUS_UNAVAILABLE', 'The order status is not available right now. Do not pay again; retry in a minute.');
         if (o === 'none') {
+          if (quoteId !== undefined && quoteExpired(quoteId, now())) {
+            return fail('NO_ORDER', `This quote has no order and has expired, so it cannot make one any more. If bridge_create_order was called less than 30 seconds ago, check once more. ${START_OVER}`);
+          }
           return quoteId !== undefined
             ? fail('NO_ORDER', 'This quote has no order. If bridge_create_order was called less than 30 seconds ago, check once more. After that it is safe to call it again with the SAME quoteId and values: one quoteId can only make one order.')
             : fail('ORDER_NOT_FOUND', 'No order has this rozoPaymentId. Check the id. Do not pay again.');
+        }
+        // An orderId of bridge_create_order under another app: that tool refuses this order, so this one does too.
+        if (isOtherOrder(o) && typeof o.orderId === 'string' && o.orderId.startsWith(BRIDGE_ORDER_PREFIX)) {
+          return orderMismatch(o, now(), { rozoPaymentId: o.id, ...(quoteId !== undefined ? { quoteId } : {}), support: SUPPORT });
         }
         // Other orders have other rules (some allow a top-up), so nothing of them is shown or advised here.
         if (isOtherOrder(o)) return fail('NOT_A_BRIDGE_ORDER', 'This is not a bridge order created here. Use payment_status.');
@@ -672,6 +712,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         const src = obj(o.source);
         const dst = obj(o.destination);
         const { state, guidance } = bridgeState(o, now());
+        const offered = state === 'awaiting_payment' && (await isOffered(o, orderCap, quoteId));
         const refund = str(o.refundStatus, 32);
         // Nothing to pay from: a second payment is the risk in this state.
         const hideAmounts = state === 'started_unconfirmed';
@@ -684,11 +725,13 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
           payout: { chainId: str(dst.chainId, 16), token: str(dst.tokenSymbol, 16), amount: hideAmounts ? null : str(dst.amount, 40), txHash: str(dst.txHash) },
           ...(refund && refund !== 'none' ? { refund: { status: refund, txHash: str(o.refundTxHash) } } : {}),
           guidance:
-            state === 'awaiting_payment' && !isOffered(o, orderCap)
-              ? `No payment seen yet. This order ${orderCap === null ? `${DO_NOT_PAY} ${NOT_CONFIGURED}` : DEAD_ORDER}`
-              : state === 'awaiting_payment'
-              ? `${guidance} To see the deposit instruction again, call bridge_create_order with the same quoteId and values, unless it answered PRICE_CHANGED or ORDER_MISMATCH for this order: then this order ${DEAD_ORDER}`
-              : guidance,
+            state !== 'awaiting_payment'
+              ? guidance
+              : !offered
+                ? `This order ${orderCap === null ? `${DO_NOT_PAY} ${NOT_CONFIGURED}` : DEAD_ORDER}`
+                : quoteId !== undefined
+                  ? `${guidance} ${SEE_AGAIN}`
+                  : `${NOT_COMPARED} If bridge_create_order answered PRICE_CHANGED or ORDER_MISMATCH for this order, it ${DEAD_ORDER} Otherwise: ${guidance} ${SEE_AGAIN}`,
           support: SUPPORT,
         });
       } catch (err) {

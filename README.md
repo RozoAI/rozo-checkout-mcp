@@ -294,8 +294,9 @@ server instructions do not mention them.
 
 `BRIDGE_MAX_ORDER_USD` is required with that flag: the largest order in USD, as a quoted plain decimal string from
 0.01 to 10000 (one USDC or USDT counts as one USD). It has no default and is not set in `wrangler.toml`. When it is
-missing or invalid, `bridge_supported`, `bridge_quote` and `bridge_create_order` refuse with `BRIDGE_NOT_CONFIGURED`. It
-bounds the amount to send, fee included, and so the amount received too.
+missing or invalid, `bridge_supported`, `bridge_quote` and `bridge_create_order` refuse with `BRIDGE_NOT_CONFIGURED`:
+trying again does not help, an order made before must not be paid, and a new quote is needed once the server is
+configured. The limit bounds the amount to send, fee included, and so the amount received too.
 
 | Tool | Input | What it does |
 | --- | --- | --- |
@@ -309,8 +310,19 @@ bounds the amount to send, fee included, and so the amount received too.
   accepted, `UNSUPPORTED_PAYOUT_TOKEN` for a payout token other than USDC, `UNSUPPORTED_ROUTE` for every other pair. Each
   route needs a verified real payment before the flag is turned on.
 - `bridge_status` reads any bridge order, whatever the route table and the order limit. For an unpaid order that they do
-  not allow, it says that the order cannot be paid through this server and must not be paid; for any other unpaid order it
-  says how to see the deposit instruction again. `payment_status` says neither.
+  not allow, it says that the order cannot be paid through this server and must not be paid. For any other unpaid order it
+  depends on the input: with the `quoteId` the order is compared with the quote (recipient, chains, token, amount and
+  price), and an order that differs gets that same answer; with only the `rozoPaymentId` nothing can be compared, so it
+  says first not to pay on the basis of its answer. `payment_status` says none of this.
+- A quote and its order expire separately. The 5 minutes of a quote limit when an order can be created. An order that was
+  created in time has its own, later `expiresAt`: until then `bridge_create_order` with the same `quoteId` and values shows
+  that same order again, also after the quote expired, and never makes a second one. An expired quote without an order
+  cannot be used any more: take a new quote.
+- To see the deposit instruction again, call `bridge_create_order` with the same `quoteId` and values. Two answers are
+  final for that order and give no instruction, also when asked again: `ORDER_MISMATCH` (the order is not what the user
+  confirmed, an order that came back under another app included; `bridge_status` uses the same code for that one) and
+  `PRICE_CHANGED` for an order that was just made. Do not pay such an order. If it was already paid, do not pay again. If it
+  was not, take a new quote. `PRICE_CHANGED` before an order was made created nothing, and the same applies.
 - The recipient gets at least 0.01 USDC per order. No USDT payout.
 - Calls run keyless as the Intents app `rozoAgent`, the same as the chat, with the caller IP forwarded like the Stellar
   wallet tools.
@@ -561,6 +573,23 @@ curl -s -X POST 'http://127.0.0.1:8787/mcp?src=dev' \
   -H 'MCP-Protocol-Version: 2025-06-18' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
 ```
+
+### Version and tool surface
+
+`GET /version` (public, read-only, never cached) returns `name`, `version`, `tools` and `flags`. `tools` has exactly the tools
+of `tools/list`, each with its `capabilities` and `inputSchemaSha256`: the SHA-256 of its `inputSchema` as JSON with sorted
+keys and no whitespace. No configuration value is returned.
+
+The capabilities are set in `TOOL_CAPABILITIES` in `src/server.ts`; a tool can have several:
+
+- `read`: looks something up.
+- `quote`: prices something.
+- `create_order`: any write, not only a new order. It also marks tools that advance an order (`stellar_wallet_submit_signed`),
+  spend a balance (`x402_sign`) or open a supplier invoice (`gift_quote`).
+- `payment_instructions`: the answer can carry what to pay or what to sign.
+
+`flags` says as booleans which optional tool groups are on: `bridge`, `gift_catalog`, `gift_orders` (true only together with
+`gift_catalog`), `x402` and `agent_checkout` (the two Agent Checkout tools, `EXPOSE_AGENT_CHECKOUT_TOOLS`).
 
 ## How to change the order cap
 

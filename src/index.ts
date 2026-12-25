@@ -6,6 +6,7 @@ import { clientForwardFrom } from './client-ip';
 import { agentKeyFromRequest, guardX402Arguments, X402_KEY_HEADER } from './x402';
 import { acCredentialFromRequest } from './agent-checkout';
 import { giftCredentialFromRequest, guardGiftArguments } from './gift';
+import { toolSurface } from './surface';
 import { SERVER_NAME, VERSION } from './version';
 
 const CORS = {
@@ -119,6 +120,33 @@ export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch,
   }
 }
 
+/** GET /version: names, digests and booleans only. No value of a variable ever goes in here. */
+export async function versionInfo(env: Env) {
+  // The answer of tools/list itself, so the two cannot differ. Nothing of the visitor's request is used.
+  const response = await handleMcp(
+    new Request('https://mcp.rozo.ai/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    }),
+    fetch,
+    env,
+  );
+  const { result } = await response.json<{ result: { tools: { name: string; inputSchema: unknown }[] } }>();
+  return {
+    name: SERVER_NAME,
+    version: VERSION,
+    tools: toolSurface(result.tools),
+    flags: {
+      bridge: bridgeToolsEnabled(env),
+      gift_catalog: giftToolsEnabled(env),
+      gift_orders: giftOrderToolsEnabled(env),
+      x402: x402ToolsEnabled(env),
+      agent_checkout: agentCheckoutToolsEnabled(env),
+    },
+  };
+}
+
 export default {
   async fetch(request: Request, env: Env = {}): Promise<Response> {
     const { pathname } = new URL(request.url);
@@ -129,6 +157,11 @@ export default {
       return res;
     }
     if (pathname === '/healthz') return json({ ok: true, name: SERVER_NAME, version: VERSION });
+    if (pathname === '/version' && request.method === 'GET') {
+      const res = json(await versionInfo(env));
+      res.headers.set('cache-control', 'no-store');
+      return res;
+    }
     if ((request.method === 'GET' || request.method === 'HEAD') &&
         (pathname === '/tools' || ((pathname === '/' || pathname === '/mcp') && wantsPage(request)))) {
       return page(request, handleMcp);

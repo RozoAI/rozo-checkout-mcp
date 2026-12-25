@@ -176,7 +176,7 @@ describe('BRIDGE_MAX_ORDER_USD', () => {
       expectNoPayment(out);
       const status = await call('bridge_status', { quoteId: args.quoteId }, b.fn, on(cap));
       expect(status.p).toMatchObject({ rozoPaymentId: ORDER_ID, state: 'awaiting_payment' });
-      expect(status.p.guidance).toMatch(/^No payment seen yet\. This order cannot be paid through this server; do not pay it\. If it was already paid, do not pay again and contact/);
+      expect(status.p.guidance).toMatch(/^This order cannot be paid through this server; do not pay it\. If it was already paid, do not pay again and contact/);
       expect(status.p.guidance).toMatch(cap ? /If it was not paid, request a new quote/ : /not configured.*a new quote is needed once the server is configured/);
       expect(status.text).not.toContain('bridge_create_order');
       expect(status.text).not.toContain(EVM_DEPOSIT);
@@ -234,17 +234,79 @@ describe('advice for an order that must not be paid', () => {
       const out = await call('bridge_create_order', args, b.fn, on('1000'));
       expect(out.p).toMatchObject({ error: { code: 'ORDER_MISMATCH', message: `The order does not match what the user confirmed. ${DEAD}` }, rozoPaymentId: ORDER_ID });
       const status = await call('bridge_status', { rozoPaymentId: ORDER_ID }, b.fn, on('1000'));
-      expect(status.p.guidance).toBe(`No payment seen yet. ${DEAD}`);
+      expect(status.p.guidance).toBe(DEAD);
       for (const { text } of [out, status]) hidden(text);
     }
   });
 
-  it('a mismatch that bridge_status cannot see: it names the refusal and gives the same instruction', async () => {
-    const b = backend((o) => (o.destination = { ...o.destination, receiverAddress: stellar(8) }));
-    const args = await confirmed(b.fn, TO_STELLAR);
-    expect((await call('bridge_create_order', args, b.fn, on('1000'))).p.error.message).toContain(DEAD);
-    const status = await call('bridge_status', { quoteId: args.quoteId }, b.fn, on('1000'));
-    expect(status.p.guidance).toContain(`unless it answered PRICE_CHANGED or ORDER_MISMATCH for this order: then ${DEAD.replace('This', 'this')}`);
+  const NOT_COMPARED = 'Do not pay on the basis of this answer: with only the rozoPaymentId it cannot be checked';
+
+  it('an order that is not the quoted one: bridge_status by quoteId says do not pay it, by id that it cannot tell', async () => {
+    const twists: Record<string, (o: any) => void> = {
+      recipient: (o) => (o.destination = { ...o.destination, receiverAddress: o.destination.receiverAddress === G ? stellar(8) : '0x' + 'ef'.repeat(20) }),
+      price: (o) => Object.assign(o.source, { amount: '5.06', fee: '0.06' }),
+      amount: (o) => { o.source.amount = '6.05'; o.destination = { ...o.destination, amount: '6' }; },
+    };
+    for (const plan of PLANS) for (const [what, twist] of Object.entries(twists)) for (const answer of [201, 200, 'lost'] as const) {
+      const b = backend(twist, answer);
+      const args = await confirmed(b.fn, plan);
+      const out = await call('bridge_create_order', args, b.fn, on('1000'));
+      expect([what, out.p.error.code]).toEqual([what, what === 'price' ? 'PRICE_CHANGED' : 'ORDER_MISMATCH']);
+      const byQuote = await call('bridge_status', { quoteId: args.quoteId }, b.fn, on('1000'));
+      expect([what, byQuote.p.guidance]).toEqual([what, DEAD]);
+      const byId = await call('bridge_status', { rozoPaymentId: ORDER_ID }, b.fn, on('1000'));
+      expect(byId.p.guidance.startsWith(NOT_COMPARED)).toBe(true);
+      expect(byId.p.guidance).toContain(`If bridge_create_order answered PRICE_CHANGED or ORDER_MISMATCH for this order, it ${DEAD.replace('This order ', '')}`);
+      for (const { text } of [out, byQuote, byId]) hidden(text);
+    }
+  });
+
+  it('an order that no quote can match is not payable by id either', async () => {
+    const twists: ((o: any) => void)[] = [
+      (o) => (o.type = 'exactIn'),
+      (o) => delete o.appId,
+      (o) => (o.source.receiverAddressContract = 'C'),
+      (o) => (o.source.fee = '0.01'),
+      (o) => (o.destination = { ...o.destination, receiverMemo: '1' }),
+      (o) => (o.destination = { ...o.destination, receiverAddress: 'x' }),
+      (o) => (o.destination = { ...o.destination, receiverAddress: null }),
+    ];
+    for (const twist of twists) {
+      const b = backend(twist);
+      const args = await confirmed(b.fn, TO_STELLAR);
+      expect((await call('bridge_create_order', args, b.fn, on('1000'))).p.error.code).toBe('ORDER_MISMATCH');
+      for (const by of [{ quoteId: args.quoteId }, { rozoPaymentId: ORDER_ID }]) {
+        expect((await call('bridge_status', by, b.fn, on('1000'))).p.guidance).toBe(DEAD);
+      }
+    }
+  });
+
+  it('the quoted order: bridge_status by quoteId sends to bridge_create_order, also for an address in another case', async () => {
+    for (const plan of PLANS) {
+      const b = backend((o) => (o.destination = { ...o.destination, receiverAddress: o.destination.receiverAddress === G ? G : EVM.toUpperCase().replace('0X', '0x') }));
+      const args = await confirmed(b.fn, plan);
+      expect((await call('bridge_create_order', args, b.fn, on('1000'))).isError).toBe(false);
+      const { p } = await call('bridge_status', { quoteId: args.quoteId }, b.fn, on('1000'));
+      expect(p.guidance).toMatch(/^No payment seen yet\. If it was already sent, .*do not send it twice\. If nothing was sent, call bridge_create_order with the same quoteId and values .*pay only if it returns one\.$/);
+    }
+  });
+
+  it('an order under another app: the same code and advice in both tools, in every state', async () => {
+    for (const change of [{}, { status: 'payment_payin_completed' }, { status: 'payment_expired' }, { status: 'payment_payout_completed' }]) {
+      const b = backend((o) => Object.assign(o, change, { appId: 'merchant_x' }));
+      const args = await confirmed(b.fn, TO_STELLAR);
+      const out = await call('bridge_create_order', args, b.fn, on('1000'));
+      expect(out.p.error.code).toBe('ORDER_MISMATCH');
+      if (!('status' in change)) expect(out.p.error.message).toBe(`The order does not match what the user confirmed. ${DEAD}`);
+      for (const by of [{ quoteId: args.quoteId }, { rozoPaymentId: ORDER_ID }]) {
+        const status = await call('bridge_status', by, b.fn, on('1000'));
+        expect(status.isError).toBe(true);
+        expect(status.p.error).toEqual(out.p.error);
+        expect(status.p.rozoPaymentId).toBe(ORDER_ID);
+        hidden(status.text);
+      }
+      hidden(out.text);
+    }
   });
 
   it('a mismatched order that may hold money: the advice of its state, never a new quote', async () => {
