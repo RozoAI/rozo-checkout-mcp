@@ -16,6 +16,12 @@ text change the patch version. "Hidden" tools are not registered on the public s
 - Gift order tools (hidden): a custom amount is checked against range and step before a quote, and an unreadable quote or
   order answer is an unknown outcome with what to do next.
 - Gift order tools (hidden): clearer warnings for an order on a chain not offered here, an expired quote and a repeated create.
+- Gift order tools (hidden): a stablecoin amount to send may be above the order total by 10% plus 10, and now by no more than
+  10% plus the total itself on an order below 10.
+- Gift order tools (hidden): a quote answer without a known status is always an unknown outcome, a new order that comes back
+  without its details is reported as incomplete, and the text at the order limit no longer points to a list of quotes.
+- Gift catalog tools (hidden): a product with a package id twice is `PRODUCT_INCOMPLETE`, the custom amounts in the summary
+  follow the step origin, a malformed bearer token with a space is reported as malformed, and no error names an order tool.
 - Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
 
 ## [0.8.0] - 2026-12-25

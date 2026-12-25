@@ -249,9 +249,10 @@ and the server instructions do not mention them. The Router API has its own swit
   - `PAY_MARGIN_MS`, 2 minutes: no payment instruction in the last two minutes before `pay_by` (`window_closing`). A
     payment confirmed after `pay_by` is not applied automatically and needs manual review, and a transfer takes time to
     confirm.
-  - `PAY_MAX_EXTRA_PERCENT` and `PAY_MAX_EXTRA_FLAT`, 10% plus 10: a stablecoin amount must be between the order total
-    and the total plus 10% plus 10, else `amount_unexpected`. Stablecoins are priced 1:1 and only the network and bridge
-    fee is added, so the margin is far above a real fee and still stops a wrong unit or a misplaced decimal point.
+  - `PAY_MAX_EXTRA_PERCENT` and `PAY_MAX_EXTRA_FLAT`, 10%, plus 10 but never more than the total itself: a stablecoin
+    amount must be between the order total and that limit, else `amount_unexpected`. Stablecoins are priced 1:1 and only
+    the network and bridge fee is added. The guard bounds an instruction to 2.1 times a total up to 10, and to 10% plus 10
+    above a larger one. It does not catch every wrong amount or misplaced decimal point: the user confirms the amount.
 - A list without `orders`, or with an entry without a valid `order_id`, is an error (`OUTCOME_UNKNOWN`), never "no orders".
 - Payment sources offered: USDC and USDT on Ethereum, BNB Chain, Polygon and Arbitrum; USDC on Base; USDC, USDT and SOL
   on Solana. One table (`OFFERED` in `src/gift.ts`) serves both `gift_quote` and the payment gate and holds the one
@@ -259,7 +260,7 @@ and the server instructions do not mention them. The Router API has its own swit
 - An order opened elsewhere on another chain shows `do_not_pay` (`chain_not_offered_here`) in `gift_order_status`,
   without payment details: the text says first not to pay again if a payment was already sent, then that an unpaid order
   is paid on the page where it was created; a token or contract that matches no row gives `token_not_recognised`.
-- The payment address must be valid on its chain (EVM with checksum, Solana 32 bytes) and must not be a burn address or a
+- The payment address must be valid on its chain (EVM: `0x` and 40 hex digits, and a mixed-case one must have the right checksum; Solana: 32 bytes) and must not be a burn address or a
   known token contract, else `bad_destination`; an address on the block list gives `blocked_destination`. Stated decimals
   other than the token's give `decimals_mismatch`, an amount written with more decimals than the token has gives
   `amount_precision` (also when the instruction states none). SOL is accepted only with the token address `native`.

@@ -131,7 +131,7 @@ export function giftCredentialFromRequest(request: Request): GiftCredential {
     const v = dedicated.trim().replace(/^Bearer\s+/i, '');
     return TOKEN_RE.test(v) ? { state: 'ok', value: v } : { state: 'malformed' };
   }
-  const m = /^Bearer\s+(\S+)\s*$/i.exec(request.headers.get('authorization') ?? '');
+  const m = /^Bearer\s+(\S.*?)\s*$/i.exec(request.headers.get('authorization') ?? '');
   const token = m?.[1] ?? '';
   if (!token.startsWith('gb_')) return { state: 'missing' };
   return TOKEN_RE.test(token) ? { state: 'ok', value: token } : { state: 'malformed' };
@@ -338,7 +338,8 @@ const INPUT_REASONS: Record<string, string> = {
 function errorMessage(kind: Kind, code: string, info: Record<string, any>, help: string): string {
   const reason: string = info.reason ?? '';
   if (code === 'UNAUTHENTICATED') return ERROR_MESSAGES.UNAUTHENTICATED + (kind === 'create' ? CREATE_UNAUTHENTICATED : '') + help;
-  if (code === 'REQUOTE_REQUIRED' && reason === 'quote_not_payable') return ERROR_MESSAGES.REQUOTE_REQUIRED + CHECK_ORDERS_FIRST;
+  // Not in the catalog-only setup, where the order tools it names do not exist.
+  if (code === 'REQUOTE_REQUIRED' && reason === 'quote_not_payable' && help !== CATALOG_CREDENTIAL_REQUIRED) return ERROR_MESSAGES.REQUOTE_REQUIRED + CHECK_ORDERS_FIRST;
   if (code === 'PURCHASE_PAUSED' && reason === DELEGATION_CLOSED) return DELEGATION_CLOSED_MESSAGE;
   if (code === 'INPUT_REQUIRED') {
     if (Object.hasOwn(INPUT_REASONS, reason)) return INPUT_REASONS[reason]!;
@@ -603,7 +604,8 @@ function hasPurchaseDetails(raw: any, d: Record<string, any>): boolean {
   const ids: string[] = d.packages.map((p: any) => p.package_id);
   const listed = props.package_id?.enum;
   if (listed?.length !== ids.length || rawProps.package_id.enum.length !== ids.length) return false;
-  if (!ids.every((id) => listed.includes(id)) || !d.packages.every((p: any) => hundredths(p.face_amount))) return false;
+  // Same length, no id twice and every id listed: the two sets are equal.
+  if (new Set(ids).size !== ids.length || !ids.every((id) => listed.includes(id)) || !d.packages.every((p: any) => hundredths(p.face_amount))) return false;
   const r = d.range, f = props.face_amount;
   const rangeMatches =
     raw.range === undefined ? rawProps.face_amount === undefined
@@ -640,9 +642,9 @@ function differs(raw: any, asked: QuoteChoice): boolean {
  */
 function quoteView(raw: unknown, nowMs: number, asked: QuoteChoice): Record<string, any> | undefined {
   const q = quoteFields(raw);
-  if (q && differs(raw, asked)) return { status: 'not_orderable', reason: 'quote_mismatch', quote_id: null };
   // Neither payable nor indicative: an unreadable answer, and an invoice may have been reserved.
   if (!q?.status) return undefined;
+  if (differs(raw, asked)) return { status: 'not_orderable', reason: 'quote_mismatch', quote_id: null };
   if (q.status !== 'payable') return { ...q, quote_id: null };
   const complete = q.quote_id && q.source?.chainId && q.source.tokenSymbol && q.supplier && amountsComplete(q);
   const expires = typeof q.expires_at === 'string' ? Date.parse(q.expires_at) : NaN;
@@ -717,20 +719,23 @@ function atto(v: unknown): bigint | null {
   return BigInt(whole + frac.padEnd(18, '0'));
 }
 /**
- * How far a stablecoin amount may be above the order total: this percentage plus this many whole tokens. An engineering
- * guard, not a Router rule: far above any real network and bridge fee, far below a wrong unit or a misplaced decimal point.
+ * How far a stablecoin amount may be above the order total: this percentage, plus this many whole tokens but never more than
+ * the total itself. An engineering guard, not a Router rule. It is above any network and bridge fee known here (at most 0.10
+ * plus a fraction of a percent) and bounds the amount to 2.1 times a total up to 10, and to 10% plus 10 above a larger one.
  */
 const PAY_MAX_EXTRA_PERCENT = 10n;
 const PAY_MAX_EXTRA_FLAT = 10n;
 /**
  * Whether the amount to send can belong to the order. The Router prices a stablecoin 1:1 and adds the network and
  * bridge fee on the paying side, so the amount is the order total or somewhat more, up to
- * PAY_MAX_EXTRA_PERCENT and PAY_MAX_EXTRA_FLAT on top. SOL has no stated price to compare with; the user confirms that amount.
+ * PAY_MAX_EXTRA_PERCENT and min(PAY_MAX_EXTRA_FLAT, total) on top. SOL has no stated price to compare with; the user confirms that amount.
  */
 function amountFitsTotal(row: OfferedToken, amount: unknown, total: any): boolean {
   if (row.address === NATIVE) return true;
   const send = atto(amount), settles = total?.currency === 'USDC' ? atto(total.amount) : null;
-  return send !== null && settles !== null && send >= settles && send <= settles + (settles * PAY_MAX_EXTRA_PERCENT) / 100n + PAY_MAX_EXTRA_FLAT * 10n ** 18n;
+  if (send === null || settles === null) return false;
+  const flat = PAY_MAX_EXTRA_FLAT * 10n ** 18n;
+  return send >= settles && send <= settles + (settles * PAY_MAX_EXTRA_PERCENT) / 100n + (settles < flat ? settles : flat);
 }
 
 /** The validated payment instruction, or why it is not shown: some part is missing, unknown, not exact or not payable. */
@@ -1035,6 +1040,22 @@ function rangeText(r: any): string {
   return `from ${s(r?.min)} to ${s(r?.max)} ${s(r?.currency)} in steps of ${s(r?.step)}`;
 }
 
+/**
+ * The custom amounts of a product detail in words. Amounts start at the first one on the step inside the range, which is
+ * min itself unless x-step-origin puts min off the step.
+ */
+function customAmountText(d: any, raw: any): string {
+  const r = d.range;
+  if (!r?.min || !r.max || !r.step) return '';
+  if (originUnreadable(raw)) return 'Its custom amounts cannot be confirmed now: their step could not be read. ';
+  const min = hundredths(r.min)!, step = hundredths(r.step)!;
+  const origin = hundredths(d.purchase_schema.properties.face_amount?.['x-step-origin']) ?? min;
+  const off = (((min - origin) % step) + step) % step;
+  if (off === 0n) return `Custom face_amount ${rangeText(r)}. `;
+  const first = min + step - off;
+  return first > hundredths(r.max)! ? 'No custom face_amount is valid now. ' : `Custom face_amount ${rangeText({ ...r, min: fromHundredths(first) })}. `;
+}
+
 /** Said with every quote answer that cannot be read or confirmed: the quote may exist at the Router all the same. */
 const INVOICE_MAYBE = 'A supplier invoice may already be reserved for it and counts toward the limits, so ask for the same quote at most once more, after a minute; do not try other amounts or coins to get around this. The user can also buy on the Rozo website.';
 
@@ -1058,7 +1079,7 @@ function summarizeQuote(q: any): string {
   }
   const next =
     q?.reason === 'order_limit_reached'
-      ? ' This buyer has too many open quotes or orders. Use a quote or order that is still open (gift_list_orders), or try again later; do not ask for more quotes now.'
+      ? ' This buyer has too many open quotes or orders. If a quote the user confirmed in this conversation is still open, order that one; gift_list_orders shows the existing orders, not open quotes. Otherwise try again later; do not ask for more quotes now.'
       : ' Do not repeat the quote right away.';
   return `${base} Indicative only (status ${s(q?.status)}${q?.reason ? `, reason ${s(q.reason)}` : ''}): it cannot be ordered.${next}`;
 }
@@ -1260,7 +1281,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         const payableHere = j.purchase_schema.properties.source['x-allowed-pairs'].length > 0;
         return (
           `${catalogLine(j)}. Packages: ${pk.map((p: any) => `${s(p?.package_id)} (face ${s(p?.face_amount)} ${s(j.face_currency)})`).join(', ') || 'none'}. ` +
-          (j.range?.min && j.range.max && j.range.step ? `Custom face_amount ${rangeText(j.range)}. ` : '') +
+          customAmountText(j, raw) +
           (notForSale(j, raw) ??
             (!orders ? BUY_ON_WEBSITE
             : payableHere ? 'Use purchase_schema for accepted payment sources, then gift_quote.'
@@ -1361,7 +1382,10 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         // Only 201 is a new order; anything else returns the stored one.
         const payload = res.status === 201 ? orderView(res.json, now(), confirmed) : storedOrderView(res.json, now());
         if (!payload?.order_id) return fail('OUTCOME_UNKNOWN', UNKNOWN_CREATE, { ...keyInfo, httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
-        if (payload.next_action?.type !== 'do_not_pay' && !asConfirmed(payload, res.json, confirmed)) payload.next_action = { type: 'do_not_pay', reason: 'not_as_confirmed' };
+        if (payload.next_action?.type !== 'do_not_pay' && !asConfirmed(payload, res.json, confirmed)) {
+          // Without a product or total there is nothing to compare: the answer is incomplete, not another order.
+          payload.next_action = { type: 'do_not_pay', reason: payload.product_id && payload.total?.amount ? 'not_as_confirmed' : 'instruction_invalid' };
+        }
         const replay = res.status !== 201 ? `${payload.next_action?.type === 'read_order_status' ? '' : STORED_ORDER} (existing order for this quote; not a new purchase)` : '';
         return result(summarizeOrder(payload) + replay, payload);
       } catch {
