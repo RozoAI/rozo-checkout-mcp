@@ -1041,20 +1041,41 @@ describe('payment_status on a bridge order', () => {
     expect((await both({ status: 'payment_expired' }, {})).status.p.guidance).toMatch(/If nothing was sent, request a new quote\./);
   });
 
-  it('an order that is not clearly a bridge order keeps the general answer', async () => {
-    const read = async (over: Record<string, unknown>) => {
-      const b = backend({ byId: () => ({ status: 200, json: order(BODY, { amountMismatch: short, ...over }) }) });
-      const router = (async (url: string, init?: RequestInit) =>
-        url.includes('/invoice-status') ? new Response(JSON.stringify({ coinbase: { settled: false, status: 'ACTIVE' } }), { status: 200 }) : b.fn(url, init)) as unknown as typeof fetch;
-      return (await call('payment_status', { rozoPaymentId: ORDER_ID }, router)).text;
-    };
-    const plain = await read({ appId: 'merchant_x', orderId: 'order-1' });
-    expect(JSON.parse(plain)).toMatchObject({ coinbaseSettled: false, coinbaseStatus: 'ACTIVE', unsettledPayin: { canTopUp: true } });
-    expect(plain).toContain('sending exactly the missing amount');
-    expect(plain).not.toContain('"state"');
-    const unclear = [{ appId: undefined }, { orderId: undefined }, { orderId: null }, { appId: 'merchant_x' }, { orderId: 'scan_1' }, { orderId: 'x_mcp_b_1' }, { orderId: 1 }];
-    const noTime = (s: string) => s.replace(/"expiresAt": "[^"]*"/, '');
-    for (const over of unclear) expect(noTime(await read(over))).toBe(noTime(plain));
+  const readShort = async (over: Record<string, unknown>) => {
+    const b = backend({ byId: () => ({ status: 200, json: order(BODY, { amountMismatch: short, ...over }) }) });
+    const router = (async (url: string, init?: RequestInit) =>
+      url.includes('/invoice-status') ? new Response(JSON.stringify({ coinbase: { settled: false, status: 'ACTIVE' } }), { status: 200 }) : b.fn(url, init)) as unknown as typeof fetch;
+    return (await call('payment_status', { rozoPaymentId: ORDER_ID }, router)).text;
+  };
+  const NO_TOP_UP = 'The amount received was short: 3 of 5.05 USDT. Do NOT send more, do NOT pay again and do not create a new order. Contact hi@rozo.ai with the rozoPaymentId.';
+  const TOP_UP = /exactly the missing amount|"canTopUp": true|completes it/;
+
+  it('an order of another app keeps the general answer, top-up included', async () => {
+    for (const over of [{ appId: 'merchant_openrouter', orderId: 'pl_1' }, { appId: 'merchant_x', orderId: undefined }, { appId: 'merchant_x', orderId: null }, { appId: 'merchant_x', orderId: 'x_mcp_b_1' }]) {
+      const plain = await readShort(over);
+      expect(JSON.parse(plain)).toMatchObject({ coinbaseSettled: false, coinbaseStatus: 'ACTIVE', unsettledPayin: { canTopUp: true } });
+      expect(plain).toContain('sending exactly the missing amount');
+      expect(plain).not.toContain('"state"');
+    }
+  });
+
+  it('one mark of a bridge order is enough: the bridge rules, never a top-up', async () => {
+    const id = BODY.orderId;
+    for (const over of [{ appId: undefined }, { appId: null }, { appId: '' }, { appId: 'merchant_x' }, { orderId: undefined }, { orderId: null }, { orderId: 1 }, { orderId: 'scan_1' }, { appId: undefined, orderId: id }]) {
+      const text = await readShort(over);
+      expect([over, JSON.parse(text)]).toEqual([over, expect.objectContaining({ state: 'needs_review', guidance: NO_TOP_UP })]);
+      expect(text).not.toMatch(TOP_UP);
+    }
+  });
+
+  it('no mark and no appId: it may be a bridge order, so never a top-up', async () => {
+    for (const orderId of [undefined, null, '', 1, 'order-1']) {
+      for (const appId of [undefined, null, '', 1, ['rozoAgent']]) {
+        const text = await readShort({ appId, orderId });
+        expect([appId, orderId, JSON.parse(text)]).toEqual([appId, orderId, expect.objectContaining({ guidance: NO_TOP_UP, unsettledPayin: expect.objectContaining({ kind: 'underpaid', canTopUp: false }) })]);
+        expect(text).not.toMatch(TOP_UP);
+      }
+    }
   });
 });
 

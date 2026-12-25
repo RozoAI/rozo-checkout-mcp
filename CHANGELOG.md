@@ -28,6 +28,8 @@ text change the patch version. "Hidden" tools are not registered on the public s
   ready to claim; `gift_order_status` has the live state.
 - Gift order tools (hidden): a custom amount is checked against range and step before a quote, and an unreadable quote or
   order answer is an unknown outcome with what to do next.
+- `payment_status` never asks for the missing amount of an underpaid order that is, or may be, a bridge order: one of the two
+  marks of a bridge order is enough, and so is a missing `appId`.
 - Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
 
 ## [0.7.0] - 2026-12-23

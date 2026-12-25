@@ -99,9 +99,12 @@ export const BRIDGE_APP_ID = 'rozoAgent';
 /** Start of the orderId that bridge_create_order gives every order. */
 export const BRIDGE_ORDER_PREFIX = 'mcp_b_';
 
-/** Was this order made by bridge_create_order? The API returns the appId and orderId it was created with. Unclear is no. */
+/**
+ * Does payment_status read this order by the bridge rules? Either mark is enough, the shared appId or the orderId of
+ * bridge_create_order: the other one may be lost, and the bridge rules never ask for a second payment.
+ */
 export function isBridgeOrder(o: any): boolean {
-  return o?.appId === BRIDGE_APP_ID && typeof o.orderId === 'string' && o.orderId.startsWith(BRIDGE_ORDER_PREFIX);
+  return o?.appId === BRIDGE_APP_ID || (typeof o?.orderId === 'string' && o.orderId.startsWith(BRIDGE_ORDER_PREFIX));
 }
 
 /**
@@ -160,6 +163,10 @@ export function parseExpiry(v: unknown): number {
   return typeof v === 'string' ? Date.parse(v) : NaN;
 }
 
+/** Never a top-up, also when the API allows one. For a bridge order, and for one that may be one. */
+export const underpaidNoTopUp = (u: NonNullable<ReturnType<typeof unsettledPayin>>): string =>
+  `The amount received was short: ${u.received} of ${u.expected} ${u.currency ?? ''}. Do NOT send more, do NOT pay again and do not create a new order. ${CONTACT}`;
+
 /** State and advice of an order. Money that arrived is read the same way as in payment_status. */
 export function bridgeState(o: Record<string, any>, nowMs: number): { state: State; guidance: string } {
   const status = o.status;
@@ -170,10 +177,8 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
   if (receivedAmounts(o).includes('unreadable')) return { state: 'needs_review', guidance: UNREADABLE_RECEIVED_GUIDANCE };
   if (fundsSeen(o)) return { state: 'processing', guidance: FUNDS_SEEN_GUIDANCE };
   const unsettled = unsettledPayin(o);
-  // Never a top-up, also when the API allows one: the deposit address is not validated again here.
-  if (unsettled?.kind === 'underpaid') {
-    return { state: 'needs_review', guidance: `The amount received was short: ${unsettled.received} of ${unsettled.expected} ${unsettled.currency ?? ''}. Do NOT send more, do NOT pay again and do not create a new order. ${CONTACT}` };
-  }
+  // The deposit address is not validated again here.
+  if (unsettled?.kind === 'underpaid') return { state: 'needs_review', guidance: underpaidNoTopUp(unsettled) };
   if (unsettled) return { state: 'needs_review', guidance: unsettledGuidance(unsettled) };
   if (status === 'payment_payout_review') {
     return { state: 'needs_review', guidance: `The payment arrived and the payout waits for a check by the ROZO team. The money is safe. Do NOT pay again. ${CONTACT}` };

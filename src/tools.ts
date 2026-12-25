@@ -36,6 +36,8 @@ import {
   fundsSeen,
   isBounced,
   isBridgeOrder,
+  isOtherOrder,
+  underpaidNoTopUp,
   moneyDetected,
   unsettledGuidance,
   unsettledPayin,
@@ -755,6 +757,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const source = payment?.source ?? {};
         const status = str(payment?.status);
         const unsettled = bridge ? null : unsettledPayin(payment);
+        // Without an appId a bridge order cannot be ruled out, so the missing amount is not asked for.
+        const noTopUp = unsettled?.canTopUp === true && !isOtherOrder(payment);
         const bounced = isBounced(status);
         const seen = fundsSeen(payment);
         // A refunded order was paid, also when no pay-in is recorded on it.
@@ -783,7 +787,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             senderAddressMasked: mask(source.senderAddress),
           },
           // A bounced or refunded order is closed upstream, and funds already seen may cover the rest: never advertise a top-up then.
-          ...(unsettled ? { unsettledPayin: bounced || refunded || seen ? { ...unsettled, canTopUp: false } : unsettled } : {}),
+          ...(unsettled ? { unsettledPayin: bounced || refunded || seen || noTopUp ? { ...unsettled, canTopUp: false } : unsettled } : {}),
           payout: { txHash: str(payment?.destination?.txHash, 200), confirmedAt: str(payment?.destination?.confirmedAt) },
           support: SUPPORT,
           guidance: bridge
@@ -799,7 +803,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             : refunded
               ? REFUNDED_GUIDANCE
             : unsettled
-              ? unsettledGuidance(unsettled)
+              ? (noTopUp ? underpaidNoTopUp(unsettled) : unsettledGuidance(unsettled))
             : funded
               ? 'Funds detected. Do NOT pay again; poll again in about 10 seconds.'
               : status === 'payment_expired'
