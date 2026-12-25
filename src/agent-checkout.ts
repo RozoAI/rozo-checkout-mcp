@@ -47,9 +47,10 @@ export type AcCredential = { state: 'ok'; value: string } | { state: 'missing' }
  * to x402 (agentKeyFromRequest) and is never read here.
  */
 export function acCredentialFromRequest(request: Request): AcCredential {
-  const dedicated = (request.headers.get(AC_CREDENTIAL_HEADER) ?? '').trim();
-  if (dedicated) {
-    const v = dedicated.replace(/^Bearer\s+/i, '').trim();
+  const dedicated = request.headers.get(AC_CREDENTIAL_HEADER);
+  // Present but empty is malformed too: it must not fall back to another credential.
+  if (dedicated !== null) {
+    const v = dedicated.trim().replace(/^Bearer\s+/i, '');
     return CREDENTIAL_RE.test(v) ? { state: 'ok', value: v } : { state: 'malformed' };
   }
   const m = /^Bearer\s+(\S+)\s*$/i.exec(request.headers.get('authorization') ?? '');
