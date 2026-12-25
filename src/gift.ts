@@ -261,12 +261,15 @@ function fail(code: string, message: string, extra: Record<string, unknown> = {}
   return result(`${code}: ${message}`, { error: { code, message }, ...extra }, true);
 }
 
-export const CREDENTIAL_REQUIRED =
+const credentialHelp = (scope: string): string =>
   'This tool needs your Rozo gift buyer credential (gb_live_...). Sign in with Rozo Wallet (Passkey) on the Rozo gift page, open the "Connect an agent" panel ' +
   'and create a credential from that signed-in session, then set it on this MCP connector as header "X-Rozo-Gift-Buyer-Token: gb_live_..." ' +
   '(or "Authorization: Bearer gb_live_..."). It is shown once, can be revoked at any time, and must never be pasted into the chat or a tool argument. ' +
-  'It can quote, order and read orders, but never claim: card codes are claimable only on the owner\'s Passkey page. ' +
+  scope +
   'The web session token itself cannot be used here: it is signed for one single request and expires within 60 seconds.';
+export const CREDENTIAL_REQUIRED = credentialHelp('It can quote, order and read orders, but never claim: card codes are claimable only on the owner\'s Passkey page. ');
+/** The same help while only the catalog tools are registered. */
+const CATALOG_CREDENTIAL_REQUIRED = credentialHelp('Through this connector it is used only to read the gift card catalog. ');
 export const MALFORMED =
   'The gift buyer credential configured on this MCP connection is malformed (it starts with gb_live_ followed by 43 characters). ' +
   'Only a delegation credential (gb_live_...) works here: the Rozo web session token is signed for one single request and expires within ' +
@@ -276,7 +279,7 @@ export const NOT_AVAILABLE =
   'Gift purchases are unavailable through this MCP connection. Check availability in Rozo chat at https://rozo.ai/chat?beta=wallet.';
 
 const ERROR_MESSAGES: Record<string, string> = {
-  UNAUTHENTICATED: 'The gift buyer credential is missing, invalid, expired or revoked. ' + CREDENTIAL_REQUIRED,
+  UNAUTHENTICATED: 'The gift buyer credential is missing, invalid, expired or revoked. ', // + the credential help
   NOT_FOUND: 'Not found, or not visible to this buyer.',
   INPUT_REQUIRED: 'Missing or invalid input; see fields (and allowed values when given).',
   UNSUPPORTED_SOURCE: 'This payment source (chainId and tokenSymbol) is not supported for this product; see allowed.',
@@ -306,8 +309,9 @@ const INPUT_REASONS: Record<string, string> = {
 };
 
 /** The message for a mapped Router error: always a fixed text from here. The Router's own `message` is never shown. */
-function errorMessage(code: string, info: Record<string, any>): string {
+function errorMessage(code: string, info: Record<string, any>, help: string): string {
   const reason: string = info.reason ?? '';
+  if (code === 'UNAUTHENTICATED') return ERROR_MESSAGES.UNAUTHENTICATED + help;
   if (code === 'PURCHASE_PAUSED' && reason === DELEGATION_CLOSED) return DELEGATION_CLOSED_MESSAGE;
   if (code === 'INPUT_REQUIRED') {
     if (Object.hasOwn(INPUT_REASONS, reason)) return INPUT_REASONS[reason]!;
@@ -326,6 +330,10 @@ const ORDER_MISMATCH =
   'The answer is not for the requested order, so nothing from it is shown and nothing may be paid. Do not order again: check gift_list_orders later, or contact Rozo support.';
 /** The Router answered with an order other than the requested one. */
 class OrderMismatch extends Error {}
+const PRODUCT_MISMATCH =
+  'The answer is not for the requested product, so nothing from it is shown. Check the product_id with gift_catalog_search and try again later.';
+/** The Router answered with a product other than the requested one. */
+class ProductMismatch extends Error {}
 const UNKNOWN_READ = 'The gift purchase API could not be reached or gave an answer that could not be read. Check again later.';
 
 interface GiftResponse {
@@ -392,7 +400,7 @@ async function giftCall(
 type Kind = 'read' | 'create';
 
 /** Map a non-2xx Router response to a structured tool error that keeps the server code and fields. */
-function fromResponse(kind: Kind, res: GiftResponse, extra: Record<string, unknown> = {}): ToolResult {
+function fromResponse(kind: Kind, res: GiftResponse, extra: Record<string, unknown> = {}, help = CREDENTIAL_REQUIRED): ToolResult {
   const info = errorView(res.json);
   const serverCode: string | null = info.error ?? null;
   if (res.status === 404 && !serverCode) return fail('GIFT_NOT_AVAILABLE', NOT_AVAILABLE, { ...extra, httpStatus: 404 });
@@ -405,7 +413,7 @@ function fromResponse(kind: Kind, res: GiftResponse, extra: Record<string, unkno
     return fail('OUTCOME_UNKNOWN', kind === 'create' ? UNKNOWN_CREATE : UNKNOWN_READ, { ...more, ...(code ? { cause: code } : {}) });
   }
   const wait = res.status !== 429 ? '' : res.retryAfter !== null ? ` Wait ${res.retryAfter} seconds before trying again.` : ' Wait before trying again.';
-  return fail(code, errorMessage(code, info) + wait, more);
+  return fail(code, errorMessage(code, info, help) + wait, more);
 }
 
 function fromThrown(kind: Kind, extra: Record<string, unknown> = {}): ToolResult {
@@ -492,6 +500,17 @@ const CATALOG_ITEM = {
   inventory_status: oneOf('available', 'sold_out', 'unknown'), observed_at: orNull(time), purchase_status: oneOf('buyable', 'browse_only'),
 };
 const catalogView = fields({ items: list(fields(CATALOG_ITEM)), total: count, next_cursor: orNull(match(CURSOR_RE)) });
+/**
+ * One page of a search. undefined (an unreadable answer) without `items`, or when none of its entries can be read: that
+ * is not "no products". The cursor is a page offset, so one that is not ahead of the page asked for would repeat pages;
+ * it is dropped.
+ */
+function searchView(raw: any, sentCursor: string | undefined): Record<string, any> | undefined {
+  const out = catalogView(raw);
+  if (!out?.items || (raw.items.length > 0 && !out.items.some((i: any) => i.product_id))) return undefined;
+  if (typeof out.next_cursor === 'string' && Number(out.next_cursor) <= Number(sentCursor ?? '0')) delete out.next_cursor;
+  return out;
+}
 const typeWord = oneOf('object', 'string');
 const names = list(match(/^[A-Za-z][A-Za-z_-]{0,63}$/));
 const detailView = fields({
@@ -513,6 +532,16 @@ const detailView = fields({
     }),
   }),
 });
+/** The detail of the product asked for. undefined (an unreadable answer) when a field the Router always sends is missing or unusable. */
+function requestedProduct(raw: any, id: string): Record<string, any> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  if (raw.product_id !== id) throw new ProductMismatch();
+  const d = detailView(raw);
+  const complete =
+    d?.brand && d.face_currency && d.purchase_status && d.purchase_schema &&
+    d.packages?.length === raw.packages?.length && d.packages?.every((p: any) => p.package_id && p.face_amount);
+  return complete ? d : undefined;
+}
 const quoteFields = fields({
   quote_id: orNull(uuid), status: oneOf('payable', 'indicative'), reason: reasonCode, product_id: productId, package_id: orNull(packageId), amount_type: oneOf('custom'),
   face: amountOf, supplier: amountOf, service_fee: amountOf, network_fee: amountOf, total: amountOf, source: sourceOf, source_estimate: amountOf, expires_at: orNull(time),
@@ -850,9 +879,10 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     try {
       const res = await giftCall(ctx.fetchFn, method, path, cred, body);
       if (res.status < 200 || res.status >= 300) {
-        const out = fromResponse('read', res);
+        const help = orders ? CREDENTIAL_REQUIRED : CATALOG_CREDENTIAL_REQUIRED;
+        const out = fromResponse('read', res, {}, help);
         if (!cred && res.status === 401) {
-          return fail('GIFT_CREDENTIAL_REQUIRED', 'The gift catalog is not public right now. ' + CREDENTIAL_REQUIRED, { httpStatus: 401 });
+          return fail('GIFT_CREDENTIAL_REQUIRED', 'The gift catalog is not public right now. ' + help, { httpStatus: 401 });
         }
         return out;
       }
@@ -860,6 +890,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (!payload) return fail('OUTCOME_UNKNOWN', UNKNOWN_READ, { httpStatus: res.status, cause: 'HTTP_BAD_JSON' });
       return result(summarize(payload, res.json), payload);
     } catch (e) {
+      if (e instanceof ProductMismatch) return fail('PRODUCT_MISMATCH', PRODUCT_MISMATCH);
       return e instanceof OrderMismatch ? fail('ORDER_MISMATCH', ORDER_MISMATCH) : fromThrown('read');
     }
   }
@@ -900,12 +931,12 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         qs.set('cursor', cursor);
       }
       const q = qs.toString();
-      return read(`/v1/catalog${q ? `?${q}` : ''}`, gate.cred, catalogView, (j, raw) => {
-        const items = Array.isArray(j.items) ? j.items : [];
+      return read(`/v1/catalog${q ? `?${q}` : ''}`, gate.cred, (raw) => searchView(raw, cursor), (j, raw) => {
+        const items: any[] = j.items;
         const of = typeof j.total === 'number' ? ` of ${j.total}` : '';
         const more = j.next_cursor
           ? ` More products: repeat this search with cursor "${j.next_cursor}".`
-          : raw.next_cursor !== null && raw.next_cursor !== undefined ? ' More products exist: refine the query.' : '';
+          : raw.next_cursor !== null && raw.next_cursor !== undefined ? ' More products exist: narrow the search.' : '';
         return items.length
           ? `${items.length}${of} gift card product(s): ${items.map(catalogLine).join('; ')}. Use gift_product_detail for packages.${more}`
           : `No gift card products ${cursor ? 'on this page' : 'match'}.`;
@@ -930,8 +961,8 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if ('content' in gate) return gate;
       const id = product_id.trim();
       if (!PRODUCT_RE.test(id)) return fail('BAD_VALUE', PRODUCT_ID_HELP);
-      return read(`/v1/catalog/${encodeURIComponent(id)}`, gate.cred, detailView, (j) => {
-        const pk = Array.isArray(j.packages) ? j.packages : [];
+      return read(`/v1/catalog/${encodeURIComponent(id)}`, gate.cred, (raw) => requestedProduct(raw, id), (j) => {
+        const pk: any[] = j.packages;
         return (
           `${catalogLine(j)}. Packages: ${pk.map((p: any) => `${s(p?.package_id)} (face ${s(p?.face_amount)} ${s(j.face_currency)})`).join(', ') || 'none'}. ` +
           (j.range?.min && j.range.max && j.range.step ? `Custom face_amount ${rangeText(j.range)}. ` : '') +

@@ -198,6 +198,9 @@ and the server instructions do not mention them. The Router API has its own swit
   plus a one-line summary. Unknown fields, free-text notes and the Router's `message` are dropped. For `next_action.type == "pay"` the summary repeats only the server-returned
   payment instruction; for `open_owner_claim_page` it gives the URL and says only the original buyer can
   claim there with their Passkey.
+- A catalog answer without `items`, or a product detail without a field the Router always sends, is an error
+  (`OUTCOME_UNKNOWN`), never an empty result. A detail of another product is refused (`PRODUCT_MISMATCH`). A
+  `next_cursor` that is not ahead of the page asked for is not offered.
 - Custom amounts: `face_amount` is the card value in the card currency, a decimal string (never a number), for products whose detail has a `range`.
   `gift_quote` reads the detail first and refuses an amount outside min and max without asking for a quote
   (an amount equal to a package is fine). When the detail or its range is not available the Router decides, and

@@ -1347,12 +1347,79 @@ describe('catalog paging', () => {
     expect(last.summary).not.toMatch(/cursor/);
   });
 
+  it('a cursor that is not ahead of the page asked for is not offered', async () => {
+    for (const [cursor, next_cursor] of [['50', '50'], ['50', '0'], ['50', '49'], [undefined, '0']] as const) {
+      for (const env of [ON, CATALOG_ONLY]) {
+        const out = await call('gift_catalog_search', { country: 'US', ...(cursor ? { cursor } : {}) }, fixed({ status: 200, json: { ...catalog(), total: 120, next_cursor } }).fn, HDR, env);
+        expect(out.payload).toEqual({ ...catalog(), total: 120 });
+        expect(out.summary).toMatch(/More products exist: narrow the search\.$/);
+        expect(out.summary).not.toMatch(/cursor/);
+      }
+    }
+  });
+
   it('refuses a bad limit or cursor without a call', async () => {
     const { fn, calls } = router();
     for (const args of [{ limit: 0 }, { limit: 101 }, { limit: 1.5 }, { cursor: 'abc' }, { cursor: '007' }, { cursor: '100000' }]) {
       expect((await handleMcp(mcpRequest('tools/call', { name: 'gift_catalog_search', arguments: args }, HDR), fn, ON).then((r) => r.json()) as any).result.isError).toBe(true);
     }
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe('a catalog answer that cannot be read is an error, never an empty result', () => {
+  const b = BRANDS[0]!;
+  const both = async (name: string, args: unknown, json: unknown) => Promise.all([ON, CATALOG_ONLY].map((env) => call(name, args, fixed({ status: 200, json }).fn, HDR, env)));
+
+  it('search needs items', async () => {
+    for (const json of [{}, [], { total: 0 }, { items: null }, { items: {} }, { items: 'x' }, { items: ['x'] }, { items: [{}] }, { error: 'x' }]) {
+      for (const out of await both('gift_catalog_search', { query: 'x' }, json)) {
+        expect(out.payload, JSON.stringify(json)).toEqual({ error: { code: 'OUTCOME_UNKNOWN', message: expect.stringMatching(/could not be read/) }, httpStatus: 200, cause: 'HTTP_BAD_JSON' });
+        expect(out.isError).toBe(true);
+        expect(out.raw).not.toMatch(/No gift card products/);
+      }
+    }
+    for (const out of await both('gift_catalog_search', { query: 'x' }, { items: [], total: 0, next_cursor: null })) {
+      expect(out.isError).toBe(false);
+      expect(out.summary).toBe('No gift card products match.');
+    }
+  });
+
+  it('detail needs every field the Router always sends', async () => {
+    const pkg = { package_id: b.pkg, face_amount: '30' };
+    for (const extra of [
+      ...['brand', 'face_currency', 'purchase_status', 'packages', 'purchase_schema'].flatMap((k) => [{ [k]: undefined }, { [k]: null }]),
+      { packages: {} }, { packages: 'x' }, { packages: [pkg, 'x'] }, { packages: [pkg, { package_id: b.pkg }] }, { packages: [{ face_amount: '30' }] }, { packages: [{ ...pkg, face_amount: 30 }] },
+    ]) {
+      for (const out of await both('gift_product_detail', { product_id: b.product_id }, { ...detail(b), ...extra })) {
+        expect(out.payload, JSON.stringify(extra)).toEqual({ error: { code: 'OUTCOME_UNKNOWN', message: expect.stringMatching(/could not be read/) }, httpStatus: 200, cause: 'HTTP_BAD_JSON' });
+        expect(out.raw).not.toMatch(/Netflix|Packages:/);
+      }
+    }
+    // Sold out: no packages is an answer.
+    for (const out of await both('gift_product_detail', { product_id: b.product_id }, { ...detail(b), packages: [] })) expect(out.summary).toContain('Packages: none.');
+  });
+
+  it('detail of another product is refused and nothing of it is shown', async () => {
+    for (const product_id of ['steam-usa', 'NETFLIX-USA', 'netflix-usa ', undefined, null, 1]) {
+      for (const out of await both('gift_product_detail', { product_id: b.product_id }, { ...detail(BRANDS[1]!), product_id })) {
+        expect(out.payload).toEqual({ error: { code: 'PRODUCT_MISMATCH', message: expect.stringMatching(/not for the requested product/) } });
+        expect(out.raw).not.toMatch(/steam|Packages:/i);
+      }
+    }
+  });
+
+  it('with the first flag only, the credential help speaks of the catalog and not of quotes or orders', async () => {
+    const denied = fixed({ status: 401, json: { error: 'UNAUTHENTICATED' } }).fn;
+    for (const [name, args] of [['gift_catalog_search', {}], ['gift_product_detail', { product_id: b.product_id }]] as const) {
+      for (const [headers, code] of [[{}, 'GIFT_CREDENTIAL_REQUIRED'], [HDR, 'UNAUTHENTICATED']] as const) {
+        const { message, code: got } = (await call(name, args, denied, headers, CATALOG_ONLY)).payload.error;
+        expect(got).toBe(code);
+        expect(message).toMatch(/"Connect an agent" panel.*used only to read the gift card catalog/);
+        expect(message).not.toMatch(/quote|order|claim/i);
+        expect((await call(name, args, denied, headers, ON)).payload.error.message).toMatch(/It can quote, order and read orders, but never claim/);
+      }
+    }
   });
 });
 
@@ -1407,7 +1474,7 @@ describe('results are an allowlist of documented fields', () => {
     for (const next_cursor of [GB, 'ABCD-EFGH', 50, '']) {
       const out = await call('gift_catalog_search', {}, fixed({ status: 200, json: { ...catalog(), total: 9, next_cursor } }).fn);
       expect(out.payload.next_cursor).toBeUndefined();
-      expect(out.summary).toMatch(/More products exist: refine the query\.$/);
+      expect(out.summary).toMatch(/More products exist: narrow the search\.$/);
       expect(out.raw).not.toMatch(/ABCD-EFGH|gb_/);
     }
   });
@@ -1587,7 +1654,7 @@ describe('an amount is shown complete or not at all', () => {
 
   it('long names and ids are complete too', async () => {
     const product_id = 'p'.repeat(127) + 'z', package_id = `${product_id}<&>${'1'.repeat(124)}z`, brand = 'B'.repeat(199) + 'z';
-    const item = { ...catalogItem(product_id, brand), packages: [{ package_id, face_amount: '123456789.99' }] };
+    const item = { ...catalogItem(product_id, brand), packages: [{ package_id, face_amount: '123456789.99' }], purchase_schema: schemaFor(product_id, [package_id]) };
     const out = await call('gift_product_detail', { product_id }, fixed({ status: 200, json: item }).fn);
     expect(package_id).toHaveLength(256);
     for (const x of [product_id, package_id, brand, '123456789.99 USD']) expect(out.summary).toContain(x);
