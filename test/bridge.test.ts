@@ -447,7 +447,8 @@ describe('bridge_create_order', () => {
       expect(out.p.error.code).toBe('PRICE_CHANGED');
       expect(out.p.error.message).toMatch(/price changed.*Do NOT pay it.*unpaid order is left to expire.*Quote again/);
       expect(out.p.deposit).toBeUndefined();
-      expect(out.p.payPage).toBeUndefined();
+      expect(Object.keys(out.p).sort()).toEqual(['error', 'quoteId']);
+      expect(out.text).not.toContain(ORDER_ID);
       expect(out.text).not.toContain(SOL_OFF_CURVE);
     }
     expect(b.creates()).toHaveLength(1);
@@ -477,6 +478,36 @@ describe('bridge_create_order', () => {
     }
   });
 
+  it('Stellar recipient: a payment that arrives during the trustline check stops the replay', async () => {
+    const plan = { ...PLAN, destinationChain: 'stellar', destinationAddress: G };
+    let made: any = null;
+    let onHorizon = () => {};
+    const b = backend({
+      create: (c) => ({ status: 201, json: (made = order(c.body)) }),
+      byOrder: () => (made === null ? NOT_FOUND : made === 'down' ? { status: 500 } : { status: 200, json: made }),
+      horizon: () => { onHorizon(); return account(); },
+    });
+    const args = await confirmed(b.fn, plan);
+    expect((await call('bridge_create_order', args, b.fn)).isError).toBe(false);
+    const unpaid = made;
+    const flips: [unknown, string][] = [
+      [{ ...unpaid, earlierPayment: { detected: true, chainId: '900', chainName: 'Solana', confirming: true } }, 'ORDER_NOT_PAYABLE'],
+      [{ ...unpaid, source: { ...unpaid.source, txHash: 'tx', amountReceived: '5.05' } }, 'ORDER_NOT_PAYABLE'],
+      [{ ...unpaid, status: 'payment_payin_completed' }, 'ORDER_NOT_PAYABLE'],
+      ['down', 'STATUS_UNAVAILABLE'],
+    ];
+    for (const [after, code] of flips) {
+      made = unpaid;
+      onHorizon = () => { made = after; };
+      const out = await call('bridge_create_order', args, b.fn);
+      expect(out.p.error.code).toBe(code);
+      expect(out.p.deposit).toBeUndefined();
+      expect(out.text).not.toContain(SOL_OFF_CURVE);
+      expect(b.calls.at(-1)!.url).toContain('/payments/order/');
+    }
+    expect(b.creates()).toHaveLength(1);
+  });
+
   it('funds seen on an unpaid-looking order: instructions are not shown again', async () => {
     let made: any = null;
     const b = backend({ create: (c) => ({ status: 201, json: (made = order(c.body)) }), byOrder: () => (made ? { status: 200, json: made } : NOT_FOUND) });
@@ -485,7 +516,7 @@ describe('bridge_create_order', () => {
     made = { ...made, earlierPayment: { detected: true, chainId: '56', chainName: 'BNB Chain' } };
     const out = await call('bridge_create_order', args, b.fn);
     expect(out.p).toMatchObject({ error: { code: 'ORDER_NOT_PAYABLE' }, state: 'processing' });
-    expect(out.p.error.message).toMatch(/Funds seen.*Do NOT pay again/);
+    expect(out.p.error.message).toMatch(/Funds were already seen.*Do NOT pay again/);
     expect(out.text).not.toContain(SOL_OFF_CURVE);
   });
 

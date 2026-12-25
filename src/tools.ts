@@ -220,6 +220,22 @@ export const BOUNCED_GUIDANCE =
   `If it is not resolved within 1 hour, contact ROZO support and quote the order id (rozoPaymentId): ${SUPPORT.email}, X ${SUPPORT.x}, Discord ${SUPPORT.discord}. ` +
   'You may poll again in about 5 minutes.';
 
+/**
+ * Intents `earlierPayment: { detected: true, chainId, chainName, confirming? }`: money was seen on an address of an
+ * order that still reads payment_unpaid or payment_expired (still confirming, or on another chain or token).
+ */
+export function fundsSeen(payment: any): boolean {
+  return payment?.earlierPayment?.detected === true;
+}
+
+export const FUNDS_SEEN_GUIDANCE =
+  'Funds were already seen for this order. Do NOT pay again and do not create a replacement order. ' +
+  `Contact ROZO support (${SUPPORT.email}) with the order id (rozoPaymentId).`;
+
+export const REFUNDED_GUIDANCE =
+  'This order was not completed and its payment was refunded. Do NOT pay again to its deposit address, and do not create a replacement order until the refund has arrived. ' +
+  `If it does not arrive, contact ROZO support (${SUPPORT.email}) with the order id (rozoPaymentId).`;
+
 const HANDLED = 'The money is not lost. The ROZO team handles it, usually within 24 hours. Do NOT pay again and do not create a new order for this bill.';
 
 export function unsettledGuidance(u: NonNullable<ReturnType<typeof unsettledPayin>>): string {
@@ -808,7 +824,11 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const status = str(payment?.status);
         const unsettled = unsettledPayin(payment);
         const bounced = isBounced(status);
-        const funded = bounced || unsettled !== null || moneyDetected(source, status);
+        const seen = fundsSeen(payment);
+        const paidIn = bounced || unsettled !== null || moneyDetected(source, status);
+        // A refunded order was paid, also when no pay-in is recorded on it.
+        const refundedUnrecorded = status === 'payment_refunded' && !paidIn;
+        const funded = paidIn || seen || refundedUnrecorded;
         const settled = router?.coinbase?.settled === true;
         return ok({
           rozoPaymentId: id,
@@ -830,11 +850,13 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             confirmedAt: str(source.confirmedAt),
             senderAddressMasked: mask(source.senderAddress),
           },
-          // A bounced order is closed upstream: never advertise a top-up for it.
-          ...(unsettled ? { unsettledPayin: bounced ? { ...unsettled, canTopUp: false } : unsettled } : {}),
+          // A bounced order is closed upstream, and funds already seen may cover the rest: never advertise a top-up then.
+          ...(unsettled ? { unsettledPayin: bounced || seen ? { ...unsettled, canTopUp: false } : unsettled } : {}),
           payout: { txHash: str(payment?.destination?.txHash, 200), confirmedAt: str(payment?.destination?.confirmedAt) },
           support: SUPPORT,
-          guidance: settled
+          guidance: seen
+            ? FUNDS_SEEN_GUIDANCE
+            : settled
             ? unsettled
               ? 'Done: the Coinbase invoice is settled. Nothing more to send, although this order itself received a different amount.'
               : 'Done: the Coinbase invoice is settled.'
@@ -842,6 +864,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
               ? BOUNCED_GUIDANCE
             : unsettled
               ? unsettledGuidance(unsettled)
+            : refundedUnrecorded
+              ? REFUNDED_GUIDANCE
             : funded
               ? 'Funds detected. Do NOT pay again; poll again in about 10 seconds.'
               : status === 'payment_expired'

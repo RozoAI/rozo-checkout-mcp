@@ -29,7 +29,7 @@ import { INTENTS_BASE, UpstreamError, rawRequest, type FetchLike, type RawRespon
 import { isBlacklisted } from './blacklist';
 import { withClientIp, type ClientForward } from './client-ip';
 import { SUPPORT } from './support';
-import { BOUNCED_GUIDANCE, moneyDetected, unsettledGuidance, unsettledPayin } from './tools';
+import { BOUNCED_GUIDANCE, FUNDS_SEEN_GUIDANCE, REFUNDED_GUIDANCE, fundsSeen, moneyDetected, unsettledGuidance, unsettledPayin } from './tools';
 
 /** Keyless Intents app of the chat's Scan & Pay: the same price on every surface. */
 export const BRIDGE_APP_ID = 'rozoAgent';
@@ -329,9 +329,8 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
   const status = o.status;
   if (status === 'payment_payout_completed' || status === 'payment_completed') return { state: 'completed', guidance: 'Done: the recipient has been paid. Nothing more to send.' };
   if (status === 'payment_bounced') return { state: 'bounced', guidance: BOUNCED_GUIDANCE };
-  if (status === 'payment_refunded') {
-    return { state: 'refunded', guidance: `This order was not completed and its payment was refunded. Do NOT pay again to its deposit address, and do not create a replacement order until the refund has arrived. If it does not arrive: ${CONTACT}` };
-  }
+  if (status === 'payment_refunded') return { state: 'refunded', guidance: REFUNDED_GUIDANCE };
+  if (fundsSeen(o)) return { state: 'processing', guidance: FUNDS_SEEN_GUIDANCE };
   const unsettled = unsettledPayin(o);
   if (unsettled) return { state: 'needs_review', guidance: unsettledGuidance(unsettled) };
   if (status === 'payment_payout_review') {
@@ -340,10 +339,6 @@ export function bridgeState(o: Record<string, any>, nowMs: number): { state: Sta
   if (PROCESSING.has(status)) return { state: 'processing', guidance: 'Payment received; paying the recipient. Do NOT pay again; poll again in about 15 seconds.' };
   if (status === 'payment_unpaid' || status === 'payment_started' || status === 'payment_expired') {
     if (moneyDetected(obj(o.source), status)) return { state: 'processing', guidance: 'Funds detected. Do NOT pay again; poll again in about 15 seconds.' };
-    // Money was seen on an address of this order (still confirming, or on another chain or token) while the status is unpaid.
-    if (obj(o.earlierPayment).detected === true) {
-      return { state: 'processing', guidance: `Funds seen for this order, not credited yet. Do NOT pay again and do not create a new order. Poll again in about a minute. If it stays like this: ${CONTACT}` };
-    }
     if (status === 'payment_expired' || Date.parse(String(o.expiresAt)) <= nowMs) {
       return { state: 'expired', guidance: `Expired, no payment seen. Do not pay this order. If nothing was sent, get a new bridge_quote. If a payment was sent, do NOT pay again. ${CONTACT}` };
     }
@@ -366,7 +361,8 @@ function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: str
     return fail(
       'PRICE_CHANGED',
       'The price changed while the order was being created, so it is not what the user confirmed. Do NOT pay it. That unpaid order is left to expire and costs nothing. Quote again and ask the user to confirm the new quote.',
-      base,
+      // No order id: it can be turned into a pay page link.
+      { quoteId },
     );
   }
   const from = chainOf(p.from);
@@ -524,7 +520,12 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
             if (!(err instanceof BridgeError)) throw err;
             return fail(err.code, 'This quote already has an unpaid order, but the recipient cannot be confirmed as able to receive this USDC now. Do NOT pay it. Check the USDC trustline and its limit, then call this again with the same quoteId.', { rozoPaymentId: existing.id, quoteId });
           }
-          return shown;
+          // The payment may have arrived during that wait: decide on a fresh read, with nothing awaited after it.
+          const latest = await readOrder(f, { orderId });
+          if (latest === null || latest === 'none') {
+            return fail('STATUS_UNAVAILABLE', 'This quote already has an order, but its status is not available right now. Do not pay and do not take a new quote; check bridge_status with the same quoteId in a minute.', { quoteId });
+          }
+          return orderResult(latest, p, send, quoteId, true, now());
         }
 
         const expired = () => parseInt(parts[1]!, 36) <= now();
