@@ -653,10 +653,10 @@ function quoteView(raw: unknown, nowMs: number, asked: QuoteChoice): Record<stri
   if (!q?.status) return undefined;
   if (differs(raw, asked)) return { status: 'not_orderable', reason: 'quote_mismatch', quote_id: null };
   if (q.status !== 'payable') return { ...q, quote_id: null };
-  // gift_create_order gets the confirmed total as a number only, and an order total is in USDC: so is the quote's.
-  const complete = q.quote_id && q.source?.chainId && q.source.tokenSymbol && q.supplier && amountsComplete(q) && q.total?.currency === 'USDC';
+  const complete = q.quote_id && q.source?.chainId && q.source.tokenSymbol && q.supplier && amountsComplete(q);
   const expires = typeof q.expires_at === 'string' ? Date.parse(q.expires_at) : NaN;
-  const reason = !complete ? 'amount_not_exact' : Number.isNaN(expires) ? 'expires_at_invalid' : expires <= nowMs ? 'expired' : null;
+  // gift_create_order gets the confirmed total as a number only, and an order total is in USDC: so is the quote's.
+  const reason = !complete ? 'amount_not_exact' : q.total?.currency !== 'USDC' ? 'total_not_usdc' : Number.isNaN(expires) ? 'expires_at_invalid' : expires <= nowMs ? 'expired' : null;
   return reason ? { ...q, status: 'not_orderable', reason, quote_id: null } : q;
 }
 /** Every order field except next_action, which has its own rules (see orderView). */
@@ -1082,6 +1082,9 @@ function summarizeQuote(q: any): string {
   if (q?.status === 'not_orderable' && q.reason === 'expired') {
     return `Quote for ${s(q.product_id)}: it has already expired, so do NOT ask the user to confirm it and do not order it. Only if the user still wants to buy, request a new one: ${INVOICE_MAYBE}`;
   }
+  if (q?.status === 'not_orderable' && q.reason === 'total_not_usdc') {
+    return `Quote for ${s(q.product_id)}: its total is not in USDC, so do NOT ask the user to confirm it and do not order it. ${INVOICE_MAYBE}`;
+  }
   if (q?.status === 'not_orderable') {
     return `Quote for ${s(q.product_id)}: it cannot be shown exactly here, so do NOT ask the user to confirm it and do not order it. ${INVOICE_MAYBE}`;
   }
@@ -1341,17 +1344,20 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (face !== undefined) {
         if (!hundredths(face)) return fail('BAD_VALUE', INPUT_REASONS.format!);
         // Confirm the product and amount first: a quote reserves a supplier invoice, so without an answer none is requested.
-        let badOrigin = false;
+        let badOrigin = false, blocked: string | null = null;
         const detail = await read(`/v1/catalog/${encodeURIComponent(id)}`, cred, (raw) => {
           badOrigin = originUnreadable(raw);
           const d = requestedProduct(raw, id);
           // The same check as gift_product_detail: what it refuses to show is not quoted either.
           if (d && !hasPurchaseDetails(raw, d)) throw new ProductIncomplete();
+          blocked = d ? notForSale(d, raw) : null;
           return d;
         }, () => '');
         if (detail.isError) return detail;
         const refused = outsideRange(face, detail.structuredContent, badOrigin);
         if (refused) return refused;
+        // What gift_product_detail says not to offer is not quoted either.
+        if (blocked) return fail('NOT_FOR_SALE', `${blocked} No quote was requested.`);
       }
       const body: QuoteChoice = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId), tokenSymbol: token } };
       return read('/v1/quotes', cred, (raw) => quoteView(raw, now(), body), summarizeQuote, 'POST', body);

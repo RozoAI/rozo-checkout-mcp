@@ -26,7 +26,9 @@ text change the patch version. "Hidden" tools are not registered on the public s
   `gift_product_detail`.
 - Gift order tools (hidden): an order on a chain not offered here that is not the one the user confirmed is
   `not_as_confirmed` instead of `chain_not_offered_here`.
-- Gift order tools (hidden): a payable quote whose total is not in USDC is `not_orderable`.
+- Gift order tools (hidden): a custom amount of a product that is not for sale (listed only, sold out, of unknown stock or
+  without an open payment source) is refused as `NOT_FOR_SALE` before a quote.
+- Gift order tools (hidden): a payable quote whose total is not in USDC is `not_orderable` (`total_not_usdc`).
 - Gift order tools (hidden): a claim link is shown only on gift.rozo.ai.
 - Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
 
