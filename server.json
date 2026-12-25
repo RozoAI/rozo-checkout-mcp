@@ -3,7 +3,7 @@
   "name": "io.github.RozoAI/checkout",
   "title": "Rozo Checkout",
   "description": "Pay OpenRouter and other AI services with crypto. Bridge USDC Base <-> Stellar. Buy gift cards.",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "websiteUrl": "https://checkout.rozo.ai",
   "repository": {
     "url": "https://github.com/RozoAI/rozo-checkout-mcp",

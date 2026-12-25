@@ -517,11 +517,11 @@ function chainLabel(id: unknown): string {
   return chain ? `${chain.name} (chainId ${k})` : `chainId ${k}`;
 }
 
-/** The Router's fees, with its own amounts; nothing is added up here. */
-function feeText(x: any): string {
+/** The Router's fees, with its own amounts; nothing is added up here. On Stellar nothing is added to the total: see amountFitsTotal. */
+function feeText(x: any, stellar: boolean): string {
   return (
     (x?.service_fee ? `; service_fee ${money(x.service_fee)} (included in total)` : '') +
-    (x?.network_fee ? `; network_fee ${money(x.network_fee)} (added on the paying side, not in total)` : '')
+    (x?.network_fee && !stellar ? `; network_fee ${money(x.network_fee)} (added on the paying side, not in total)` : '')
   );
 }
 
@@ -575,6 +575,11 @@ const pairOf = (chains: Chains): Shape => (v) => {
   const p = sourceOf(chains)(v);
   return offersToken(chains, p?.chainId, p?.tokenSymbol) ? p : undefined;
 };
+/** The pairs of a product. Without the mode, which is not shown, the ones of USDC on Stellar are the same: it is listed once. */
+const pairsOf = (chains: Chains): Shape => (v) =>
+  (list(pairOf(chains))(v) as { chainId: string; tokenSymbol: string }[] | undefined)?.filter(
+    (p, i, all) => p.chainId !== STELLAR || all.findIndex((x) => x.chainId === STELLAR && x.tokenSymbol === p.tokenSymbol) === i,
+  );
 const rangeOf = fields({ min: face, max: face, step: face, currency: symbol });
 
 const CATALOG_ITEM = {
@@ -611,7 +616,7 @@ const detailView = (chains: Chains) => fields({
       source: fields({
         type: typeWord, required: names, additionalProperties: oneOf(false),
         properties: fields({ chainId: fields({ type: typeWord, enum: list(sourceChain(chains)) }), tokenSymbol: fields({ type: typeWord }) }),
-        'x-allowed-pairs': list(pairOf(chains)),
+        'x-allowed-pairs': pairsOf(chains),
       }),
     }),
   }),
@@ -676,10 +681,16 @@ function differs(raw: any, asked: QuoteChoice): boolean {
   const amount = raw.face?.amount;
   return amount !== undefined && hundredths(amount) !== hundredths(asked.face_amount);
 }
+/** Above zero and a whole number of 10^-7, the smallest unit on Stellar. */
+function payableOnStellar(amount: unknown): boolean {
+  const v = atto(amount);
+  return v !== null && v > 0n && v % 10n ** 11n === 0n;
+}
 /**
  * A payable quote loses its quote_id when it cannot be confirmed: its id,
  * source or any amount is not exact, or expires_at is missing, invalid or not
- * ahead of nowMs. An answer for another choice than `asked` shows nothing of it.
+ * ahead of nowMs. On Stellar the total is the amount to send, so it has to be payable there.
+ * An answer for another choice than `asked` shows nothing of it.
  */
 function quoteView(raw: unknown, nowMs: number, asked: QuoteChoice, chains: Chains): Record<string, any> | undefined {
   const q = quoteFields(chains)(raw);
@@ -687,7 +698,7 @@ function quoteView(raw: unknown, nowMs: number, asked: QuoteChoice, chains: Chai
   if (!q?.status) return undefined;
   if (differs(raw, asked)) return { status: 'not_orderable', reason: 'quote_mismatch', quote_id: null };
   if (q.status !== 'payable') return { ...q, quote_id: null };
-  const complete = q.quote_id && q.source?.chainId && q.source.tokenSymbol && q.supplier && amountsComplete(q);
+  const complete = q.quote_id && q.source?.chainId && q.source.tokenSymbol && q.supplier && amountsComplete(q) && (!asked.source.stellarWallet || payableOnStellar(q.total.amount));
   const expires = typeof q.expires_at === 'string' ? Date.parse(q.expires_at) : NaN;
   // gift_create_order gets the confirmed total as a number only, and an order total is in USDC: so is the quote's.
   const reason = !complete ? 'amount_not_exact' : q.total?.currency !== 'USDC' ? 'total_not_usdc' : Number.isNaN(expires) ? 'expires_at_invalid' : expires <= nowMs ? 'expired' : null;
@@ -953,10 +964,12 @@ function asConfirmed(o: any, raw: any, c: Confirmed): boolean {
 const confirmationReason = (o: any, raw: any, c: Confirmed): string | null =>
   asConfirmed(o, raw, c) ? null : o.product_id && o.total?.amount ? 'not_as_confirmed' : 'instruction_invalid';
 
-/** One-paragraph summary of an order, from orderView output only (never from a raw Router order). */
-function summarizeOrder(o: any): string {
+/** Whether a raw order is paid on Stellar: what its instruction says, else the chain the caller named. */
+const paidOnStellar = (raw: any, named?: unknown): boolean => String(raw?.next_action?.payment?.chainId ?? named) === STELLAR;
+/** One-paragraph summary of an order, from orderView output only (never from a raw Router order). stellar: see paidOnStellar. */
+function summarizeOrder(o: any, stellar: boolean): string {
   const head =
-    `Order ${s(o?.order_id)} (${s(o?.brand)} ${choiceText(o)}, face ${money(o?.face)}, total ${money(o?.total)}${feeText(o)}): ` +
+    `Order ${s(o?.order_id)} (${s(o?.brand)} ${choiceText(o)}, face ${money(o?.face)}, total ${money(o?.total)}${feeText(o, stellar)}): ` +
     `payment_status ${s(o?.payment_status)}; payout ${s(o?.payout?.status)}; supplier_settlement ${s(o?.supplier_settlement?.status)}; ` +
     `fulfillment_status ${s(o?.fulfillment_status)}.`;
   if (o?.payment_detected === true) return `${head} ${PAYMENT_SEEN}`;
@@ -1010,7 +1023,7 @@ function nextActionText(na: any): string {
     return (
       `Next: pay exactly ${p.amount} ${p.tokenSymbol} on ${chainLabel(p.chainId)} (token ${p.tokenAddress}) ` +
       `to ${p.receiverAddress}${p.memo !== undefined ? ` with ${p.memoType === 'text' ? 'the text ' : ''}memo ${p.memo}` : ''} by ${na.pay_by}, once, from the user's own wallet. ` +
-      `${p.amount} ${p.tokenSymbol} is the full amount to send (fees included; total above is only what the order settles): get the user's confirmation of this amount before they pay. ` +
+      `${p.amount} ${p.tokenSymbol} is the full amount to send (${p.chainId === STELLAR ? 'exactly the total above, no fee is added to it' : 'fees included; total above is only what the order settles'}): get the user's confirmation of this amount before they pay. ` +
       'Use only this server-returned instruction. The payment must be confirmed on the network before that time, so send it well ahead. ' +
       `If it was already sent, do NOT pay again: it can take a few minutes to show here.${p.tokenAddress === NATIVE ? ' This coin has no fixed price: if the amount is clearly more than the estimate of the quote, do not pay and ask the user.' : ''}` +
       (p.chainId === STELLAR ? ` ${STELLAR_TERMS}Copy the memo exactly, with its leading zeros.` : '')
@@ -1123,7 +1136,8 @@ function orderableRange(d: any, raw: any): Record<string, any> | null {
 const INVOICE_MAYBE = 'A supplier invoice may already be reserved for it and counts toward the limits, so ask for the same quote at most once more, after a minute; do not try other amounts or coins to get around this. The user can also buy on the Rozo website.';
 
 function summarizeQuote(q: any): string {
-  const base = `Quote for ${s(q?.product_id)} ${choiceText(q)}: face ${money(q?.face)}, total ${money(q?.total)}${feeText(q)}${q?.source_estimate ? `; estimated amount to send ${money(q.source_estimate)}` : ''}; source ${s(q?.source?.tokenSymbol)} on ${chainLabel(q?.source?.chainId)}.`;
+  const stellar = q?.source?.chainId === STELLAR;
+  const base = `Quote for ${s(q?.product_id)} ${choiceText(q)}: face ${money(q?.face)}, total ${money(q?.total)}${feeText(q, stellar)}${q?.source_estimate && !stellar ? `; estimated amount to send ${money(q.source_estimate)}` : ''}; source ${s(q?.source?.tokenSymbol)} on ${chainLabel(q?.source?.chainId)}.`;
   if (q?.status === 'not_orderable' && q.reason === 'quote_mismatch') {
     return 'The answer is not clearly a quote for what was asked, so do NOT ask the user to confirm it and do not order it. ' + INVOICE_MAYBE;
   }
@@ -1140,8 +1154,8 @@ function summarizeQuote(q: any): string {
     return (
       `${base} Payable quote_id ${s(q?.quote_id)}, expires at ${s(q?.expires_at)}. ` +
       'Show these amounts and every fee to the user and get explicit confirmation before calling gift_create_order. ' +
-      (q.source.chainId === STELLAR
-        ? `total is also the exact amount to send: an order that asks for any other amount is not shown for payment. ${STELLAR_TERMS.trimEnd()}`
+      (stellar
+        ? `The amount to send is exactly total; no fee is added to it. If the order asks for any other amount, no payment instruction is shown: do not pay then, and contact Rozo support (${SUPPORT.email}). ${STELLAR_TERMS.trimEnd()}`
         : 'total is not the amount to send: the exact source amount (with network and bridge fee) appears in next_action.payment.amount after the order is created; show it to the user before they pay.')
     );
   }
@@ -1485,7 +1499,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         const differs = payload.next_action?.type !== 'do_not_pay' ? confirmationReason(payload, res.json, confirmed) : null;
         if (differs) payload.next_action = { type: 'do_not_pay', reason: differs };
         const replay = res.status !== 201 ? `${payload.next_action?.type === 'read_order_status' ? '' : STORED_ORDER} (existing order for this quote; not a new purchase)` : '';
-        return result(summarizeOrder(payload) + replay, payload);
+        return result(summarizeOrder(payload, stellar && paidOnStellar(res.json, chainId)) + replay, payload);
       } catch {
         return fromThrown('create', keyInfo);
       }
@@ -1508,7 +1522,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       if (typeof cred !== 'string') return cred;
       const id = order_id.trim();
       if (!UUID_RE.test(id)) return fail('BAD_VALUE', 'order_id must be a UUID.');
-      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, (raw) => requestedOrder(raw, id, now(), confirmedOf({ product_id, total, chainId, tokenSymbol }), chains), summarizeOrder);
+      return read(`/v1/orders/${encodeURIComponent(id.toLowerCase())}`, cred, (raw) => requestedOrder(raw, id, now(), confirmedOf({ product_id, total, chainId, tokenSymbol }), chains), (j, raw) => summarizeOrder(j, stellar && paidOnStellar(raw, chainId)));
     },
   );
 
@@ -1523,9 +1537,9 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     async () => {
       const cred = requiredCred();
       if (typeof cred !== 'string') return cred;
-      return read('/v1/orders', cred, (raw) => ordersView(raw, now(), chains), (j) => {
+      return read('/v1/orders', cred, (raw) => ordersView(raw, now(), chains), (j, raw) => {
         const orders: any[] = j.orders;
-        return orders.length ? `${orders.length} order(s)${orders.length >= LIST_MAX ? ' (the newest); there may be older orders' : ''}. ${STORED_LIST} ${orders.map((o: any) => summarizeOrder(o)).join(' | ')}` : NO_ORDERS;
+        return orders.length ? `${orders.length} order(s)${orders.length >= LIST_MAX ? ' (the newest); there may be older orders' : ''}. ${STORED_LIST} ${orders.map((o: any, i) => summarizeOrder(o, stellar && paidOnStellar(raw.orders[i]))).join(' | ')}` : NO_ORDERS;
       });
     },
   );
