@@ -45,7 +45,7 @@ import { SUPPORT } from './support';
 import { canonicalAddress, sameAddress, solanaBytes, type AddressFamily } from './address';
 import { CREDENTIAL_RE as AC_CREDENTIAL_RE } from './agent-checkout';
 import { isBlacklisted } from './blacklist';
-import { BRIDGE_CHAINS, isBurnOrToken, tokenRef } from './bridge';
+import { BRIDGE_CHAINS, isLostDestination, tokenRef } from './bridge';
 import { sha256Hex } from './sha256';
 import { STELLAR_HUB_SHA256 } from './stellar-hub';
 import { CLIENT_LABEL } from './version';
@@ -749,14 +749,12 @@ function exact(v: unknown): string | null {
 
 /** The payment fields this server understands. Any other one may matter for the payment, so its presence blocks it. */
 const PAYMENT_KEYS = new Set(['rozoPaymentId', 'chainId', 'tokenSymbol', 'tokenAddress', 'amount', 'receiverAddress', 'memo', 'decimals']);
-/** The mint of wrapped SOL: a token contract like those of BRIDGE_CHAINS, but SOL has no address in the table. */
-const WRAPPED_SOL = 'So11111111111111111111111111111111111111112';
 /**
  * A valid address (on Solana any 32 bytes: a deposit address need not be a wallet on the curve) that is
  * not a burn address or a token contract, of this chain or another one: money sent there is lost.
  */
 const validDestination = (family: OfferedChain['family'], a: string): boolean =>
-  !isBurnOrToken(family, a) && a !== WRAPPED_SOL && (family === 'solana' ? solanaBytes(a) : canonicalAddress(family, a)) !== null;
+  !isLostDestination(family, a) && (family === 'solana' ? solanaBytes(a) : canonicalAddress(family, a)) !== null;
 /** The table row of an instruction, or null. EVM addresses without letter case; on Stellar the issuer, also written "USDC:<issuer>"; a native coin only with the Router's marker "native". */
 function tokenRow(chain: OfferedChain, p: any): OfferedToken | null {
   if (!Object.hasOwn(chain.tokens, p.tokenSymbol)) return null;

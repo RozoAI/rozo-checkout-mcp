@@ -180,6 +180,36 @@ describe('the table of routes', () => {
   });
 });
 
+describe('the wrapped SOL mint is a token contract, not a wallet', () => {
+  const MINT = 'So11111111111111111111111111111111111111112'; // public
+  const [toSolana, fromSolana] = ['stellar-solana', 'solana-stellar'].map((n) => ALL.find((r) => routeName(r) === n)!) as [BridgeRoute, BridgeRoute];
+
+  it('as the recipient on Solana it is refused without a request', async () => {
+    const plan = planOf(toSolana, { destinationAddress: MINT, sendAmount: '5.05', quoteId: 'x' });
+    for (const tool of ['bridge_quote', 'bridge_create_order']) {
+      const b = backend();
+      const out = await call(tool, plan, b.fn);
+      expect(out.p.error).toMatchObject({ code: 'BAD_DESTINATION_ADDRESS', message: expect.stringContaining('a token contract, not a wallet') });
+      expect(b.calls).toEqual([]);
+      // While the route is closed the answer is the one for a closed route.
+      expect((await call(tool, plan, b.fn, on())).p.error.code).toBe('UNSUPPORTED_ROUTE');
+      expect(b.calls).toEqual([]);
+    }
+  });
+
+  it('as the deposit address on Solana no instruction is shown, also on a replay', async () => {
+    const b = backend({ order: (o) => (o.source.receiverAddress = MINT) });
+    const args = await confirmed(b.fn, planOf(fromSolana));
+    for (let i = 0; i < 2; i++) {
+      const out = await call('bridge_create_order', args, b.fn);
+      expect(out.p.error.code).toBe('BAD_DEPOSIT_ADDRESS');
+      expectNoInstruction(out);
+      expect(out.text).not.toContain(MINT);
+    }
+    expect(b.creates()).toHaveLength(1);
+  });
+});
+
 describe('texts follow the open routes', () => {
   it('bridge_supported, the tool descriptions and the server instructions name exactly the open routes', async () => {
     const label = (r: BridgeRoute) => `${BRIDGE_CHAINS[r.from].label} USDC to ${BRIDGE_CHAINS[r.to].label} USDC`;

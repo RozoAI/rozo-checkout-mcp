@@ -81,6 +81,12 @@ export function isBurnOrToken(family: AddressFamily, address: string): boolean {
   return BURN.has(key) || TOKEN_CONTRACTS.has(key);
 }
 
+/** The mint of wrapped SOL: a token contract like those of the table, but SOL has no address there. */
+const WRAPPED_SOL = 'So11111111111111111111111111111111111111112';
+/** isBurnOrToken and the wrapped SOL mint. Use this one before money can be sent to an address. */
+export const isLostDestination = (family: AddressFamily, address: string): boolean => isBurnOrToken(family, address) || address === WRAPPED_SOL;
+const LOST_DESTINATION = 'destinationAddress is a burn address or a token contract, not a wallet. Money sent there is lost.';
+
 /** What the recipient can get, in micro USDC (Scan & Pay SCAN_MIN_MICROS, SCAN_MAX_MICROS): 0.01 to 10,000. */
 export const BRIDGE_MIN_MICROS = 10_000n;
 export const BRIDGE_MAX_MICROS = 10_000_000_000n;
@@ -265,7 +271,7 @@ function planFrom(i: PlanInput, cap: bigint, routes: Routes): Plan {
     );
   }
   if (isBurnOrToken(to.family, address)) {
-    throw new BridgeError('BAD_DESTINATION_ADDRESS', 'destinationAddress is a burn address or a token contract, not a wallet. Money sent there is lost.');
+    throw new BridgeError('BAD_DESTINATION_ADDRESS', LOST_DESTINATION);
   }
   const amount = toMicros(i.amount.trim());
   if (amount === null || amount < BRIDGE_MIN_MICROS || amount > BRIDGE_MAX_MICROS) {
@@ -279,6 +285,8 @@ function planFrom(i: PlanInput, cap: bigint, routes: Routes): Plan {
   }
   const p: Plan = { to: i.destinationChain, address, amount, from: i.sourceChain, token: i.sourceToken };
   requireRoute(p, routes);
+  // After the route, so that a closed route to Solana is answered as one, whatever the address.
+  if (isLostDestination(to.family, address)) throw new BridgeError('BAD_DESTINATION_ADDRESS', LOST_DESTINATION);
   requireWithinCap(p.amount, cap, 'The amount the recipient gets');
   return p;
 }
@@ -492,7 +500,7 @@ function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: str
     return fail('DEPOSIT_INCOMPLETE', `The order carries no complete and usable deposit instruction. Do not pay it. ${DO_NOT_REPEAT}`, base);
   }
   if (isBlacklisted(address)) return fail('BLACKLIST_HIT', 'The deposit address matches a known compromised address. Do NOT send anything.', base);
-  if (isBurnOrToken(from.family, address)) return fail('BAD_DEPOSIT_ADDRESS', `The deposit address is a burn address or a token contract. Do NOT send anything. ${DO_NOT_REPEAT}`, base);
+  if (isLostDestination(from.family, address)) return fail('BAD_DEPOSIT_ADDRESS', `The deposit address is a burn address or a token contract. Do NOT send anything. ${DO_NOT_REPEAT}`, base);
   const memo = memoOf?.memo ?? null;
   const memoType = memoOf?.type ?? null;
   const amount = fromMicros(send);
