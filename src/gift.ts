@@ -1,5 +1,5 @@
 /**
- * Gift card tools (optional MCP tools, off by default), behind two flags:
+ * Gift card tools (optional MCP tools), behind two flags; wrangler.toml says which are on:
  * - EXPOSE_GIFT_TOOLS: gift_catalog_search, gift_product_detail. Read only,
  *   and no text names the other tools;
  * - EXPOSE_GIFT_ORDER_TOOLS, only together with the first: gift_quote (each
@@ -287,19 +287,26 @@ function fail(code: string, message: string, extra: Record<string, unknown> = {}
   return result(`${code}: ${message}`, { error: { code, message }, ...extra }, true);
 }
 
+/** Where the user creates and revokes the buyer credential. */
+const CONNECT_AGENT_URL = 'https://rozo.ai/connect-agent';
+/** How to connect, for the server instructions. */
+export const GIFT_CONNECT_HELP =
+  `The gift card tools need a buyer credential, sent as the request header X-Rozo-Gift-Buyer-Token: the user creates it at ${CONNECT_AGENT_URL}, signed in with a Rozo Wallet Passkey, and sets it on the connection, so the MCP client must support custom request headers or a bearer token. ` +
+  'It is never a tool argument; never ask the user to paste it into the chat. Without it they answer with these setup steps. ';
 const credentialHelp = (scope: string): string =>
-  'This tool needs your Rozo gift buyer credential (gb_live_...). Sign in with Rozo Wallet (Passkey) on the Rozo gift page, open the "Connect an agent" panel ' +
-  'and create a credential from that signed-in session, then set it on this MCP connector as header "X-Rozo-Gift-Buyer-Token: gb_live_..." ' +
-  '(or "Authorization: Bearer gb_live_..."). It is shown once, can be revoked at any time, and must never be pasted into the chat or a tool argument. ' +
+  `This tool needs your Rozo gift buyer credential (gb_live_...). Open ${CONNECT_AGENT_URL}, sign in with Rozo Wallet (Passkey) and create one in the "Connect an agent" panel, ` +
+  'then set it on this MCP connector as header "X-Rozo-Gift-Buyer-Token: gb_live_..." (or "Authorization: Bearer gb_live_..."); the MCP client must support custom request headers or a bearer token. ' +
+  'It is shown once and must never be pasted into the chat or a tool argument. It works until its 30 days are over or it is revoked on that page; signing out of rozo.ai or signing in with another wallet does not stop it. ' +
   scope +
   'The web session token itself cannot be used here: it is signed for one single request and expires within 60 seconds.';
-export const CREDENTIAL_REQUIRED = credentialHelp('It can quote, order and read orders, but never claim: card codes are claimable only on the owner\'s Passkey page. ');
+export const CREDENTIAL_REQUIRED = credentialHelp('It can quote, order and read orders, but never claim: the buyer claims card codes on https://gift.rozo.ai with their Passkey. ');
 /** The same help while only the catalog tools are registered. */
 const CATALOG_CREDENTIAL_REQUIRED = credentialHelp('Through this connector it is used only to read the gift card catalog. ');
 export const MALFORMED =
   'The gift buyer credential configured on this MCP connection is malformed (it starts with gb_live_ followed by 43 characters). ' +
   'Only a delegation credential (gb_live_...) works here: the Rozo web session token is signed for one single request and expires within ' +
-  '60 seconds, so it cannot be configured on an MCP connection. Ask the user to create a credential in the "Connect an agent" panel on the Rozo gift page and check the connector configuration. ' +
+  '60 seconds, so it cannot be configured on an MCP connection. ' +
+  `Ask the user to create a credential at ${CONNECT_AGENT_URL} and check the connector configuration. ` +
   'Never paste it into the chat.';
 export const NOT_AVAILABLE =
   'Gift purchases are unavailable through this MCP connection. Check availability in Rozo chat at https://rozo.ai/chat?beta=wallet.';
@@ -1190,6 +1197,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
     'inventory_status is the stock when last checked (observed_at) and can change: "available", "sold_out", or "unknown" (not known: never call such an item available). ' +
     'purchase_status is not stock: "buyable" only means the product is open for sale, even while sold out or unknown; "browse_only" means not purchasable now. ' +
     'Tell the user an item can be bought only when it is "buyable" and "available".';
+  const CATALOG_ACCESS = `Uses the buyer credential set on the MCP connection as header X-Rozo-Gift-Buyer-Token (created at ${CONNECT_AGENT_URL}); without one it works only while the catalog is public.`;
   const optionalCred = (): { cred: string | null } | ToolResult => {
     if (ctx.credential.state === 'malformed') return fail('GIFT_CREDENTIAL_MALFORMED', MALFORMED);
     return { cred: ctx.credential.state === 'ok' ? ctx.credential.value : null };
@@ -1233,7 +1241,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       description:
         'Search gift cards from the catalog, for example Netflix or OpenAI/ChatGPT in the US. Availability comes only from this result; do not assume a brand is sold. Read only. ' +
         'Pass country: most products are listed only for a given country. Results come in pages (50 by default): when next_cursor is not null, repeat the same search with it as cursor, or narrow with query. ' +
-        'Works anonymously when the catalog is public; otherwise uses the buyer credential set on the MCP connection. ' +
+        `${CATALOG_ACCESS} ` +
         STATUS_HELP + (orders ? '' : ` ${BUY_ON_WEBSITE}`),
       inputSchema: CATALOG_SHAPES.gift_catalog_search,
       annotations: { title: 'Search gift cards', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -1275,7 +1283,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
       description:
         'Packages (face amounts) as last read from the supplier, the custom amount range when the product has one, and the purchase schema (accepted package_id values and payment sources) of one gift card product. ' +
         `${STATUS_HELP} Without a package or a range there is nothing to buy. ` +
-        `Use this${orders ? ', not gift_quote,' : ''} to browse and compare face amounts. Works without a credential when the catalog is public. Read only.${orders ? '' : ` ${BUY_ON_WEBSITE}`}`,
+        `Use this${orders ? ', not gift_quote,' : ''} to browse and compare face amounts. ${CATALOG_ACCESS} Read only.${orders ? '' : ` ${BUY_ON_WEBSITE}`}`,
       inputSchema: CATALOG_SHAPES.gift_product_detail,
       annotations: { title: 'Gift card packages', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },

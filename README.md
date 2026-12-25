@@ -20,6 +20,9 @@ this server does not create those orders (`supported_coins` lists them under `we
 
 This server can also bridge USDC between Base and Stellar, both directions, up to 10,000 USDC per order: see [Bridge](#bridge-beta).
 
+It can also search the Rozo gift card catalog (read only, with a buyer token): see
+[Gift cards](#gift-cards-in-chat-and-mcp).
+
 ### TRON and TON
 
 TRON and TON orders go through the MPP Router `tron-ton-alpha` routes, the keyless backend that
@@ -78,8 +81,8 @@ This server holds no private keys, signs nothing and sends nothing. It only:
 3. reads order status.
 
 The user pays from their own wallet. An order that is never funded expires and costs nothing.
-No stored state; each request is handled statelessly. The only server secret is the IP-forwarding secret below. The two x402 tools
-are the one exception to "no auth": they forward the caller's own agent key (see below) to Rozo and
+No stored state; each request is handled statelessly. The only server secret is the IP-forwarding secret below. The x402 and gift card tools
+are the exceptions to "no auth": they forward the caller's own agent key or gift buyer token (see below) to Rozo and
 nothing else.
 
 ## Untrusted tool output
@@ -176,7 +179,7 @@ compromised-address list, and at least 10 minutes must remain on the order, the 
 native coin, the price lock (`quoteExpiresAt`). Native coins are also checked against the invoice's
 `supportedSources` and the USD limits before any order is created.
 
-Upstream endpoints (identical request shapes to the CLI, all keyless):
+Upstream endpoints (identical request shapes to the CLI, all keyless; the gift card endpoints and their buyer token are in the next section):
 
 - `POST https://apiserver.mpprouter.dev/v1/services/rozo-agent-api/quote-invoice`
 - `POST https://apiserver.mpprouter.dev/v1/services/rozo-agent-api/create-invoice`
@@ -188,14 +191,34 @@ Upstream endpoints (identical request shapes to the CLI, all keyless):
 
 Buyers can check regional availability of gift cards, for example Netflix or OpenAI/ChatGPT in the US, in [Rozo chat](https://rozo.ai/chat). The order determines the supported payment assets.
 
-Six optional tools use the MPP Router gift purchase API, behind two Worker variables (`true` or `1` is on):
+The two catalog tools, `gift_catalog_search` and `gift_product_detail`, are on this server since 0.9.0. Both are read only. Buying is not available through this server yet; the user buys on the Rozo website.
+
+To use them:
+
+1. Open https://rozo.ai/connect-agent, sign in with a Rozo Wallet Passkey and create a buyer token. It is shown once.
+2. Set it in your MCP client as the request header `X-Rozo-Gift-Buyer-Token`. The client must support custom request
+   headers, or a bearer token (`Authorization: Bearer gb_live_...`); one with neither cannot use these tools.
+3. Never paste the token into a chat, including the chat with your agent.
+
+```bash
+claude mcp add --transport http rozo-checkout 'https://mcp.rozo.ai/mcp?src=claude-code' \
+  --header "X-Rozo-Gift-Buyer-Token: gb_live_..."
+```
+
+Without a token the tools answer with this setup guidance. A token works until its 30 days are over or you revoke it
+on that page. Signing out of rozo.ai does not stop it, and neither does signing in with another wallet. If both headers
+are set, `X-Rozo-Gift-Buyer-Token` is the one used. The server sends the token only to `https://apiserver.mpprouter.dev`
+and does not store or log it.
+
+In all there are six gift tools. They use the MPP Router gift purchase API, behind two Worker variables (`true` or `1` is on):
 
 - `EXPOSE_GIFT_TOOLS` registers `gift_catalog_search` and `gift_product_detail`, which only read the catalog.
 - `EXPOSE_GIFT_ORDER_TOOLS` also registers `gift_quote`, `gift_create_order`, `gift_order_status` and
   `gift_list_orders`. It has no effect unless `EXPOSE_GIFT_TOOLS` is on.
 
-Neither is set in `wrangler.toml`, so `tools/list` does not show these tools and the server instructions do not mention
-them. Turning them on is a manual, owner-approved deploy, with its own approval for the order tools.
+`wrangler.toml` sets only `EXPOSE_GIFT_TOOLS`, so `tools/list` shows the two catalog tools and not the other four, and the
+server instructions do not mention those. Changing either variable is a manual, owner-approved deploy, with its own
+approval for the order tools.
 
 | Tool | Input | What it does |
 | --- | --- | --- |
@@ -209,16 +232,7 @@ them. Turning them on is a manual, owner-approved deploy, with its own approval 
 The tool answers are the source of truth for error codes, reasons and what to do next. In particular, follow the answer
 when an outcome is unknown: do not pay, and do not start another purchase.
 
-**Buyer credential.** A revocable credential `gb_live_...`, created by the user in the "Connect an agent" panel on the
-Rozo gift page while signed in with Rozo Wallet (Passkey). Set it on the connection, never in the chat or a tool argument:
-
-```bash
-claude mcp add --transport http rozo-checkout 'https://mcp.rozo.ai/mcp?src=claude-code' \
-  --header "X-Rozo-Gift-Buyer-Token: gb_live_..."
-```
-
-`Authorization: Bearer gb_live_...` also works when that header is absent. The server sends the credential only to
-`https://apiserver.mpprouter.dev` and does not store or log it. The four order tools need it.
+The rest of this section is about the four order tools, which are not on this server yet. They need the same token.
 
 **Payment coins.** USDC and USDT on Ethereum, BNB Chain, Polygon and Arbitrum; USDC on Base; USDC, USDT and SOL on
 Solana. The product's purchase schema says which of them are open for it.
@@ -227,8 +241,8 @@ Solana. The product's purchase schema says which of them are open for it.
 
 - the order still awaits payment and its payment window has more than two minutes left;
 - product, total, chain and token are the ones passed as confirmed by the user;
-- the token contract is the one recorded here for that coin, and the address is valid on its chain and not on the
-  block list;
+- the token contract is the one recorded here for that coin (`native` for SOL), and the address is valid on its
+  chain and not on the block list;
 - a stablecoin amount is not below the order total, and not above it by more than 10% plus 10 (on a total below 10:
   10% plus the total itself). An amount in SOL is not compared with the total.
 
@@ -595,4 +609,4 @@ Open https://mcp.rozo.ai/ for setup and copyable examples. Browser GET requests
 accepting HTML also show these instructions at /mcp. Other GET requests to /mcp
 still return 405. Use POST /mcp for JSON-RPC and GET / with Accept: application/json
 for metadata. The /tools directory renders the tools/list schema without request credentials
-or optional tool flags, so it does not show the bridge tools; tools/list and GET /version do. See /llms.txt and /sitemap.xml.
+or optional tool flags, so it does not show the bridge and gift card tools; tools/list and GET /version do. See /llms.txt and /sitemap.xml.

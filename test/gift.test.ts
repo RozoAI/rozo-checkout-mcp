@@ -477,7 +477,7 @@ describe('credential handling', () => {
       const out = await call(name, args, fn, {});
       expect(out.isError).toBe(true);
       expect(out.payload.error.code).toBe('GIFT_CREDENTIAL_REQUIRED');
-      expect(out.payload.error.message).toMatch(/signed-in session/);
+      expect(out.payload.error.message).toMatch(/https:\/\/rozo\.ai\/connect-agent, sign in with Rozo Wallet \(Passkey\).*must support custom request headers/);
       expect(out.payload.error.message).toMatch(/X-Rozo-Gift-Buyer-Token: gb_live_/);
     }
     expect(calls).toHaveLength(2);
@@ -998,7 +998,7 @@ describe('current purchase API: ids, custom amounts, quota errors, descriptions'
     expect(out.payload.error.message).toMatch(/not public/);
     expect(out.payload.error.message).toMatch(/"Connect an agent" panel/);
     expect(out.payload.error.message).toMatch(/never be pasted into the chat/);
-    expect(out.payload.error.message).toMatch(/only on the owner's Passkey page/);
+    expect(out.payload.error.message).toMatch(/the buyer claims card codes on https:\/\/gift\.rozo\.ai with their Passkey/);
   });
 
   it('descriptions are product-neutral and warn against speculative quotes; so do the instructions', async () => {

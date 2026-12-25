@@ -4,7 +4,8 @@ import { BRIDGE_CHAINS } from '../src/bridge';
 import { sha256Hex } from '../src/sha256';
 
 /* The gift tools before their switches are turned on. "recorded" pins complete answers (and the upstream calls) that were
- * recorded on d21b8d9, before the checks below were tightened; the other tests are the tightened cases. All ids, amounts and
+ * recorded on d21b8d9, before the checks below were tightened (the three without a usable token again in 0.9.0, for their new
+ * setup guidance); the other tests are the tightened cases. All ids, amounts and
  * addresses are made up. */
 
 const NOW = Date.parse('2026-12-08T10:05:00.000Z');
@@ -127,10 +128,10 @@ describe('recorded on d21b8d9: answers that the tightened checks must not change
         "create, new, waiting, another total": "a21f010ee7cb05b5",
         "create, quote not payable": "e53fa22257081898",
         "create, stored": "56dd8c23d4b92d58",
-        "detail, bearer of another tool": "1ec253d0d397302e",
+        "detail, bearer of another tool": "bf1521f821b6e9f1",
         "detail, bearer token": "f29426dd0209ea82",
-        "detail, malformed bearer token": "3b6d4dcfb16e5a28",
-        "detail, no token": "1ec253d0d397302e",
+        "detail, malformed bearer token": "91a9d44a71c23054",
+        "detail, no token": "bf1521f821b6e9f1",
         "detail, not found": "59dc83063f281401",
         "detail, one id missing in the schema": "912e2d921895d434",
         "detail, packages": "f29426dd0209ea82",

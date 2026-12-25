@@ -30,11 +30,25 @@ text change the patch version. "Hidden" tools are not registered on the public s
   without an open payment source) is refused as `NOT_FOR_SALE` before a quote.
 - Gift order tools (hidden): a payable quote whose total is not in USDC is `not_orderable` (`total_not_usdc`).
 - Gift order tools (hidden): a claim link is shown only on gift.rozo.ai.
-- Gift catalog tools (hidden): an otherwise complete product with a package id twice is `PRODUCT_INCOMPLETE`, the summary names the
+- Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
+
+## [0.9.0] - 2026-12-25
+
+### Added
+
+- The two read-only gift card catalog tools are public: `gift_catalog_search` and `gift_product_detail`. They need a buyer
+  token in the request header `X-Rozo-Gift-Buyer-Token`, created at https://rozo.ai/connect-agent with a Rozo Wallet Passkey
+  sign-in; without one they answer with these setup steps. The public server has 20 tools (18 + 2). Buying is not available
+  through this server yet.
+
+### Changed
+
+- Gift card tools: the setup guidance names https://rozo.ai/connect-agent, the need for a client with custom request
+  headers or a bearer token, and how long a token works.
+- Gift catalog tools: an otherwise complete product with a package id twice is `PRODUCT_INCOMPLETE`, the summary names the
   first and last custom amount on the step when the step origin puts the minimum off it, the detail summary does not
   call a product without any amount to order buyable, a gift bearer token with a space is reported as malformed, and a
   `REQUOTE_REQUIRED` error names no order tool while only the catalog is on.
-- Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
 
 ## [0.8.0] - 2026-12-25
 
