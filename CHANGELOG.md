@@ -18,6 +18,20 @@ text change the patch version. "Hidden" tools are not registered on the public s
 - Gift order tools (hidden): clearer warnings for an order on a chain not offered here, an expired quote and a repeated create.
 - Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
 
+## [0.9.0] - 2026-12-25
+
+### Added
+
+- The two read-only gift card catalog tools are public: `gift_catalog_search` and `gift_product_detail`. They need a buyer
+  token in the request header `X-Rozo-Gift-Buyer-Token`, created at https://rozo.ai/connect-agent with a Rozo Wallet Passkey
+  sign-in; without one they answer with these setup steps. The public server has 20 tools (18 + 2). Buying is not available
+  through this server yet.
+
+### Changed
+
+- Gift card tools: the setup guidance names https://rozo.ai/connect-agent, the need for a client with custom request
+  headers, and how long a token works.
+
 ## [0.8.0] - 2026-12-25
 
 ### Added

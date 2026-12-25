@@ -20,6 +20,9 @@ this server does not create those orders (`supported_coins` lists them under `we
 
 This server can also bridge USDC between Base and Stellar, both directions, up to 10,000 USDC per order: see [Bridge](#bridge-beta).
 
+It can also search the Rozo gift card catalog (read only, with a buyer token): see
+[Gift cards](#gift-cards-in-chat-and-mcp).
+
 ### TRON and TON
 
 TRON and TON orders go through the MPP Router `tron-ton-alpha` routes, the keyless backend that
@@ -188,6 +191,18 @@ Upstream endpoints (identical request shapes to the CLI, all keyless):
 
 Buyers can check regional availability of gift cards, for example Netflix or OpenAI/ChatGPT in the US, in [Rozo chat](https://rozo.ai/chat). The order determines the supported payment assets.
 
+The two catalog tools, `gift_catalog_search` and `gift_product_detail`, are on this server since 0.9.0. Both are read only. Buying is not available through this server yet; the user buys on the Rozo website.
+
+To use them:
+
+1. Open https://rozo.ai/connect-agent, sign in with a Rozo Wallet Passkey and create a buyer token. It is shown once.
+2. Set it in your MCP client as the request header `X-Rozo-Gift-Buyer-Token`. The client must support custom request
+   headers; one that does not cannot use these tools.
+3. Never paste the token into a chat, including the chat with your agent.
+
+Without a token the tools answer with this setup guidance. A token works until it expires (30 days) or you revoke it on
+that page; signing out of rozo.ai does not stop it.
+
 Six optional tools expose the gift catalog and delegated purchases
 through the MPP Router gift purchase API, behind two Worker variables (`true` or `1` is on):
 
@@ -197,8 +212,8 @@ through the MPP Router gift purchase API, behind two Worker variables (`true` or
   `gift_list_orders`. A payable quote reserves a real supplier invoice, so quotes belong to this group. It has no
   effect unless `EXPOSE_GIFT_TOOLS` is on, and stays off until this group has passed its own review.
 
-Neither is set in `wrangler.toml`, so `tools/list` does not show these tools
-and the server instructions do not mention them. The Router API has its own switches and answers a plain
+`wrangler.toml` sets only `EXPOSE_GIFT_TOOLS`, so `tools/list` shows the two catalog tools and not the other four, and the
+server instructions do not mention those. The Router API has its own switches and answers a plain
 404 while it is dark; the tools then return `GIFT_NOT_AVAILABLE`.
 
 | Tool | Input | What it does |
@@ -285,8 +300,8 @@ and the server instructions do not mention them. The Router API has its own swit
 - No tool can claim or reveal a card code. Only documented fields are returned; as a second layer,
   card material keys (`pin`, `card_code`, `claim_code`, `redemption_code`, `ack_token`, `secret`, `delivery`) are
   removed at any depth and the same credential shapes are masked. Ids such as `steak_house_usa` are left as they are.
-- Buyer credential: a revocable delegation credential `gb_live_...`, created by the user in the
-  "Connect an agent" panel on the Rozo gift page while signed in with Rozo Wallet (Passkey). It cannot claim
+- Buyer credential: a revocable delegation credential `gb_live_...`, created by the user at
+  https://rozo.ai/connect-agent while signed in with Rozo Wallet (Passkey). It cannot claim
   cards: codes are claimable only on the owner's Passkey page. Set it on the connection, never in the chat or a tool argument:
 
   ```bash
@@ -311,8 +326,8 @@ and the server instructions do not mention them. The Router API has its own swit
   not quote again; retry with the same `quote_id` and `idempotency_key`, or check `gift_list_orders` and then
   `gift_order_status`. A quote POST that
   fails this way may have reserved an invoice, and the message says so. The server never retries a POST itself.
-- Enabling them is a manual deploy like any other (`npx wrangler deploy --var EXPOSE_GIFT_TOOLS:true`, owner
-  approved; `EXPOSE_GIFT_ORDER_TOOLS` needs its own approval); the deploy process is unchanged.
+- Changing either variable is a manual, owner approved deploy like any other; `EXPOSE_GIFT_ORDER_TOOLS` needs its own
+  approval.
 
 ### Bridge (beta)
 
@@ -668,4 +683,4 @@ Open https://mcp.rozo.ai/ for setup and copyable examples. Browser GET requests
 accepting HTML also show these instructions at /mcp. Other GET requests to /mcp
 still return 405. Use POST /mcp for JSON-RPC and GET / with Accept: application/json
 for metadata. The /tools directory renders the tools/list schema without request credentials
-or optional tool flags, so it does not show the bridge tools; tools/list and GET /version do. See /llms.txt and /sitemap.xml.
+or optional tool flags, so it does not show the bridge and gift card tools; tools/list and GET /version do. See /llms.txt and /sitemap.xml.

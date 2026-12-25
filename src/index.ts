@@ -37,8 +37,8 @@ export interface Env {
    *  agent_checkout_request_status). Unset = hidden. The backend switch is separate (mpprouter). */
   EXPOSE_AGENT_CHECKOUT_TOOLS?: string;
   /** "1" / "true" registers the two read-only gift card catalog tools (gift_catalog_search,
-   *  gift_product_detail). Unset = hidden (beta, by invitation). The Router side has its own
-   *  switches; this flag is not set in wrangler.toml. */
+   *  gift_product_detail). Unset = hidden. On in wrangler.toml since 0.9.0. The Router side has its own
+   *  switches. */
   EXPOSE_GIFT_TOOLS?: string;
   /** "1" / "true" also registers gift_quote (each payable quote reserves a supplier invoice),
    *  gift_create_order, gift_order_status and gift_list_orders. Has no effect unless

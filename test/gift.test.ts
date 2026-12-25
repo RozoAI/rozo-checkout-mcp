@@ -477,7 +477,7 @@ describe('credential handling', () => {
       const out = await call(name, args, fn, {});
       expect(out.isError).toBe(true);
       expect(out.payload.error.code).toBe('GIFT_CREDENTIAL_REQUIRED');
-      expect(out.payload.error.message).toMatch(/signed-in session/);
+      expect(out.payload.error.message).toMatch(/https:\/\/rozo\.ai\/connect-agent, sign in with Rozo Wallet \(Passkey\).*must support custom request headers/);
       expect(out.payload.error.message).toMatch(/X-Rozo-Gift-Buyer-Token: gb_live_/);
     }
     expect(calls).toHaveLength(2);
