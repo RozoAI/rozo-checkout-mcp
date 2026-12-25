@@ -173,8 +173,14 @@ Upstream endpoints (identical request shapes to the CLI, all keyless):
 Buyers can check regional availability of gift cards, for example Netflix or OpenAI/ChatGPT in the US, in [Rozo chat](https://rozo.ai/chat). The order determines the supported payment assets.
 
 Six optional tools expose the gift catalog and delegated purchases
-through the MPP Router gift purchase API. They are registered only when the Worker variable
-`EXPOSE_GIFT_TOOLS` is `true` (or `1`); it is not set in `wrangler.toml`, so `tools/list` does not show them
+through the MPP Router gift purchase API, behind two Worker variables (`true` or `1` is on):
+
+- `EXPOSE_GIFT_TOOLS` registers `gift_catalog_search`, `gift_product_detail` and `gift_quote`. Alone, a quote is for
+  reference: no text names the order tools, and the summary sends the user to the Rozo website to buy.
+- `EXPOSE_GIFT_ORDER_TOOLS` also registers `gift_create_order`, `gift_order_status` and `gift_list_orders`. It has no
+  effect unless `EXPOSE_GIFT_TOOLS` is on, and stays off until the order tools have passed their own review.
+
+Neither is set in `wrangler.toml`, so `tools/list` does not show these tools
 and the server instructions do not mention them. The Router API has its own switches and answers a plain
 404 while it is dark; the tools then return `GIFT_NOT_AVAILABLE`.
 
@@ -182,7 +188,7 @@ and the server instructions do not mention them. The Router API has its own swit
 | --- | --- | --- |
 | `gift_catalog_search` | `{ query?, country?, limit?, cursor? }` | `GET /v1/catalog`: catalog products with `purchase_status` (`buyable` or `browse_only`). Most products are listed only with `country`. Pages of `limit` (1 to 100, default 50); pass `next_cursor` as `cursor` for the next one. Anonymous when the catalog is public. |
 | `gift_product_detail` | `{ product_id }` | `GET /v1/catalog/{product_id}`: live packages, the custom amount `range` when there is one, and the purchase schema (accepted `package_id` values and payment sources). `product_id` is 1 to 128 of `a-z 0-9 _ -`. Anonymous when the catalog is public. |
-| `gift_quote` | `{ product_id, package_id or face_amount, chainId, tokenSymbol }` | `POST /v1/quotes`, exactly one of `package_id` and `face_amount`: `payable` (has a `quote_id` to order before `expires_at`) or `indicative` (estimate only, cannot be ordered). Pays nothing, but each payable quote reserves a real supplier invoice: one quote per confirmed user choice, never to browse prices. |
+| `gift_quote` | `{ product_id, package_id or face_amount, chainId, tokenSymbol }` | `POST /v1/quotes`, exactly one of `package_id` and `face_amount`: `payable` (has a `quote_id` to order before `expires_at`) or `indicative` (estimate only, cannot be ordered). Pays nothing, but each payable quote reserves a real supplier invoice: one quote per confirmed user choice, never to browse prices. This is so with `EXPOSE_GIFT_TOOLS` alone too: the Router has no quote request that reserves nothing. |
 | `gift_create_order` | `{ quote_id, idempotency_key }` | `POST /v1/orders` with `payment_method: "wallet"`, `delivery: { channel: "chat" }` and the `Idempotency-Key` header. Only after the user has seen and confirmed the payable quote. `idempotency_key` is required: one new UUID per purchase confirmation, reused unchanged on any retry. Returns the payment instruction in `next_action.payment`; the user pays it once from their own wallet. |
 | `gift_order_status` | `{ order_id }` | `GET /v1/orders/{order_id}`: the four separate stages `payment_status`, `payout`, `supplier_settlement`, `fulfillment_status`, and `next_action`. |
 | `gift_list_orders` | none | `GET /v1/orders`: this buyer's orders, newest first (at most 20). |
@@ -202,14 +208,15 @@ and the server instructions do not mention them. The Router API has its own swit
   up here; the amount to send is only `next_action.payment.amount`.
 - Payment sources offered: USDC and USDT on Ethereum, BNB Chain, Polygon and Arbitrum; USDC on Base; USDC, USDT and SOL
   on Solana. One table (`OFFERED` in `src/gift.ts`) serves both `gift_quote` and the payment gate and holds the one
-  accepted contract per token. The product's `purchase_schema` says which are open.
+  accepted contract and the decimals per token. The product's `purchase_schema` says which are open.
 - An order opened elsewhere on another chain shows `do_not_pay` (`chain_not_offered_here`) and is paid on the page where
   it was created; a token or contract that matches no row gives `token_not_recognised`.
-- The payment address must be valid on its chain (EVM with checksum, Solana 32 bytes), else `bad_destination`; an address
-  on the block list gives `blocked_destination`, an amount written with more decimals than the token gives
-  `amount_precision`, and an order without a valid id gives `order_id_missing`.
+- The payment address must be valid on its chain (EVM with checksum, Solana 32 bytes) and must not be a burn address or a
+  known token contract, else `bad_destination`; an address on the block list gives `blocked_destination`. Stated decimals
+  other than the token's give `decimals_mismatch`, an amount written with more decimals than the token has gives
+  `amount_precision` (also when the instruction states none), and an order without a valid id gives `order_id_missing`.
 - A quote whose product, package or face amount, chain or token is not the requested one is `not_orderable`
-  (`quote_mismatch`).
+  (`quote_mismatch`), and so is one that does not repeat the product id or the chosen package id.
 - A quote or order amount (face, total, fees, estimate) is shown complete or not at all. A payable quote with an
   amount that is not exact, or with a missing, invalid or past `expires_at`, becomes `status: "not_orderable"`
   without a `quote_id`.
@@ -251,7 +258,7 @@ and the server instructions do not mention them. The Router API has its own swit
   fixed texts of this server. An order POST that fails without a documented answer is `OUTCOME_UNKNOWN`: retry with the
   same `quote_id` and `idempotency_key`, or check `gift_list_orders`. The server never retries a POST itself.
 - Enabling them is a manual deploy like any other (`npx wrangler deploy --var EXPOSE_GIFT_TOOLS:true`, owner
-  approved); the deploy process is unchanged.
+  approved; the order tools need their own approval); the deploy process is unchanged.
 
 ### Bridge (beta, hidden)
 

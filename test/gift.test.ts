@@ -3,16 +3,21 @@ import { handleMcp, type Env } from '../src/index';
 import { GIFT_ORIGIN, giftCredentialFromRequest, maskCredentials, result, scrub } from '../src/gift';
 import { X402_BASE } from '../src/x402';
 import { AC_BASE } from '../src/agent-checkout';
+import { toChecksumAddress } from '../src/address';
 import { ADDRESSES } from '../src/blacklist';
 import { BRIDGE_CHAINS } from '../src/bridge';
+import { tokenDecimals } from '../src/coins';
 
 const GB = 'gb_live_' + 'Ab-' + 'c'.repeat(20) + '_' + 'D'.repeat(19); // synthetic, 43 chars after the prefix
 const GB2 = 'gb_live_' + 'Q'.repeat(20) + '_-' + 'z'.repeat(21);
 const AK = 'ak_testkey_' + '1234567890'.repeat(2); // synthetic, 28 chars after the prefix
 const AC = 'ac_test_' + 'A'.repeat(20) + '_-' + 'b'.repeat(21);
-const SOL_DEPOSIT = 'So11111111111111111111111111111111111111112'; // 32 bytes (the public wrapped SOL mint), stands in for a deposit address
-const ON: Env = { EXPOSE_GIFT_TOOLS: 'true' };
+const WRAPPED_SOL = 'So11111111111111111111111111111111111111112'; // the public wrapped SOL mint
+const SOL_DEPOSIT = '5'.repeat(43); // synthetic, 32 bytes, stands in for a deposit address
+const QUOTE_ONLY: Env = { EXPOSE_GIFT_TOOLS: 'true' };
+const ON: Env = { ...QUOTE_ONLY, EXPOSE_GIFT_ORDER_TOOLS: 'true' };
 const HDR = { 'x-rozo-gift-buyer-token': GB };
+const QUOTE_TOOLS = ['gift_catalog_search', 'gift_product_detail', 'gift_quote'];
 const GIFT_TOOLS = ['gift_catalog_search', 'gift_create_order', 'gift_list_orders', 'gift_order_status', 'gift_product_detail', 'gift_quote'];
 
 // ---- Fixtures: captured Router responses (rtr examples / OpenAPI examples) ----
@@ -151,12 +156,13 @@ const fixed = (r: Reply) => mockFetch(() => r);
 describe('flag', () => {
   it('hides the gift tools unless EXPOSE_GIFT_TOOLS is on, and makes no call when hidden', async () => {
     const { fn, calls } = router();
-    for (const env of [{}, { EXPOSE_GIFT_TOOLS: '0' }, { EXPOSE_GIFT_TOOLS: 'false' }, { EXPOSE_GIFT_TOOLS: 'yes' }] as Env[]) {
+    for (const env of [{}, { EXPOSE_GIFT_TOOLS: '0' }, { EXPOSE_GIFT_TOOLS: 'false' }, { EXPOSE_GIFT_TOOLS: 'yes' }, { EXPOSE_GIFT_ORDER_TOOLS: '1' }, { EXPOSE_GIFT_TOOLS: '0', EXPOSE_GIFT_ORDER_TOOLS: '1' }] as Env[]) {
       expect((await list(env, fn)).some((t) => String(t.name).startsWith('gift_'))).toBe(false);
     }
     for (const v of ['true', 'TRUE', '1']) {
-      const names = (await list({ EXPOSE_GIFT_TOOLS: v }, fn)).map((t) => t.name).filter((n: string) => n.startsWith('gift_')).sort();
-      expect(names).toEqual(GIFT_TOOLS);
+      const names = async (env: Env) => (await list(env, fn)).map((t) => t.name).filter((n: string) => n.startsWith('gift_')).sort();
+      expect(await names({ EXPOSE_GIFT_TOOLS: v, EXPOSE_GIFT_ORDER_TOOLS: v })).toEqual(GIFT_TOOLS);
+      for (const off of [{}, { EXPOSE_GIFT_ORDER_TOOLS: '0' }, { EXPOSE_GIFT_ORDER_TOOLS: 'yes' }]) expect(await names({ EXPOSE_GIFT_TOOLS: v, ...off })).toEqual(QUOTE_TOOLS);
     }
     const res = await handleMcp(mcpRequest('tools/call', { name: 'gift_list_orders', arguments: {} }, HDR), fn, {});
     expect(((await res.json()) as any).result.isError).toBe(true);
@@ -185,7 +191,52 @@ describe('flag', () => {
       return ((await res.json()) as any).result.instructions as string;
     };
     expect(await init({})).not.toMatch(/gift/i);
+    expect(await init({ EXPOSE_GIFT_ORDER_TOOLS: '1' })).not.toMatch(/gift/i);
     expect(await init(ON)).toMatch(/gift_create_order/);
+    expect(await init(ON)).not.toMatch(/for reference/);
+    const first = await init(QUOTE_ONLY);
+    expect(first).toMatch(/gift_quote once per confirmed choice .*show the quote for reference\. Orders are not available through this connector; to buy, the user continues on the Rozo website\./);
+    expect(first).not.toMatch(HIDDEN);
+  });
+
+  const HIDDEN = /gift_create_order|gift_order_status|gift_list_orders|next_action|idempotency/;
+
+  it('with the first flag only, no tool, quote or error text leads to an order here', async () => {
+    const b = BRANDS[0]!;
+    const Q = { product_id: b.product_id, package_id: b.pkg, chainId: '8453', tokenSymbol: 'USDC' };
+    const { fn, calls } = router();
+    const tools = (await list(QUOTE_ONLY, fn)).filter((t) => String(t.name).startsWith('gift_'));
+    expect(JSON.stringify(tools)).not.toMatch(HIDDEN);
+    const q = tools.find((t) => t.name === 'gift_quote').description;
+    expect(q).toMatch(/for reference: orders are not available through this connector; to buy, the user can continue on the Rozo website/);
+    expect(q).toMatch(/reserves a real supplier invoice/); // also without the order tools
+    expect(q).not.toMatch(/can be ordered before/);
+
+    const quoted = await call('gift_quote', Q, fn, HDR, QUOTE_ONLY);
+    expect(quoted.payload).toEqual(shown(quote(b)));
+    expect(quoted.summary).toContain(`total ${b.total} USDC`);
+    expect(quoted.summary).toMatch(/This quote is for reference: orders are not available through this connector\. To buy, the user can continue on the Rozo website/);
+    expect(quoted.summary).not.toMatch(/quote_id|explicit confirmation/);
+    expect(quoted.raw).not.toMatch(HIDDEN);
+    expect((await call('gift_quote', Q, fn)).summary).toMatch(/explicit confirmation before calling gift_create_order/);
+
+    // Every other quote answer and every error code.
+    const replies: Reply[] = [
+      { status: 200, json: quote(b, 'indicative') }, { status: 200, json: { ...quote(b), expires_at: '2026-12-08T10:00:00.000Z' } }, { status: 200, json: { ...quote(b), supplier: undefined } }, { status: 200, json: {} },
+      ...['UNAUTHENTICATED', 'NOT_FOUND', 'INPUT_REQUIRED', 'UNSUPPORTED_SOURCE', 'QUOTE_ALREADY_ORDERED', 'REQUOTE_REQUIRED', 'ORDER_LIMIT_REACHED', 'DELEGATION_QUOTA_REACHED', 'RATE_LIMITED', 'PURCHASE_PAUSED'].map((error) => ({ status: 409, json: { error } })),
+      { status: 500, text: 'x' }, { status: 404, text: 'x' }, 'throw',
+    ];
+    for (const r of replies) expect((await call('gift_quote', Q, fixed(r).fn, HDR, QUOTE_ONLY)).raw, JSON.stringify(r)).not.toMatch(HIDDEN);
+    for (const [name, args] of [['gift_catalog_search', {}], ['gift_product_detail', { product_id: b.product_id }]] as const) {
+      expect((await call(name, args, fn, HDR, QUOTE_ONLY)).raw).not.toMatch(HIDDEN);
+    }
+
+    const before = calls.length;
+    for (const [name, args] of [['gift_create_order', { quote_id: b.quoteId, idempotency_key: 'key-00000001' }], ['gift_order_status', { order_id: b.orderId }], ['gift_list_orders', {}]] as const) {
+      const res = await handleMcp(mcpRequest('tools/call', { name, arguments: args }, HDR), fn, QUOTE_ONLY);
+      expect(((await res.json()) as any).result.isError).toBe(true);
+    }
+    expect(calls).toHaveLength(before);
   });
 });
 
@@ -375,7 +426,7 @@ describe('credential handling', () => {
   });
 
   it('ak_ and ac_ bearers still reach their own tools; a gb_ bearer reaches neither', async () => {
-    const env: Env = { EXPOSE_X402_TOOLS: '1', EXPOSE_AGENT_CHECKOUT_TOOLS: '1', EXPOSE_GIFT_TOOLS: 'true' };
+    const env: Env = { EXPOSE_X402_TOOLS: '1', EXPOSE_AGENT_CHECKOUT_TOOLS: '1', ...ON };
     const accepts = [{ scheme: 'exact', network: 'eip155:8453', amount: '10000', asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', payTo: '0x' + '1'.repeat(40) }];
     const sign = { name: 'x402_sign', arguments: { accepts, budget: '1', idempotencyKey: '0f8fad5b-d9cb-469f-a165-70867728950e' } };
 
@@ -907,13 +958,14 @@ describe('summaries never lead to a wrong payment', () => {
   });
 
   const ZERO = `0x${'0'.repeat(40)}`;
-  /** The whole table, written out: chain, token, accepted token address. */
+  /** The whole table, written out: chain, token, accepted token address. Decimals: see DECIMALS. */
   const TABLE: [string, string, string][] = [
     ['1', 'USDC', '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'], ['1', 'USDT', '0xdAC17F958D2ee523a2206206994597C13D831ec7'],
     ['56', 'USDC', BRIDGE_CHAINS.bnb.usdc], ['56', 'USDT', BRIDGE_CHAINS.bnb.usdt], ['137', 'USDC', BRIDGE_CHAINS.polygon.usdc], ['137', 'USDT', BRIDGE_CHAINS.polygon.usdt],
     ['900', 'USDC', BRIDGE_CHAINS.solana.usdc], ['900', 'USDT', BRIDGE_CHAINS.solana.usdt], ['900', 'SOL', 'native'],
     ['8453', 'USDC', '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'], ['42161', 'USDC', BRIDGE_CHAINS.arbitrum.usdc], ['42161', 'USDT', BRIDGE_CHAINS.arbitrum.usdt],
   ];
+  const DECIMALS = (chainId: string, token: string) => (chainId === '56' ? 18 : token === 'SOL' ? 9 : 6);
   const TRON_USDT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'; // the public USDT contract
   const rowOrder = ([chainId, tokenSymbol, tokenAddress]: readonly [string, string, string], extra: Record<string, unknown> = {}) =>
     payOrder({ chainId, tokenSymbol, tokenAddress, ...(chainId === '900' ? { receiverAddress: SOL_DEPOSIT } : {}), ...extra });
@@ -975,12 +1027,13 @@ describe('summaries never lead to a wrong payment', () => {
 
   it('a destination that is not valid on its chain is not shown', async () => {
     const EVM = `0x${'cd'.repeat(20)}`;
-    const CHECKSUMMED = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
+    const CHECKSUMMED = toChecksumAddress(EVM);
+    const c = CHECKSUMMED[2]!, otherCase = c === 'c' ? 'C' : 'c';
     const usdc = TABLE.find((r) => r[0] === '8453')!, sol = TABLE.find((r) => r[1] === 'SOL')!;
     for (const good of [EVM, CHECKSUMMED]) expect((await status(rowOrder(usdc, { receiverAddress: good }))).summary).toContain(` to ${good} by `);
     for (const [row, values] of [
-      [usdc, [SOL_DEPOSIT, TRON_USDT, EVM.slice(0, -1), `${EVM}0`, EVM.slice(2), `0x${'zz'.repeat(20)}`, CHECKSUMMED.replace('fCD6', 'FCD6'), ZERO, INVOICE, 'x'.repeat(129)]],
-      [sol, [EVM, TRON_USDT, SOL_DEPOSIT.slice(0, -2), `${SOL_DEPOSIT}11`, SOL_DEPOSIT.replace('S', '0'), '1'.repeat(32)]],
+      [usdc, [SOL_DEPOSIT, TRON_USDT, EVM.slice(0, -1), `${EVM}0`, EVM.slice(2), `0x${'zz'.repeat(20)}`, `0x${otherCase}${CHECKSUMMED.slice(3)}`, ZERO, `0x${'0'.repeat(36)}dEaD`, INVOICE, 'x'.repeat(129)]],
+      [sol, [EVM, TRON_USDT, SOL_DEPOSIT.slice(0, -2), `${SOL_DEPOSIT}11`, SOL_DEPOSIT.replace('5', '0'), '1'.repeat(32)]],
     ] as const) {
       for (const v of values) {
         const order = rowOrder(row, { receiverAddress: v });
@@ -988,6 +1041,21 @@ describe('summaries never lead to a wrong payment', () => {
         expect((await status(order)).raw).not.toContain(v);
       }
     }
+  });
+
+  it('a token contract is never a destination, of its own chain or another one', async () => {
+    const all: { usdc: string; usdt?: string }[] = Object.values(BRIDGE_CHAINS);
+    const contracts = [...all.flatMap((c) => [c.usdc, c.usdt ?? '']), WRAPPED_SOL].filter(Boolean);
+    expect(contracts.length).toBeGreaterThan(TABLE.length);
+    for (const row of TABLE) {
+      const values = contracts.flatMap((c) => (c.startsWith('0x') ? [c, `0x${c.slice(2).toUpperCase()}`] : [c]));
+      const orders = values.map((receiverAddress) => rowOrder(row, { receiverAddress }));
+      const out = await call('gift_list_orders', {}, fixed({ status: 200, json: { orders } }).fn);
+      expect(out.payload.orders).toHaveLength(values.length);
+      for (const o of out.payload.orders) expect(o.next_action).toEqual({ type: 'do_not_pay', reason: 'bad_destination' });
+      expect(out.raw).not.toMatch(/pay exactly|receiverAddress/);
+    }
+    await refuse(payOrder({ receiverAddress: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913' }), 'bad_destination', /token contract or burn address.*Do NOT send anything/);
   });
 
   it('a destination on the block list is not shown', async () => {
@@ -1015,12 +1083,22 @@ describe('summaries never lead to a wrong payment', () => {
     }
   });
 
-  it('an amount written with more decimals than the token has is not shown', async () => {
-    for (const [amount, decimals] of [['30.8612345', 6], ['0.0000001', 6], ['1.5', 0], ['30.8600000', 6], ['30.0', 0]] as const) {
-      await refuse(payOrder({ amount, decimals }), 'amount_precision', /more decimals than the token/);
-    }
-    for (const [amount, decimals] of [['30.861234', 6], ['30.860000', 6], ['30', 0], ['0.012345678901234567', 18]] as const) {
-      expect((await status(payOrder({ amount, decimals }))).summary).toContain(`pay exactly ${amount} USDC`);
+  it('the decimals of the table decide, whether the instruction states them or not', async () => {
+    for (const row of TABLE) {
+      const d = DECIMALS(row[0], row[1]);
+      expect(tokenDecimals(row[0], row[1]), row.join(' ')).toBe(d);
+      const exactly = `1.${'1'.repeat(d)}`;
+      for (const stated of [{}, { decimals: d }]) {
+        expect((await status(rowOrder(row, { ...stated, amount: exactly }))).summary).toContain(`pay exactly ${exactly} ${row[1]}`);
+        for (const more of ['1', '0']) {
+          // 18 decimals is also the most an amount may have at all.
+          const [reason, text] = d === 18 ? ['instruction_invalid', /incomplete/] as const : ['amount_precision', /more decimals than the token/] as const;
+          await refuse(rowOrder(row, { ...stated, amount: exactly + more }), reason, text);
+        }
+      }
+      for (const decimals of [0, d - 1, d + 1, d === 6 ? 18 : 6]) {
+        for (const amount of ['30', '30.86']) await refuse(rowOrder(row, { amount, decimals }), 'decimals_mismatch', /other decimals than this token has/);
+      }
     }
   });
 
@@ -1031,18 +1109,18 @@ describe('summaries never lead to a wrong payment', () => {
     const face = (amount: unknown) => ({ face: { amount, currency: 'USD' } });
     const pkg = { package_id: b.pkg }, custom = { face_amount: '30' }, asCustom = { package_id: null, amount_type: 'custom' };
     for (const [choice, extra] of [
-      [pkg, { product_id: 'steam-usa' }], [pkg, { product_id: null }], [pkg, { package_id: b.packages[1] }], [pkg, { package_id: null }], [pkg, { amount_type: 'custom' }],
+      [pkg, { product_id: 'steam-usa' }], [pkg, { product_id: null }], [pkg, { product_id: undefined }], [pkg, { package_id: undefined }], [pkg, { status: 'indicative', package_id: undefined }], [custom, { ...asCustom, product_id: undefined }], [pkg, { package_id: b.packages[1] }], [pkg, { package_id: null }], [pkg, { amount_type: 'custom' }],
       [pkg, { source: { chainId: '1', tokenSymbol: 'USDC' } }], [pkg, { source: { chainId: '8453', tokenSymbol: 'ETH' } }], [pkg, { status: 'indicative', product_id: 'steam-usa' }],
       [custom, { ...asCustom, ...face('31') }], [custom, { ...asCustom, ...face('30.01') }], [custom, { ...asCustom, ...face(30) }], [custom, { package_id: b.packages[1], ...face('60') }],
     ] as const) {
       const out = await ask(choice, extra);
       expect(out.payload, JSON.stringify(extra)).toEqual({ status: 'not_orderable', reason: 'quote_mismatch', quote_id: null });
-      expect(out.summary).toMatch(/something other than what was asked.*do not order it/);
+      expect(out.summary).toMatch(/not clearly a quote for what was asked.*do not order it/);
       expect(out.raw).not.toMatch(/steam|explicit confirmation/);
     }
-    // The same choice, written differently or without the echoed fields.
+    // The same choice, written differently.
     for (const [choice, extra] of [
-      [pkg, {}], [pkg, { product_id: undefined, package_id: undefined }], [{ ...pkg, tokenSymbol: 'usdc' }, {}],
+      [pkg, {}], [{ ...pkg, tokenSymbol: 'usdc' }, {}],
       [custom, asCustom], [{ face_amount: '30.00' }, { ...asCustom, ...face('30') }], [custom, { ...asCustom, ...face('30.0') }], [custom, {}],
     ] as const) {
       expect((await ask(choice, extra)).payload, JSON.stringify([choice, extra])).toMatchObject({ status: 'payable', quote_id: b.quoteId });
@@ -1205,7 +1283,7 @@ describe('summaries never lead to a wrong payment', () => {
   });
 
   it('shows the memo "0" and a long decimal amount verbatim', async () => {
-    const out = await status(payOrder({ memo: '0', amount: '0.012345678901234567' }));
+    const out = await status(payOrder({ chainId: '56', tokenAddress: BRIDGE_CHAINS.bnb.usdc, memo: '0', amount: '0.012345678901234567' }));
     expect(out.summary).toContain('pay exactly 0.012345678901234567 USDC');
     expect(out.summary).toContain(' with memo 0 by ');
     expect(out.payload.next_action.payment).toMatchObject({ memo: '0', amount: '0.012345678901234567' });

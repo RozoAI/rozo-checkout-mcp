@@ -1,7 +1,9 @@
 /**
- * Gift card purchase tools (optional MCP tools, off by default):
- * gift_catalog_search, gift_product_detail, gift_quote, gift_create_order,
- * gift_order_status, gift_list_orders.
+ * Gift card tools (optional MCP tools, off by default), behind two flags:
+ * - EXPOSE_GIFT_TOOLS: gift_catalog_search, gift_product_detail, gift_quote.
+ *   The quote is then for reference, and no text names the order tools;
+ * - EXPOSE_GIFT_ORDER_TOOLS, only together with the first: gift_create_order,
+ *   gift_order_status, gift_list_orders.
  *
  * Contract (rozo-mpprouter gift purchase API v1, https://apiserver.mpprouter.dev):
  *
@@ -38,7 +40,7 @@ import { SUPPORT } from './support';
 import { canonicalAddress, solanaBytes } from './address';
 import { CREDENTIAL_RE as AC_CREDENTIAL_RE } from './agent-checkout';
 import { isBlacklisted } from './blacklist';
-import { BRIDGE_CHAINS } from './bridge';
+import { BRIDGE_CHAINS, isBurnOrToken } from './bridge';
 import { CLIENT_LABEL } from './version';
 
 export const GIFT_ORIGIN = 'https://apiserver.mpprouter.dev';
@@ -58,29 +60,33 @@ const FACE_RE = /^(?:0|[1-9]\d{0,8})(?:\.\d{1,2})?$/;
 const CURSOR_HELP = 'cursor must be the next_cursor of the previous page, unchanged. Leave it out for the first page.';
 /** The Router's query characters. */
 const QUERY_RE = /^[\p{L}\p{N} ._'&-]*$/u;
-interface OfferedChain { name: string; family: 'evm' | 'solana'; tokens: Readonly<Record<string, string>> }
+interface OfferedToken { address: string; decimals: number }
+interface OfferedChain { name: string; family: 'evm' | 'solana'; tokens: Readonly<Record<string, OfferedToken>> }
 /** The marker of a coin without a contract. */
 const NATIVE = 'native';
-const stables = (c: { usdc: string; usdt?: string }): Record<string, string> => ({ USDC: c.usdc, ...(c.usdt ? { USDT: c.usdt } : {}) });
+const stables = (c: { usdc: string; usdt?: string }, decimals: number): Record<string, OfferedToken> => ({
+  USDC: { address: c.usdc, decimals }, ...(c.usdt ? { USDT: { address: c.usdt, decimals } } : {}),
+});
 /**
- * Everything a gift can be paid with here: per chain, each token and its one
- * accepted address. The one table for both directions: gift_quote accepts only
+ * Everything a gift can be paid with here: per chain, each token with its one
+ * accepted address and its decimals. The one table for both directions: gift_quote accepts only
  * these pairs, and an instruction that matches no row is not shown. The
  * product's purchase_schema says which are open. Never listed whole in a
  * schema or message.
  *
  * Contracts: BRIDGE_CHAINS (bridge.ts), the canonical table of this repo. SOL:
  * the Router's gift orders name it "native" (purchase-api.ts solanaDecimals).
+ * Decimals: the token decimals of coins.ts (USDC and USDT have 18 on BNB Chain).
  * Left out, because no accepted address is known here: ETH, BNB and POL (the
  * Router sends the zero address for them), TRON, Arc and Celo.
  */
 const OFFERED: ReadonlyMap<string, OfferedChain> = new Map<string, OfferedChain>([
-  ['1', { name: 'Ethereum', family: 'evm', tokens: stables(BRIDGE_CHAINS.ethereum) }],
-  ['56', { name: 'BNB Chain', family: 'evm', tokens: stables(BRIDGE_CHAINS.bnb) }],
-  ['137', { name: 'Polygon', family: 'evm', tokens: stables(BRIDGE_CHAINS.polygon) }],
-  ['8453', { name: 'Base', family: 'evm', tokens: stables(BRIDGE_CHAINS.base) }],
-  ['42161', { name: 'Arbitrum', family: 'evm', tokens: stables(BRIDGE_CHAINS.arbitrum) }],
-  ['900', { name: 'Solana', family: 'solana', tokens: { ...stables(BRIDGE_CHAINS.solana), SOL: NATIVE } }],
+  ['1', { name: 'Ethereum', family: 'evm', tokens: stables(BRIDGE_CHAINS.ethereum, 6) }],
+  ['56', { name: 'BNB Chain', family: 'evm', tokens: stables(BRIDGE_CHAINS.bnb, 18) }],
+  ['137', { name: 'Polygon', family: 'evm', tokens: stables(BRIDGE_CHAINS.polygon, 6) }],
+  ['8453', { name: 'Base', family: 'evm', tokens: stables(BRIDGE_CHAINS.base, 6) }],
+  ['42161', { name: 'Arbitrum', family: 'evm', tokens: stables(BRIDGE_CHAINS.arbitrum, 6) }],
+  ['900', { name: 'Solana', family: 'solana', tokens: { ...stables(BRIDGE_CHAINS.solana, 6), SOL: { address: NATIVE, decimals: 9 } } }],
 ]);
 const offersToken = (chainId: unknown, token: unknown): boolean =>
   typeof chainId === 'string' && typeof token === 'string' && Object.hasOwn(OFFERED.get(chainId)?.tokens ?? {}, token);
@@ -275,7 +281,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   UNSUPPORTED_SOURCE: 'This payment source (chainId and tokenSymbol) is not supported for this product; see allowed.',
   IDEMPOTENCY_CONFLICT:
     'This idempotency_key was already used with a different order body. If the user confirmed a different quote, that is a new confirmation and needs its own new key.',
-  QUOTE_ALREADY_ORDERED: 'This quote already has an order. Check gift_list_orders instead of ordering again.',
+  QUOTE_ALREADY_ORDERED: 'This quote already has an order. Check the existing orders instead of ordering again.',
   REQUOTE_REQUIRED: 'This quote can no longer be ordered (see reason). Get a new quote with gift_quote and ask the user to confirm it again.',
   ORDER_LIMIT_REACHED: 'The order limit for this buyer has been reached.',
   DELEGATION_QUOTA_REACHED: 'Gift card purchases through connected assistants have reached today\'s limit, which resets at 00:00 UTC. The user can also buy on the Rozo website.',
@@ -511,12 +517,15 @@ const quoteFields = fields({
   face: amountOf, supplier: amountOf, service_fee: amountOf, network_fee: amountOf, total: amountOf, source: sourceOf, source_estimate: amountOf, expires_at: orNull(time),
 });
 interface QuoteChoice { product_id: string; package_id?: string; face_amount?: string; source: { chainId: string; tokenSymbol: string } }
-/** Whether a quote answers another request. Raw values, so an unreadable one counts; a field the answer lacks is not compared. */
+/**
+ * Whether a quote is not clearly the answer to this request. Raw values, so an unreadable one counts. product_id,
+ * and package_id for a package, must be there; without a source or face the quote is refused as incomplete later.
+ */
 function differs(raw: any, asked: QuoteChoice): boolean {
   const other = (v: unknown, want: string) => v !== undefined && v !== want;
-  if (other(raw.product_id, asked.product_id) || other(raw.source?.chainId, asked.source.chainId)) return true;
+  if (raw.product_id !== asked.product_id || other(raw.source?.chainId, asked.source.chainId)) return true;
   if (raw.source?.tokenSymbol !== undefined && String(raw.source.tokenSymbol).toUpperCase() !== asked.source.tokenSymbol.toUpperCase()) return true;
-  if (asked.package_id !== undefined) return other(raw.package_id, asked.package_id) || raw.amount_type === 'custom';
+  if (asked.package_id !== undefined) return raw.package_id !== asked.package_id || raw.amount_type === 'custom';
   // A custom amount equal to a package may come back as that package, so the value decides.
   const amount = raw.face?.amount;
   return amount !== undefined && hundredths(amount) !== hundredths(asked.face_amount);
@@ -571,16 +580,23 @@ function exact(v: unknown): string | null {
 
 /** The payment fields this server understands. Any other one may matter for the payment, so its presence blocks it. */
 const PAYMENT_KEYS = new Set(['rozoPaymentId', 'chainId', 'tokenSymbol', 'tokenAddress', 'amount', 'receiverAddress', 'memo', 'decimals']);
-const ZERO_ADDRESS = /^(?:0x0{40}|1{32})$/;
-/** Any 32 bytes on Solana: a deposit address need not be a wallet on the curve. */
+/** The mint of wrapped SOL: a token contract like those of BRIDGE_CHAINS, but SOL has no address in the table. */
+const WRAPPED_SOL = 'So11111111111111111111111111111111111111112';
+/**
+ * A valid address (on Solana any 32 bytes: a deposit address need not be a wallet on the curve) that is
+ * not a burn address or a token contract, of this chain or another one: money sent there is lost.
+ */
 const validDestination = (family: OfferedChain['family'], a: string): boolean =>
-  !ZERO_ADDRESS.test(a) && (family === 'evm' ? canonicalAddress('evm', a) !== null : solanaBytes(a) !== null);
-/** The token address of the table row: EVM without letter case; a native coin may also come without an address. */
-function matchesToken(chain: OfferedChain, p: any): boolean {
-  if (!Object.hasOwn(chain.tokens, p.tokenSymbol)) return false;
-  const want = chain.tokens[p.tokenSymbol]!;
-  if (want === NATIVE) return p.tokenAddress === NATIVE || p.tokenAddress === '';
-  return chain.family === 'evm' ? p.tokenAddress.toLowerCase() === want.toLowerCase() : p.tokenAddress === want;
+  !isBurnOrToken(family, a) && a !== WRAPPED_SOL && (family === 'evm' ? canonicalAddress('evm', a) !== null : solanaBytes(a) !== null);
+/** The table row of an instruction, or null. EVM addresses without letter case; a native coin may also come without an address. */
+function tokenRow(chain: OfferedChain, p: any): OfferedToken | null {
+  if (!Object.hasOwn(chain.tokens, p.tokenSymbol)) return null;
+  const row = chain.tokens[p.tokenSymbol]!;
+  const same =
+    row.address === NATIVE ? p.tokenAddress === NATIVE || p.tokenAddress === ''
+    : chain.family === 'evm' ? p.tokenAddress.toLowerCase() === row.address.toLowerCase()
+    : p.tokenAddress === row.address;
+  return same ? row : null;
 }
 
 /** The validated payment instruction, or why it is not shown: some part is missing, unknown, not exact or not payable. */
@@ -602,9 +618,12 @@ function paymentOf(na: any): { payment: Record<string, unknown> } | { reason: st
   if (Object.hasOwn(p, 'decimals') && count(p.decimals) === undefined) return invalid;
   if (isBlacklisted(p.receiverAddress)) return { reason: 'blocked_destination' };
   if (!validDestination(chain.family, p.receiverAddress)) return { reason: 'bad_destination' };
-  if (!matchesToken(chain, p)) return { reason: 'token_not_recognised' };
+  const row = tokenRow(chain, p);
+  if (!row) return { reason: 'token_not_recognised' };
+  // The Router sends decimals only for some tokens; the row's value is the one that counts.
+  if (Object.hasOwn(p, 'decimals') && p.decimals !== row.decimals) return { reason: 'decimals_mismatch' };
   // More decimals than the token has, trailing zeros included: not an amount of this token.
-  if (p.decimals !== undefined && (p.amount.split('.')[1] ?? '').length > p.decimals) return { reason: 'amount_precision' };
+  if ((p.amount.split('.')[1] ?? '').length > row.decimals) return { reason: 'amount_precision' };
   return { payment: { ...p } };
 }
 
@@ -700,8 +719,9 @@ const DO_NOT_PAY: Record<string, string> = {
     'Next: do NOT pay from here. This order is paid on a network this connector does not offer. The user can pay it on the page where they created the order; check gift_order_status afterwards.',
   order_id_missing: 'Next: do NOT pay. This order came without a valid order id, so a payment could not be followed. Check gift_list_orders again later, or contact Rozo support.',
   token_not_recognised: `Next: do NOT pay. The token of this instruction is not one this connector recognises on that network. The user can check the order on the page where they created it, or contact Rozo support (${SUPPORT.email}) with the order_id.`,
-  bad_destination: `Next: do NOT pay. The payment address is not a valid address on its network. Contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  bad_destination: `Next: do NOT pay. The payment address is not a valid address on its network, or it is a token contract or burn address, where the money would be lost. Do NOT send anything; contact Rozo support (${SUPPORT.email}) with the order_id.`,
   blocked_destination: `Next: do NOT pay. The payment address matches a known compromised address. Do NOT send anything; contact Rozo support (${SUPPORT.email}) with the order_id.`,
+  decimals_mismatch: `Next: do NOT pay. The instruction states other decimals than this token has, so its amount cannot be trusted. Contact Rozo support (${SUPPORT.email}) with the order_id.`,
   amount_precision: `Next: do NOT pay. The amount has more decimals than the token, so a wallet could not send it exactly. Contact Rozo support (${SUPPORT.email}) with the order_id.`,
   memo_missing:
     `Next: do NOT pay. Payments on this network can need a memo or comment, and the instruction came without one, so a payment might not be credited. The user can check this order on the Rozo gift page, or contact Rozo support (${SUPPORT.email}) with the order_id.`,
@@ -767,16 +787,23 @@ function rangeText(r: any): string {
   return `from ${s(r?.min)} to ${s(r?.max)} ${s(r?.currency)} in steps of ${s(r?.step)}`;
 }
 
-function summarizeQuote(q: any): string {
+/** orders: whether the order tools are registered. Without them a quote is for reference and names none of them. */
+function summarizeQuote(q: any, orders: boolean): string {
   const base = `Quote for ${s(q?.product_id)} ${choiceText(q)}: face ${money(q?.face)}, total ${money(q?.total)}${feeText(q)}${q?.source_estimate ? `; estimated amount to send ${money(q.source_estimate)}` : ''}; source ${s(q?.source?.tokenSymbol)} on ${chainLabel(q?.source?.chainId)}.`;
   if (q?.status === 'not_orderable' && q.reason === 'quote_mismatch') {
-    return 'The answer is a quote for something other than what was asked, so do NOT ask the user to confirm it and do not order it. Try gift_quote again later, or the user can buy on the Rozo website.';
+    return 'The answer is not clearly a quote for what was asked, so do NOT ask the user to confirm it and do not order it. Try gift_quote again later, or the user can buy on the Rozo website.';
   }
   if (q?.status === 'not_orderable' && q.reason === 'expired') {
     return `Quote for ${s(q.product_id)}: it has already expired, so do NOT ask the user to confirm it and do not order it. Request one new quote with gift_quote only if the user still wants to buy.`;
   }
   if (q?.status === 'not_orderable') {
     return `Quote for ${s(q.product_id)}: it cannot be shown exactly here, so do NOT ask the user to confirm it and do not order it. Try gift_quote again later, or the user can buy on the Rozo website.`;
+  }
+  if (q?.status === 'payable' && !orders) {
+    return (
+      `${base} Valid until ${s(q?.expires_at)}. This quote is for reference: orders are not available through this connector. To buy, the user can continue on the Rozo website, which shows the exact amount to send. ` +
+      'total is not the amount to send: network and bridge fees of the paying side are added to it.'
+    );
   }
   if (q?.status === 'payable') {
     return (
@@ -796,10 +823,13 @@ export interface GiftContext {
   fetchFn: FetchLike;
   credential: GiftCredential;
   now?: () => number;
+  /** Also register the three order tools (EXPOSE_GIFT_ORDER_TOOLS). */
+  orders?: boolean;
 }
 
 export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
   const now = ctx.now ?? (() => Date.now());
+  const orders = ctx.orders === true;
   const optionalCred = (): { cred: string | null } | ToolResult => {
     if (ctx.credential.state === 'malformed') return fail('GIFT_CREDENTIAL_MALFORMED', MALFORMED);
     return { cred: ctx.credential.state === 'ok' ? ctx.credential.value : null };
@@ -846,7 +876,7 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'Search gift cards from the catalog, for example Netflix or OpenAI/ChatGPT in the US. Availability comes only from this result; do not assume a brand is sold. Read only. ' +
         'Pass country: most products are listed only for a given country. Results come in pages (50 by default): when next_cursor is not null, repeat the same search with it as cursor, or narrow with query. ' +
         'Works anonymously when the catalog is public; otherwise uses the buyer credential set on the MCP connection. ' +
-        'purchase_status "buyable" means it can be quoted and ordered; "browse_only" means not purchasable now.',
+        'purchase_status "buyable" means it can be quoted; "browse_only" means not purchasable now.',
       inputSchema: {
         query: arg(64).optional().describe('Brand or product words, for example "netflix" or "openai".'),
         country: arg(2).optional().describe('ISO 3166-1 alpha-2 country, for example "US".'),
@@ -921,7 +951,9 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         'Price one package, or one custom face_amount, for one payment source (chainId and tokenSymbol, see the product purchase_schema). Needs the buyer credential on the MCP connection. ' +
         'Each payable quote reserves a real supplier invoice and counts toward daily limits: request exactly one quote, only after the user has chosen the product, amount and payment source. ' +
         'Never quote speculatively or to compare prices; browse with gift_product_detail. ' +
-        'status "payable" returns a quote_id that can be ordered before expires_at, after the user confirms the amounts. ' +
+        (orders
+          ? 'status "payable" returns a quote_id that can be ordered before expires_at, after the user confirms the amounts. '
+          : 'The quote is for reference: orders are not available through this connector; to buy, the user can continue on the Rozo website. ') +
         'status "indicative" is a price estimate only and cannot be ordered. Nothing is paid by this call.',
       inputSchema: {
         product_id: arg(128).describe('For example "netflix-usa".'),
@@ -957,9 +989,11 @@ export function registerGiftTools(server: McpServer, ctx: GiftContext): void {
         if (refused) return refused;
       }
       const body: QuoteChoice = { product_id: id, ...(face !== undefined ? { face_amount: face } : { package_id: pkg }), source: { chainId: String(chainId), tokenSymbol: token } };
-      return read('/v1/quotes', cred, (raw) => quoteView(raw, now(), body), summarizeQuote, 'POST', body);
+      return read('/v1/quotes', cred, (raw) => quoteView(raw, now(), body), (q) => summarizeQuote(q, orders), 'POST', body);
     },
   );
+
+  if (!orders) return;
 
   tool(
     'gift_create_order',

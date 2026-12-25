@@ -35,9 +35,13 @@ export interface Env {
   /** "1" / "true" registers the two Agent Checkout tools (agent_checkout_request_payment,
    *  agent_checkout_request_status). Unset = hidden. The backend switch is separate (mpprouter). */
   EXPOSE_AGENT_CHECKOUT_TOOLS?: string;
-  /** "1" / "true" registers the six gift card purchase tools (gift_*). Unset = hidden (beta, by
-   *  invitation). The Router side has its own switches; this flag is not set in wrangler.toml. */
+  /** "1" / "true" registers the gift card catalog and quote tools (gift_catalog_search,
+   *  gift_product_detail, gift_quote). Unset = hidden (beta, by invitation). The Router side has its
+   *  own switches; this flag is not set in wrangler.toml. */
   EXPOSE_GIFT_TOOLS?: string;
+  /** "1" / "true" also registers gift_create_order, gift_order_status and gift_list_orders. Has no
+   *  effect unless EXPOSE_GIFT_TOOLS is on. Unset = hidden; not set in wrangler.toml. */
+  EXPOSE_GIFT_ORDER_TOOLS?: string;
   /** "1" / "true" registers the four bridge tools (bridge_supported, bridge_quote, bridge_create_order,
    *  bridge_status). Unset = hidden (beta); this flag is not set in wrangler.toml. */
   EXPOSE_BRIDGE_TOOLS?: string;
@@ -58,6 +62,10 @@ export function agentCheckoutToolsEnabled(env: Env): boolean {
 
 export function giftToolsEnabled(env: Env): boolean {
   return flagOn(env.EXPOSE_GIFT_TOOLS);
+}
+
+export function giftOrderToolsEnabled(env: Env): boolean {
+  return giftToolsEnabled(env) && flagOn(env.EXPOSE_GIFT_ORDER_TOOLS);
 }
 
 export function bridgeToolsEnabled(env: Env): boolean {
@@ -85,6 +93,7 @@ export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch,
     agentCheckout,
     acCredential: agentCheckout ? acCredentialFromRequest(request) : { state: 'missing' },
     gift,
+    giftOrders: giftOrderToolsEnabled(env),
     giftCredential: gift ? giftCredentialFromRequest(request) : { state: 'missing' },
     bridge: bridgeToolsEnabled(env),
   });
