@@ -46,6 +46,9 @@ export interface Env {
   /** "1" / "true" registers the four bridge tools (bridge_supported, bridge_quote, bridge_create_order,
    *  bridge_status). Unset = hidden (beta); this flag is not set in wrangler.toml. */
   EXPOSE_BRIDGE_TOOLS?: string;
+  /** Largest bridge order in USD, fee included, as a plain decimal string (above 0, at most 10000). Required with
+   *  EXPOSE_BRIDGE_TOOLS: without a valid value nothing can be quoted or ordered. No default; not set in wrangler.toml. */
+  BRIDGE_MAX_ORDER_USD?: string;
 }
 
 function flagOn(v: string | undefined): boolean {
@@ -99,6 +102,7 @@ export async function handleMcp(request: Request, fetchFn: typeof fetch = fetch,
     giftOrders: giftOrderToolsEnabled(env),
     giftCredential: gift ? giftCredentialFromRequest(request) : { state: 'missing' },
     bridge: bridgeToolsEnabled(env),
+    bridgeMaxOrderUsd: env.BRIDGE_MAX_ORDER_USD,
   });
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,

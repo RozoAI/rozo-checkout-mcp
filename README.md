@@ -199,8 +199,8 @@ and the server instructions do not mention them. The Router API has its own swit
 
 | Tool | Input | What it does |
 | --- | --- | --- |
-| `gift_catalog_search` | `{ query?, country?, limit?, cursor? }` | `GET /v1/catalog`: catalog products with `purchase_status` (`buyable` or `browse_only`). Most products are listed only with `country`. Pages of `limit` (1 to 100, default 50); pass `next_cursor` as `cursor` for the next one. Anonymous when the catalog is public. |
-| `gift_product_detail` | `{ product_id }` | `GET /v1/catalog/{product_id}`: live packages, the custom amount `range` when there is one, and the purchase schema (accepted `package_id` values and payment sources). `product_id` is 1 to 128 of `a-z 0-9 _ -`. Anonymous when the catalog is public. |
+| `gift_catalog_search` | `{ query?, country?, limit?, cursor? }` | `GET /v1/catalog`: catalog products with `inventory_status` (`available`, `sold_out` or `unknown`: the stock at `observed_at`) and `purchase_status` (`buyable` or `browse_only`: whether the product is open for sale, not whether it is in stock). Most products are listed only with `country`. Pages of `limit` (1 to 100, default 50); pass `next_cursor` as `cursor` for the next one. Anonymous when the catalog is public. |
+| `gift_product_detail` | `{ product_id }` | `GET /v1/catalog/{product_id}`: packages as last read from the supplier, the custom amount `range` when there is one, and the purchase schema (accepted `package_id` values and payment sources). `product_id` is 1 to 128 of `a-z 0-9 _ -`. Anonymous when the catalog is public. |
 | `gift_quote` | `{ product_id, package_id or face_amount, chainId, tokenSymbol }` | `POST /v1/quotes`, exactly one of `package_id` and `face_amount`: `payable` (has a `quote_id` to order before `expires_at`) or `indicative` (estimate only, cannot be ordered). Pays nothing, but each payable quote reserves a real supplier invoice: one quote per confirmed user choice, never to browse prices. The Router has no quote request that reserves nothing. |
 | `gift_create_order` | `{ quote_id, idempotency_key }` | `POST /v1/orders` with `payment_method: "wallet"`, `delivery: { channel: "chat" }` and the `Idempotency-Key` header. Only after the user has seen and confirmed the payable quote. `idempotency_key` is required: one new UUID per purchase confirmation, reused unchanged on any retry. Returns the payment instruction in `next_action.payment`; the user pays it once from their own wallet. |
 | `gift_order_status` | `{ order_id }` | `GET /v1/orders/{order_id}`: the four separate stages `payment_status`, `payout`, `supplier_settlement`, `fulfillment_status`, and `next_action`. |
@@ -213,6 +213,11 @@ and the server instructions do not mention them. The Router API has its own swit
 - A search answer without `items` or with any incomplete item, or a product detail without a field the Router always
   sends, is an error (`OUTCOME_UNKNOWN`), never an empty or partial result. A detail of another product is refused (`PRODUCT_MISMATCH`). A
   `next_cursor` that is not ahead of the page asked for is not offered.
+- Availability is only what the Router says. A summary calls an item `buyable` only when it is `buyable` and
+  `available`, with the time of the check; `sold_out` is shown as not to be bought now and `unknown` as unknown.
+- `gift_product_detail` answers `PRODUCT_INCOMPLETE` when the purchase schema does not name the product, exactly the
+  listed packages, the range (when there is one) and the payment sources. A complete detail that is `browse_only`, sold
+  out, of unknown stock, or without an amount or payment source to choose says so and does not lead to a purchase.
 - Custom amounts: `face_amount` is the card value in the card currency, a decimal string (never a number), for products whose detail has a `range`.
   `gift_quote` reads the detail first and refuses an amount outside min and max without asking for a quote
   (an amount equal to a package is fine). When the detail cannot be read, is for another product or has neither a usable
@@ -279,10 +284,15 @@ and the server instructions do not mention them. The Router API has its own swit
 
 ### Bridge (beta, hidden)
 
-Four tools that offer the bridge of the rozo.ai chat (Scan & Pay): the user pays USDC or USDT on one chain and the
+Four tools that offer the bridge of the rozo.ai chat (Scan & Pay): the user pays USDC on one chain and the
 recipient gets an exact amount of USDC on another. They are registered only when the Worker variable
 `EXPOSE_BRIDGE_TOOLS` is `1` or `true`; it is not set in `wrangler.toml`, so `tools/list` does not show them and the
 server instructions do not mention them.
+
+`BRIDGE_MAX_ORDER_USD` is required with that flag: the largest order in USD, as a quoted plain decimal string above 0 and
+at most 10000 (one USDC or USDT counts as one USD). It has no default and is not set in `wrangler.toml`. When it is
+missing or invalid, `bridge_supported`, `bridge_quote` and `bridge_create_order` refuse with `BRIDGE_NOT_CONFIGURED`. It
+bounds the amount to send, fee included, and so the amount received too.
 
 | Tool | Input | What it does |
 | --- | --- | --- |
@@ -291,9 +301,13 @@ server instructions do not mention them.
 | `bridge_create_order` | the same, plus `{ sendAmount, quoteId }` | `POST /payments`, only after the user confirmed the quote: deposit address, exact amount, memo, expiry, `rozoPaymentId` and pay page. |
 | `bridge_status` | `{ rozoPaymentId }` or `{ quoteId }` | Order state and what to do next. `payment_status` gives the same state and advice for a bridge order, also when the flag is off. |
 
-- The recipient gets USDC on Base, Solana, Ethereum, Arbitrum, BNB Chain, Polygon, HyperEVM or Stellar, 0.01 to 10,000
-  per order. No USDT payout. The payer uses USDC on those chains, or USDT on Solana, Ethereum, Arbitrum, BNB Chain or
-  Polygon.
+- Only the routes in `src/bridge-routes.ts` are quoted or ordered: USDC from Base to Stellar and USDC from Stellar to
+  Base. Anything else is refused before any network call: `UNSUPPORTED_SOURCE` for USDT on a chain where it is never
+  accepted, `UNSUPPORTED_PAYOUT_TOKEN` for a payout token other than USDC, `UNSUPPORTED_ROUTE` for every other pair. Each
+  route needs a verified real payment before the flag is turned on.
+- `bridge_status` reads any bridge order, whatever the route table and the order limit. For an unpaid order that they no
+  longer allow, it says that the order cannot be paid through this server; `payment_status` does not add this.
+- The recipient gets at least 0.01 USDC per order. No USDT payout.
 - Calls run keyless as the Intents app `rozoAgent`, the same as the chat, with the caller IP forwarded like the Stellar
   wallet tools.
 - Address format and checksum, blacklist, amount and route are checked before any network call. A Stellar recipient
