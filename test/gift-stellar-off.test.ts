@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleMcp, type Env } from '../src/index';
+import { isStellarAccount } from '../src/address';
 import { BRIDGE_CHAINS } from '../src/bridge';
 import { sha256Hex } from '../src/sha256';
 
@@ -17,9 +18,19 @@ const OFF = [undefined, '', '0', 'false', 'yes', 'on', '2'];
 
 const TOKEN = 'gb_live_' + 'T'.repeat(43); // synthetic
 const ID = '6aca3fb4-a42b-44f8-8e81-87b457b73035';
-const USDC = BRIDGE_CHAINS.stellar.usdc;
+/** A valid G address of 32 equal bytes. */
+const HUB = (() => {
+  const bytes = [6 << 3, ...Array<number>(32).fill(7)];
+  let crc = 0;
+  for (const b of bytes) {
+    crc ^= b << 8;
+    for (let i = 0; i < 8; i++) crc = (crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1) & 0xffff;
+  }
+  const bits = [...bytes, crc & 0xff, crc >> 8].map((b) => b.toString(2).padStart(8, '0')).join('');
+  return bits.match(/.{5}/g)!.map((x) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[parseInt(x, 2)]).join('');
+})();
 const usdc = (amount: string) => ({ amount, currency: 'USDC' });
-const PAYMENT = { rozoPaymentId: ID, chainId: '1500', tokenSymbol: 'USDC', tokenAddress: USDC, amount: '30.55', receiverAddress: USDC, memo: '00123456', stellarWallet: true };
+const PAYMENT = { rozoPaymentId: ID, chainId: '1500', tokenSymbol: 'USDC', tokenAddress: BRIDGE_CHAINS.stellar.usdc, amount: '30.5', receiverAddress: HUB, memo: '00123456', stellarWallet: true };
 const ORDER = {
   order_id: ID, product_id: 'netflix-usa', brand: 'Netflix', country: 'US', package_id: 'netflix-usa<&>30', face: { amount: '30', currency: 'USD' }, total: usdc('30.5'), service_fee: { ...usdc('0'), bps: 0 },
   payment_status: 'awaiting_funds', payout: { status: 'none' }, supplier_settlement: { status: 'none' }, fulfillment_status: 'pending', next_action: { type: 'pay', payment: PAYMENT, pay_by: '2026-12-08T10:50:00.000Z' },
@@ -141,6 +152,7 @@ describe('EXPOSE_GIFT_STELLAR off', () => {
   });
 
   it('Stellar is refused in words before any request, and an order on Stellar shows no instruction', async () => {
+    expect(isStellarAccount(HUB)).toBe(true);
     for (const label of ['quote USDC', 'quote XLM', 'create']) {
       const [, name, args, reply] = CALLS.find((c) => c[0] === label)!;
       const { result, calls } = await rpc(PUBLIC, 'tools/call', { name, arguments: args }, reply);

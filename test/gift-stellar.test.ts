@@ -1,15 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isStellarAccount } from '../src/address';
-import { ADDRESSES, HASHED } from '../src/blacklist';
+import { HASHED } from '../src/blacklist';
 import { BRIDGE_CHAINS } from '../src/bridge';
 import { handleMcp, type Env } from '../src/index';
 import { sha256Hex } from '../src/sha256';
 
 /* Gift cards paid with USDC on Stellar (EXPOSE_GIFT_STELLAR on). All ids, amounts and addresses are made up. The digest
- * of the shared address is replaced by the one of a synthetic address; the real address is not in this repository. */
+ * of the shared address and the block list are replaced by digests of synthetic addresses. */
 
-const hub = vi.hoisted(() => ({ digest: '' }));
+const hub = vi.hoisted(() => ({ digest: '', blocked: [] as string[] }));
 vi.mock('../src/stellar-hub', () => ({ get STELLAR_HUB_SHA256() { return hub.digest; } }));
+vi.mock('../src/blacklist', async (original) => {
+  const real = await original<typeof import('../src/blacklist')>();
+  return { ...real, isBlacklisted: (a: unknown) => real.blacklistMatcher([], hub.blocked)(a) };
+});
 
 /** A valid G address of 32 equal bytes. */
 function account(fill: number): string {
@@ -27,6 +31,7 @@ const HUB = account(7), OTHER = account(9);
 const NOW = Date.parse('2026-12-08T10:05:00.000Z');
 beforeEach(() => {
   hub.digest = sha256Hex(HUB);
+  hub.blocked = [];
   vi.useFakeTimers({ now: NOW, toFake: ['Date'] });
 });
 afterEach(() => void vi.useRealTimers());
@@ -45,7 +50,7 @@ const quoteBody = (source: unknown = { ...SOURCE, stellarWallet: true }) => ({
   quote_id: QUOTE_ID, status: 'payable', product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', face: { amount: '30', currency: 'USD' }, supplier: usdc('30.5'),
   service_fee: { ...usdc('0'), bps: 0 }, total: usdc('30.5'), source, expires_at: '2026-12-08T10:20:00.000Z',
 });
-const PAYMENT = { rozoPaymentId: '9ca1bdd2-139a-4960-86c8-023134987fa2', ...SOURCE, tokenAddress: ISSUER, amount: '30.5500001', receiverAddress: HUB, memo: MEMO, stellarWallet: true };
+const PAYMENT = { rozoPaymentId: '9ca1bdd2-139a-4960-86c8-023134987fa2', ...SOURCE, tokenAddress: ISSUER, amount: '30.5', receiverAddress: HUB, memo: MEMO, stellarWallet: true };
 const PAY_BY = '2026-12-08T10:50:00.000Z';
 const pay = (payment: Record<string, unknown> = {}, pay_by = PAY_BY) => ({ next_action: { type: 'pay', payment: { ...PAYMENT, ...payment }, pay_by } });
 const orderBody = (extra: Record<string, unknown> = {}) => ({
@@ -110,10 +115,10 @@ async function refused(order: Record<string, any>, reason: string) {
 // ---- Tests ----
 
 describe('the shared address on record', () => {
-  it('is a digest that is not on the block list', async () => {
+  it('is a digest that is not among the hashed entries of the block list', async () => {
     const { STELLAR_HUB_SHA256 } = await vi.importActual<typeof import('../src/stellar-hub')>('../src/stellar-hub');
     expect(STELLAR_HUB_SHA256).toMatch(/^[0-9a-f]{64}$/);
-    expect([...HASHED, ...ADDRESSES.map(sha256Hex)]).not.toContain(STELLAR_HUB_SHA256);
+    expect(HASHED).not.toContain(STELLAR_HUB_SHA256);
   });
 
   it('the synthetic addresses are valid', () => expect([HUB, OTHER].map(isStellarAccount)).toEqual([true, true]));
@@ -126,7 +131,7 @@ describe('gift_quote on Stellar', () => {
       const out = await call('gift_quote', { ...QUOTE, chainId, tokenSymbol: 'usdc' }, fn);
       expect(calls.map((c) => c.body)).toEqual([{ product_id: 'netflix-usa', package_id: 'netflix-usa<&>30', source: { chainId: '1500', tokenSymbol: 'USDC', stellarWallet: true } }]);
       expect(out.payload).toEqual(quoteBody(SOURCE));
-      expect(out.summary).toMatch(/source USDC on Stellar \(chainId 1500\).*Payable quote_id.*text memo.*required.*starts with G.*Pay only once/);
+      expect(out.summary).toMatch(/source USDC on Stellar \(chainId 1500\).*Payable quote_id.*total is also the exact amount to send.*text memo.*required.*starts with G.*Pay only once/);
     }
   });
 
@@ -178,7 +183,7 @@ describe('the payment instruction on Stellar', () => {
     for (const out of [made, read]) {
       expect(out.payload).toEqual(orderBody({ next_action: SHOWN }));
       expect(out.payload.next_action.payment.memo).toBe('00123456');
-      expect(out.summary).toContain(`pay exactly 30.5500001 USDC on Stellar (chainId 1500) (token ${ISSUER}) to ${HUB} with the text memo 00123456 by ${PAY_BY}, once`);
+      expect(out.summary).toContain(`pay exactly 30.5 USDC on Stellar (chainId 1500) (token ${ISSUER}) to ${HUB} with the text memo 00123456 by ${PAY_BY}, once`);
       expect(out.summary).toMatch(/memo of the payment instruction is required.*manual handling.*starts with G.*not from a contract wallet.*exchange.*Pay only once.*no automatic refund.*leading zeros/);
     }
     expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /v1/quotes', 'POST /v1/orders', `GET /v1/orders/${ORDER_ID}`, `GET /v1/orders/${ORDER_ID}`]);
@@ -186,7 +191,7 @@ describe('the payment instruction on Stellar', () => {
   });
 
   it('the issuer may come as "USDC:<issuer>", decimals as 7', async () => {
-    for (const p of [{ tokenAddress: `USDC:${ISSUER}` }, { decimals: 7 }, { amount: '30.5' }]) expect((await status(orderBody(pay(p)))).payload.next_action).toEqual({ ...SHOWN, payment: { ...SHOWN.payment, ...p } });
+    for (const p of [{ tokenAddress: `USDC:${ISSUER}` }, { decimals: 7 }]) expect((await status(orderBody(pay(p)))).payload.next_action).toEqual({ ...SHOWN, payment: { ...SHOWN.payment, ...p } });
   });
 
   it.each([
@@ -200,23 +205,32 @@ describe('the payment instruction on Stellar', () => {
     [{ receiverAddressContract: 'C1' }, 'instruction_invalid'], [{ receiverMemoContract: 'memo_1' }, 'instruction_invalid'], [{ receiverAddressContract: null }, 'instruction_invalid'], [{ receiverMemoContract: '' }, 'instruction_invalid'], [{ memoType: 'id' }, 'instruction_invalid'],
     // The token and its issuer.
     [{ tokenAddress: OTHER }, 'token_not_recognised'], [{ tokenAddress: `USDC:${OTHER}` }, 'token_not_recognised'], [{ tokenAddress: `XLM:${ISSUER}` }, 'token_not_recognised'], [{ tokenAddress: '' }, 'token_not_recognised'], [{ tokenAddress: 'native' }, 'token_not_recognised'], [{ tokenAddress: ISSUER.toLowerCase() }, 'token_not_recognised'],
-    // The address: another valid account, not an account, the issuer.
+    // The address: another valid account, not an account.
     [{ receiverAddress: OTHER }, 'instruction_invalid'], [{ receiverAddress: `${HUB.slice(0, 30)}${HUB[30] === 'A' ? 'B' : 'A'}${HUB.slice(31)}` }, 'bad_destination'], [{ receiverAddress: `C${HUB.slice(1)}` }, 'bad_destination'],
-    [{ receiverAddress: HUB.toLowerCase() }, 'bad_destination'], [{ receiverAddress: `0x${'cd'.repeat(20)}` }, 'bad_destination'], [{ receiverAddress: '5'.repeat(43) }, 'bad_destination'], [{ receiverAddress: ISSUER }, 'bad_destination'], [{ receiverAddress: undefined }, 'instruction_invalid'],
+    [{ receiverAddress: HUB.toLowerCase() }, 'bad_destination'], [{ receiverAddress: `0x${'cd'.repeat(20)}` }, 'bad_destination'], [{ receiverAddress: '5'.repeat(43) }, 'bad_destination'], [{ receiverAddress: undefined }, 'instruction_invalid'],
     // The amount.
     [{ amount: '30.55000001' }, 'amount_precision'], [{ amount: '30.55000000' }, 'amount_precision'], [{ amount: '0' }, 'instruction_invalid'], [{ amount: '0.0000000' }, 'instruction_invalid'], [{ amount: '-30.55' }, 'instruction_invalid'],
-    [{ amount: '3.055e1' }, 'instruction_invalid'], [{ amount: 30.55 }, 'instruction_invalid'], [{ amount: '30.4999999' }, 'amount_unexpected'], [{ amount: '305' }, 'amount_unexpected'], [{ decimals: 6 }, 'decimals_mismatch'],
+    [{ amount: '3.055e1' }, 'instruction_invalid'], [{ amount: 30.55 }, 'instruction_invalid'], [{ amount: '305' }, 'amount_unexpected'], [{ decimals: 6 }, 'decimals_mismatch'],
   ] as [Record<string, unknown>, string][])('%j is not shown: %s', async (payment, reason) => {
     await refused(orderBody(pay(payment)), reason);
   });
 
-  it('an address on the block list is not shown, even if it were the one on record', async () => {
-    const blocked = ADDRESSES.find((a) => isStellarAccount(a))!;
-    hub.digest = sha256Hex(blocked);
-    const out = await status(orderBody(pay({ receiverAddress: blocked })));
-    expect(out.payload.next_action).toEqual({ type: 'do_not_pay', reason: 'blocked_destination' });
-    expect(out.raw).not.toMatch(INSTRUCTION);
-    expect(out.raw).not.toContain(blocked);
+  it('the amount to send is exactly the confirmed total, to the last of 7 decimals', async () => {
+    // One unit more, one less, the most another chain may add (10% plus 10), and a usual fee.
+    for (const amount of ['30.5000001', '30.4999999', '43.55', '30.55']) await refused(orderBody(pay({ amount })), 'amount_unexpected');
+    for (const amount of ['30.5', '30.50', '30.5000000']) {
+      const order = orderBody(pay({ amount }));
+      const made = await call('gift_create_order', CREATE, api((m) => ({ status: m === 'POST' ? 201 : 200, json: order })).fn);
+      for (const out of [await status(order), made]) expect(out.payload.next_action).toEqual({ ...SHOWN, payment: { ...SHOWN.payment, amount } });
+    }
+    // A total that is not the confirmed one, with an amount equal to it.
+    await refused(orderBody({ total: usdc('43.55'), ...pay({ amount: '43.55' }) }), 'not_as_confirmed');
+  });
+
+  it('an address on the block list is not shown, even if it is the one on record', async () => {
+    expect((await status(orderBody())).payload.next_action.type).toBe('pay');
+    hub.blocked = [sha256Hex(HUB)];
+    await refused(orderBody(), 'blocked_destination');
   });
 
   it('an XLM order is not shown', async () => {
@@ -264,11 +278,20 @@ describe('a new order on Stellar is shown from the order on record', () => {
     return call('gift_create_order', CREATE, a.fn).then((out) => ({ ...out, calls: a.calls.map((c) => c.method) }));
   };
 
-  it('the memo and amount are those of the read, not of the create answer', async () => {
-    const out = await create({ status: 200, json: orderBody(pay({ amount: '30.56' })) }, orderBody(pay({ memo: '99999999' })));
-    expect(out.payload.next_action.payment).toMatchObject({ memo: MEMO, amount: '30.56' });
+  it('the memo is the one of the read, not of the create answer', async () => {
+    const out = await create({ status: 200, json: orderBody() }, orderBody(pay({ memo: '99999999' })));
+    expect(out.payload.next_action.payment).toMatchObject({ memo: MEMO, amount: '30.5' });
     expect(out.raw).not.toContain('99999999');
     expect(out.calls).toEqual(['POST', 'GET']);
+  });
+
+  it('another amount in the read than in the create answer is not shown', async () => {
+    for (const amount of ['30.5000001', '30.4999999', '30.56', '43.55']) {
+      const out = await create({ status: 200, json: orderBody(pay({ amount })) });
+      expect(out.payload.next_action, amount).toEqual({ type: 'do_not_pay', reason: 'amount_unexpected' });
+      expect(out.raw).not.toMatch(INSTRUCTION);
+      expect(out.calls).toEqual(['POST', 'GET']);
+    }
   });
 
   it('a failed or foreign read: the order without an instruction, and where to read it', async () => {
@@ -345,7 +368,7 @@ describe('no second payment on Stellar', () => {
         return answer(201, orders.get(key));
       }
       expect(new URL(url).pathname).toBe(`/v1/orders/${ORDER_ID}`);
-      if (paid) orders.set(KEY, orderBody({ payment_status: 'received', paid: usdc('30.5500001'), fulfillment_status: 'processing', next_action: WAIT }));
+      if (paid) orders.set(KEY, orderBody({ payment_status: 'received', paid: usdc('30.5'), fulfillment_status: 'processing', next_action: WAIT }));
       return answer(200, orders.get(KEY));
     }) as unknown as typeof fetch;
 

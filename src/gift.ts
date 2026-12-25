@@ -771,11 +771,13 @@ const PAY_MAX_EXTRA_FLAT = 10n;
  * Whether the amount to send can belong to the order. The Router prices a stablecoin 1:1 and adds the network and
  * bridge fee on the paying side, so the amount is the order total or somewhat more, up to
  * PAY_MAX_EXTRA_PERCENT and min(PAY_MAX_EXTRA_FLAT, total) on top. SOL has no stated price to compare with; the user confirms that amount.
+ * On Stellar it has to be exactly the total, the only amount the user has confirmed: the quote names no other amount to send.
  */
-function amountFitsTotal(row: OfferedToken, amount: unknown, total: any): boolean {
+function amountFitsTotal(family: AddressFamily, row: OfferedToken, amount: unknown, total: any): boolean {
   if (row.address === NATIVE) return true;
   const send = atto(amount), settles = total?.currency === 'USDC' ? atto(total.amount) : null;
   if (send === null || settles === null) return false;
+  if (family === 'stellar') return send === settles;
   const flat = PAY_MAX_EXTRA_FLAT * 10n ** 18n;
   return send >= settles && send <= settles + (settles * PAY_MAX_EXTRA_PERCENT) / 100n + (settles < flat ? settles : flat);
 }
@@ -816,7 +818,7 @@ function paymentOf(na: any, total: unknown, chains: Chains): { payment: Record<s
   if (Object.hasOwn(p, 'decimals') && p.decimals !== row.decimals) return { reason: 'decimals_mismatch' };
   // More decimals than the token has, trailing zeros included: not an amount of this token.
   if ((p.amount.split('.')[1] ?? '').length > row.decimals) return { reason: 'amount_precision' };
-  if (!amountFitsTotal(row, p.amount, total)) return { reason: 'amount_unexpected' };
+  if (!amountFitsTotal(chain.family, row, p.amount, total)) return { reason: 'amount_unexpected' };
   return { payment: { ...p, ...(stellar ? { memoType: 'text' } : {}) } };
 }
 
@@ -1138,8 +1140,9 @@ function summarizeQuote(q: any): string {
     return (
       `${base} Payable quote_id ${s(q?.quote_id)}, expires at ${s(q?.expires_at)}. ` +
       'Show these amounts and every fee to the user and get explicit confirmation before calling gift_create_order. ' +
-      'total is not the amount to send: the exact source amount (with network and bridge fee) appears in next_action.payment.amount after the order is created; show it to the user before they pay.' +
-      (q.source.chainId === STELLAR ? ` ${STELLAR_TERMS.trimEnd()}` : '')
+      (q.source.chainId === STELLAR
+        ? `total is also the exact amount to send: an order that asks for any other amount is not shown for payment. ${STELLAR_TERMS.trimEnd()}`
+        : 'total is not the amount to send: the exact source amount (with network and bridge fee) appears in next_action.payment.amount after the order is created; show it to the user before they pay.')
     );
   }
   const next =
