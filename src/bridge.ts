@@ -21,12 +21,16 @@
  *
  * Intents has no field that binds the source amount of an exactOut order (source.amount is ignored), so the price can
  * still move between the last quote and the create. Such an order is never shown for payment and expires unpaid.
+ *
+ * Two limits of this server apply to quote and create, before anything is created: the route must be in BRIDGE_ROUTES,
+ * and neither the amount to send (fee included) nor the amount received may be above BRIDGE_MAX_ORDER_USD.
  */
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { canonicalAddress, sameAddress, solanaBytes, type AddressFamily } from './address';
 import { INTENTS_BASE, UpstreamError, rawRequest, type FetchLike, type RawResponse } from './api';
 import { isBlacklisted } from './blacklist';
+import { BRIDGE_ROUTES } from './bridge-routes';
 import { withClientIp, type ClientForward } from './client-ip';
 import { BRIDGE_APP_ID, BRIDGE_ORDER_PREFIX, bridgeState, isOtherOrder, parseExpiry } from './order-state';
 import { SUPPORT } from './support';
@@ -132,6 +136,59 @@ export function fromMicros(m: bigint): string {
   return `${m / 1_000_000n}${frac ? `.${frac}` : ''}`;
 }
 
+// ---------------------------------------------------------------- limits of this server
+
+/** An unpaid order from before a limit or route changed. bridge_create_order and bridge_status both end here. */
+const DEAD_ORDER = 'cannot be paid through this server; do not pay it; request a new quote within the routes and limits of bridge_supported.';
+/** Also true when a create is refused for a quote that has such an order. */
+const NOTHING_CREATED = `This call created nothing. If an order was already made for this request and paid, do not pay again; if it is unpaid, it ${DEAD_ORDER}`;
+const NOT_CONFIGURED = 'The bridge is not configured on this server: BRIDGE_MAX_ORDER_USD is missing or invalid. Trying again does not help.';
+
+/**
+ * BRIDGE_MAX_ORDER_USD in micro units: a plain decimal string above 0 and at most BRIDGE_MAX_MICROS. There is no
+ * default: null means nothing can be quoted or ordered. One USDC or USDT counts as one USD.
+ */
+export function parseOrderCap(v: unknown): bigint | null {
+  const cap = typeof v === 'string' ? toMicros(v.trim()) : null;
+  return cap !== null && cap > 0n && cap <= BRIDGE_MAX_MICROS ? cap : null;
+}
+
+function requireCap(cap: bigint | null): bigint {
+  if (cap === null) {
+    throw new BridgeError('BRIDGE_NOT_CONFIGURED', `${NOT_CONFIGURED} This call created nothing. An order made earlier cannot be paid through this server now; do not pay it, and if it was paid, do not pay again.`);
+  }
+  return cap;
+}
+
+function requireWithinCap(micros: bigint, cap: bigint, what: string): void {
+  if (micros > cap) {
+    throw new BridgeError('ABOVE_ORDER_LIMIT', `${what} is above the limit of ${fromMicros(cap)} USD per order, fee included. ${NOTHING_CREATED}`, { maxAmount: fromMicros(cap) });
+  }
+}
+
+const routeText = (): string =>
+  BRIDGE_ROUTES.map((r) => `${chainOf(r.from).label} ${r.fromToken === chainOf(r.from).usdt ? 'USDT' : 'USDC'} to ${chainOf(r.to).label} USDC`).join('; ') || 'none';
+
+function requireRoute(p: Plan): void {
+  if (!BRIDGE_ROUTES.some((r) => r.from === p.from && r.fromToken === sourceContract(p) && r.to === p.to && r.toToken === chainOf(p.to).usdc)) {
+    throw new BridgeError('UNSUPPORTED_ROUTE', `${p.token} on ${chainOf(p.from).label} to USDC on ${chainOf(p.to).label} is not available. Available routes: ${routeText()}. ${NOTHING_CREATED}`);
+  }
+}
+
+/** Would bridge_create_order show this unpaid order again? Anything unreadable is a no. */
+function isOffered(o: Record<string, any>, cap: bigint | null): boolean {
+  const src = obj(o.source);
+  const dst = obj(o.destination);
+  const amounts = [toMicros(src.amount), toMicros(dst.amount)];
+  if (cap === null || amounts.some((a) => a === null || a > cap)) return false;
+  return BRIDGE_ROUTES.some((r) => {
+    const [from, to] = [chainOf(r.from), chainOf(r.to)];
+    const symbol = r.fromToken === from.usdt ? 'USDT' : 'USDC';
+    return chainIdOf(src) === from.id && src.tokenSymbol === symbol && statedToken(from, src.tokenAddress, r.fromToken, symbol) &&
+      chainIdOf(dst) === to.id && dst.tokenSymbol === 'USDC' && statedToken(to, dst.tokenAddress, r.toToken, 'USDC');
+  });
+}
+
 // ---------------------------------------------------------------- the confirmed payment
 
 interface Plan {
@@ -152,7 +209,7 @@ interface PlanInput {
 }
 
 /** All input checks. Runs before any network call. */
-function planFrom(i: PlanInput): Plan {
+function planFrom(i: PlanInput, cap: bigint): Plan {
   if (i.destinationToken !== undefined && i.destinationToken.trim().toUpperCase() !== 'USDC') {
     throw new BridgeError('UNSUPPORTED_PAYOUT_TOKEN', 'The recipient can only get USDC. No other payout token is offered. Ask the user whether USDC is fine.');
   }
@@ -174,13 +231,16 @@ function planFrom(i: PlanInput): Plan {
   if (amount === null || amount < BRIDGE_MIN_MICROS || amount > BRIDGE_MAX_MICROS) {
     throw new BridgeError(
       'BAD_AMOUNT',
-      `amount must be a plain number from ${fromMicros(BRIDGE_MIN_MICROS)} to ${fromMicros(BRIDGE_MAX_MICROS)} USDC with at most 6 decimals, such as "5" or "12.50".`,
+      `amount must be a plain number from ${fromMicros(BRIDGE_MIN_MICROS)} to ${fromMicros(cap)} USDC with at most 6 decimals, such as "5" or "12.50". The amount to send, fee included, must not be above ${fromMicros(cap)} either.`,
     );
   }
   if (i.sourceToken === 'USDT' && !chainOf(i.sourceChain).usdt) {
     throw new BridgeError('UNSUPPORTED_SOURCE', `USDT on ${chainOf(i.sourceChain).label} cannot be used to pay. See bridge_supported.`);
   }
-  return { to: i.destinationChain, address, amount, from: i.sourceChain, token: i.sourceToken };
+  const p: Plan = { to: i.destinationChain, address, amount, from: i.sourceChain, token: i.sourceToken };
+  requireRoute(p);
+  requireWithinCap(p.amount, cap, 'The amount the recipient gets');
+  return p;
 }
 
 const tokenRef = (c: Chain, address: string, symbol: string): string => (c.family === 'stellar' ? `${symbol}:${address}` : address);
@@ -404,32 +464,33 @@ function orderResult(o: Record<string, any>, p: Plan, send: bigint, quoteId: str
 
 // ---------------------------------------------------------------- tools
 
-const chainList = (keys: BridgeChain[]): string => keys.map((k) => chainOf(k).label).join(', ');
 const planSchema = {
   destinationChain: z.enum(CHAIN_KEYS).describe('Chain where the recipient gets USDC. An EVM address does not tell the chain: ask the user.'),
   destinationAddress: z.string().max(80).describe('The recipient\'s wallet address on destinationChain, exactly as the user gave it.'),
-  amount: z.string().max(24).describe('USDC the recipient gets, exactly, as a decimal string such as "5" or "12.50" (0.01 to 10000).'),
+  amount: z.string().max(24).describe('USDC the recipient gets, exactly, as a decimal string such as "5" or "12.50". Limits: see bridge_supported.'),
   sourceChain: z.enum(CHAIN_KEYS).describe('Chain the user pays from.'),
   sourceToken: z.enum(['USDC', 'USDT']).describe('Token the user pays with. USDT only where bridge_supported lists it.'),
   destinationToken: z.string().max(16).optional().describe('Token the recipient gets: only "USDC" (the default). If the user asked for another token, pass it: it is refused.'),
 };
 
-export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike; now?: () => number; forward?: ClientForward }): void {
+export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike; now?: () => number; forward?: ClientForward; maxOrderUsd?: unknown }): void {
   const f = withClientIp(ctx.fetchFn, ctx.forward ?? null);
   const now = ctx.now ?? (() => Date.now());
+  const orderCap = parseOrderCap(ctx.maxOrderUsd);
 
   server.registerTool(
     'bridge_supported',
     {
       title: 'Supported bridge routes',
       description:
-        'Which chains and tokens can I bridge from, and on which chains can the recipient get USDC? Live list: USDC or USDT in, USDC out only. ' +
+        'Which chains and tokens can I bridge from, and on which chains can the recipient get USDC? Live list of routes; any other pair is refused. ' +
         'Also returns the amount limits. Read-only, creates nothing.',
       inputSchema: {},
       annotations: { title: 'Supported bridge routes', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async () => {
       try {
+        const cap = requireCap(orderCap);
         const res = await callOrNull(f, 'GET', `${INTENTS_BASE}/payments/supported`);
         if (!res) throw new BridgeError('BRIDGE_UNAVAILABLE', UNAVAILABLE);
         if (res.status !== 200) throw refusal(res);
@@ -438,10 +499,13 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         const live = (k: BridgeChain, token: string, field: 'providers' | 'destinationProviders') =>
           rows.some((r) => chainIdOf(r) === chainOf(k).id && r.tokenSymbol === token && Array.isArray(r[field]) && r[field].length > 0);
         const row = (k: BridgeChain) => ({ chain: k, name: chainOf(k).label, chainId: chainOf(k).id });
+        const routes = BRIDGE_ROUTES.map((r) => ({ from: r.from, token: r.fromToken === chainOf(r.from).usdt ? ('USDT' as const) : ('USDC' as const), to: r.to }))
+          .filter((r) => live(r.from, r.token, 'providers') && live(r.to, 'USDC', 'destinationProviders'));
         return ok({
-          sources: CHAIN_KEYS.map((k) => ({ ...row(k), tokens: (['USDC', 'USDT'] as const).filter((t) => (t === 'USDC' || chainOf(k).usdt) && live(k, t, 'providers')) })).filter((r) => r.tokens.length > 0),
-          destinations: CHAIN_KEYS.filter((k) => live(k, 'USDC', 'destinationProviders')).map((k) => ({ ...row(k), tokens: ['USDC'] })),
-          limits: { minAmount: fromMicros(BRIDGE_MIN_MICROS), maxAmount: fromMicros(BRIDGE_MAX_MICROS), unit: 'USDC received' },
+          routes: routes.map((r) => ({ sourceChain: r.from, sourceToken: r.token, destinationChain: r.to, destinationToken: 'USDC' })),
+          sources: CHAIN_KEYS.map((k) => ({ ...row(k), tokens: (['USDC', 'USDT'] as const).filter((t) => routes.some((r) => r.from === k && r.token === t)) })).filter((r) => r.tokens.length > 0),
+          destinations: CHAIN_KEYS.filter((k) => routes.some((r) => r.to === k)).map((k) => ({ ...row(k), tokens: ['USDC'] })),
+          limits: { minAmount: fromMicros(BRIDGE_MIN_MICROS), maxAmount: fromMicros(cap), unit: 'USDC received', maxSendAmount: fromMicros(cap), maxSendIncludesFee: true },
           notes: `Fees come only from bridge_quote. A Stellar recipient needs a USDC trustline. ${NO_MEMO}`,
         });
       } catch (err) {
@@ -456,7 +520,7 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
       title: 'Quote a bridge payment',
       description:
         'What do I have to send so that this address gets exactly this much USDC on that chain? Returns the amount to send, the fee inside it, and a quoteId valid for 5 minutes. ' +
-        `Pay with USDC on ${chainList(CHAIN_KEYS)}, or USDT on ${chainList(CHAIN_KEYS.filter((k) => chainOf(k).usdt))}; the recipient always gets USDC. ` +
+        `Routes: ${routeText()}. Any other route is refused. ` +
         'Read-only: no order, no deposit address. Show the whole quote to the user before bridge_create_order. ' +
         DESTINATION_LIMIT,
       inputSchema: planSchema,
@@ -464,9 +528,11 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
     },
     async (input) => {
       try {
-        const p = planFrom(input);
+        const cap = requireCap(orderCap);
+        const p = planFrom(input, cap);
         if (p.to === 'stellar') await requireTrustline(f, p.address, p.amount);
         const price = await readQuote(f, p);
+        requireWithinCap(price.send, cap, `The amount to send (${fromMicros(price.send)} ${p.token})`);
         const expiresMs = now() + BRIDGE_QUOTE_TTL_MS;
         return ok({
           quoteId: await newQuoteId(p, price.send, expiresMs),
@@ -506,7 +572,8 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
     },
     async ({ sendAmount, quoteId: rawQuoteId, ...input }) => {
       try {
-        const p = planFrom(input);
+        const cap = requireCap(orderCap);
+        const p = planFrom(input, cap);
         const quoteId = rawQuoteId.trim();
         const parts = QUOTE_ID_RE.exec(quoteId);
         if (!parts) return fail('BAD_QUOTE_ID', 'quoteId must be the value returned by bridge_quote. Nothing was created.');
@@ -514,6 +581,8 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
         if (send === null || (await quoteDigest(p, send, parts[1]!, parts[2]!)) !== parts[3]) {
           return fail('QUOTE_CHANGED', 'These values are not the ones of this quote. Nothing was created. Use exactly the quoted values, or quote again and ask the user to confirm the new quote.');
         }
+        // Every order shown below has exactly this send amount (orderResult), so this bounds all of them.
+        requireWithinCap(send, cap, `The amount to send (${fromMicros(send)} ${p.token})`);
         const orderId = await bridgeOrderId(quoteId);
         const statusUnavailable = () =>
           fail('STATUS_UNAVAILABLE', 'This quote already has an order, but its status is not available right now. Do not pay and do not take a new quote; check bridge_status with the same quoteId in a minute.', { quoteId });
@@ -612,7 +681,9 @@ export function registerBridgeTools(server: McpServer, ctx: { fetchFn: FetchLike
           payout: { chainId: str(dst.chainId, 16), token: str(dst.tokenSymbol, 16), amount: hideAmounts ? null : str(dst.amount, 40), txHash: str(dst.txHash) },
           ...(refund && refund !== 'none' ? { refund: { status: refund, txHash: str(o.refundTxHash) } } : {}),
           guidance:
-            state === 'awaiting_payment'
+            state === 'awaiting_payment' && !isOffered(o, orderCap)
+              ? `${guidance} If it was not sent, this order ${orderCap === null ? `cannot be paid through this server; do not pay it. ${NOT_CONFIGURED}` : DEAD_ORDER}`
+              : state === 'awaiting_payment'
               ? `${guidance} If bridge_create_order answered PRICE_CHANGED for it, this order is not payable: do not pay it, request a new quote. Otherwise, to see the deposit instruction again, call bridge_create_order with the same quoteId and values.`
               : guidance,
           support: SUPPORT,
