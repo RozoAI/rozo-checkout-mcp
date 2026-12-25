@@ -34,9 +34,11 @@ import {
   bridgeMoneyDetected,
   bridgeState,
   fundsSeen,
+  hasBridgeMark,
   isBounced,
   isBridgeOrder,
   moneyDetected,
+  underpaidNoTopUp,
   unsettledGuidance,
   unsettledPayin,
 } from './order-state';
@@ -745,22 +747,28 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const id = assertRozoPaymentId(rozoPaymentId);
         const payment = await ctx.api.getPayment(id);
         // A bridge order pays a wallet, not an invoice: the bridge rules decide, and they never ask for a top-up.
-        const bridge = isBridgeOrder(payment) ? bridgeState(payment, now()) : null;
+        const bothMarks = isBridgeOrder(payment);
+        const marked = hasBridgeMark(payment);
         let router: any = null;
         try {
-          if (!bridge) router = await ctx.api.invoiceStatus(id);
+          if (!bothMarks) router = await ctx.api.invoiceStatus(id);
         } catch {
           router = null;
         }
+        const settled = router?.coinbase?.settled === true;
+        // With one mark only, an invoice that the router saw paid still counts: the general answer below says so.
+        const routerPaid = marked && !settled && router?.payin?.confirmed === true;
+        const bridge = bothMarks || (marked && !settled && !routerPaid) ? bridgeState(payment, now()) : null;
         const source = payment?.source ?? {};
         const status = str(payment?.status);
         const unsettled = bridge ? null : unsettledPayin(payment);
+        // Not positively another app's order (a blank appId says nothing): never ask for the missing amount.
+        const noTopUp = unsettled?.kind === 'underpaid' && (marked || typeof payment?.appId !== 'string' || !payment.appId.trim());
         const bounced = isBounced(status);
         const seen = fundsSeen(payment);
         // A refunded order was paid, also when no pay-in is recorded on it.
         const refunded = status === 'payment_refunded';
-        const funded = bridge ? bridgeMoneyDetected(payment) : bounced || refunded || seen || unsettled !== null || moneyDetected(source, status);
-        const settled = router?.coinbase?.settled === true;
+        const funded = bridge ? bridgeMoneyDetected(payment) : bounced || refunded || seen || routerPaid || unsettled !== null || moneyDetected(source, status);
         return ok({
           rozoPaymentId: id,
           status,
@@ -783,7 +791,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             senderAddressMasked: mask(source.senderAddress),
           },
           // A bounced or refunded order is closed upstream, and funds already seen may cover the rest: never advertise a top-up then.
-          ...(unsettled ? { unsettledPayin: bounced || refunded || seen ? { ...unsettled, canTopUp: false } : unsettled } : {}),
+          ...(unsettled ? { unsettledPayin: bounced || refunded || seen || noTopUp ? { ...unsettled, canTopUp: false } : unsettled } : {}),
           payout: { txHash: str(payment?.destination?.txHash, 200), confirmedAt: str(payment?.destination?.confirmedAt) },
           support: SUPPORT,
           guidance: bridge
@@ -799,7 +807,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             : refunded
               ? REFUNDED_GUIDANCE
             : unsettled
-              ? unsettledGuidance(unsettled)
+              ? (noTopUp ? underpaidNoTopUp(unsettled) : unsettledGuidance(unsettled))
             : funded
               ? 'Funds detected. Do NOT pay again; poll again in about 10 seconds.'
               : status === 'payment_expired'

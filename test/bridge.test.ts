@@ -1041,7 +1041,7 @@ describe('payment_status on a bridge order', () => {
     expect((await both({ status: 'payment_expired' }, {})).status.p.guidance).toMatch(/If nothing was sent, request a new quote\./);
   });
 
-  it('an order that is not clearly a bridge order keeps the general answer', async () => {
+  it('one mark of a bridge order is enough; an order of another app keeps the general answer', async () => {
     const read = async (over: Record<string, unknown>) => {
       const b = backend({ byId: () => ({ status: 200, json: order(BODY, { amountMismatch: short, ...over }) }) });
       const router = (async (url: string, init?: RequestInit) =>
@@ -1052,9 +1052,13 @@ describe('payment_status on a bridge order', () => {
     expect(JSON.parse(plain)).toMatchObject({ coinbaseSettled: false, coinbaseStatus: 'ACTIVE', unsettledPayin: { canTopUp: true } });
     expect(plain).toContain('sending exactly the missing amount');
     expect(plain).not.toContain('"state"');
-    const unclear = [{ appId: undefined }, { orderId: undefined }, { orderId: null }, { appId: 'merchant_x' }, { orderId: 'scan_1' }, { orderId: 'x_mcp_b_1' }, { orderId: 1 }];
     const noTime = (s: string) => s.replace(/"expiresAt": "[^"]*"/, '');
-    for (const over of unclear) expect(noTime(await read(over))).toBe(noTime(plain));
+    for (const orderId of [undefined, null, 'x_mcp_b_1', 1]) expect(noTime(await read({ appId: 'merchant_x', orderId }))).toBe(noTime(plain));
+    for (const over of [{ appId: undefined }, { orderId: undefined }, { orderId: null }, { appId: 'merchant_x' }, { orderId: 'scan_1' }, { orderId: 'x_mcp_b_1' }, { orderId: 1 }]) {
+      const marked = JSON.parse(await read(over));
+      expect([over, marked.state, marked.guidance]).toEqual([over, 'needs_review', expect.stringContaining('Do NOT send more, do NOT pay again')]);
+      expect(marked).not.toHaveProperty('unsettledPayin');
+    }
   });
 });
 

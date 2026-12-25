@@ -310,7 +310,7 @@ describe('money that did not settle the order (2026-12-16)', () => {
   const btc = { chainId: '9000', tokenSymbol: 'BTC', receiverAddress: 'bc1qdeposit', amount: '0.00035501', amountReceived: null, txHash: null };
   const under = { direction: 'underpay', expectedAmount: '0.00035501', receivedAmount: '0.00032875', remainingAmount: '0.00002626', currency: 'BTC', canTopUp: false };
   const status = async (payment: any) =>
-    JSON.parse((await rpc('tools/call', { name: 'payment_status', arguments: { rozoPaymentId: ID } }, mockFetch({ payment }).fn)).result.content[0].text);
+    JSON.parse((await rpc('tools/call', { name: 'payment_status', arguments: { rozoPaymentId: ID } }, mockFetch({ payment: { appId: 'merchant_openrouter', ...payment } }).fn)).result.content[0].text);
 
   it('an expired underpaid BTC order is money received, never "expired unfunded"', async () => {
     const p = await status({ status: 'payment_expired', expiresAt: PAST, source: btc, amountMismatch: under });
