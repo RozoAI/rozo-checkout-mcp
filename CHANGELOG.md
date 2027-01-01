@@ -6,6 +6,13 @@ text change the patch version. "Hidden" tools are not registered on the public s
 
 ## [Unreleased]
 
+### Added
+
+- PYUSD on Arbitrum and Ethereum, only for an invoice whose live quote lists it. Then `quote_invoice` adds it to
+  `supportedSources` with its token contract, `create_deposit_order` makes an order of its own for it, and
+  `payment_status` returns `state`, `pyusdStage` and `canTopUp: false` for such an order. While no quote lists it, no tool,
+  schema, description, server instruction or answer changes; `supported_coins` never lists it.
+
 ### Changed
 
 - Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.

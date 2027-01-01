@@ -1,0 +1,140 @@
+/**
+ * PYUSD (PayPal USD) on Arbitrum and Ethereum. It is in no static table, tool description or server instruction: it
+ * exists only for an invoice whose live quote lists it (MPP Router quote-invoice `supportedSources`), and for an order
+ * that was already made with it. Pure functions, no reads.
+ */
+import { toBaseUnits, type SourceRow } from './coins';
+import { SUPPORT } from './support';
+
+export const PYUSD = 'PYUSD';
+export const PYUSD_DECIMALS = 6;
+/** Token contract per chain id. Never taken from a quote or an order. */
+export const PYUSD_CONTRACTS: Readonly<Record<string, string>> = Object.freeze({
+  '1': '0x6c3ea9036406852006290770bedfcaba0e23a0e8',
+  '42161': '0x46850aD61C2B7d64d08c9C754F45254596696984',
+});
+/** Most one order can take, fees included (equal is accepted), in base units: 200 PYUSD. */
+const MAX_RAW = 200_000_000n;
+
+const meta = (quote: any, chainId: string): any => {
+  const m = quote?.sourceMeta?.[`${PYUSD}@${chainId}`];
+  return m && typeof m === 'object' ? m : {};
+};
+
+export function isPyusdSource(chainId: string, token: string): boolean {
+  return token === PYUSD && Object.hasOwn(PYUSD_CONTRACTS, chainId);
+}
+
+/** The quote lists PYUSD on this chain and the total is within the order limit. */
+export function pyusdListed(quote: any, chainId: string, callerPays: string | null): boolean {
+  const tokens = quote?.supportedSources?.[chainId];
+  if (!Object.hasOwn(PYUSD_CONTRACTS, chainId) || !Array.isArray(tokens) || !tokens.includes(PYUSD)) return false;
+  const raw = callerPays === null ? null : toBaseUnits(callerPays, PYUSD_DECIMALS);
+  if (raw === null || raw === '0' || BigInt(raw) > MAX_RAW) return false;
+  const max = meta(quote, chainId).max_usd;
+  return !(typeof max === 'number' && Number.isFinite(max)) || Number(raw) <= max * 1e6;
+}
+
+/** Usual seconds until the payment is confirmed, from the quote; null when it gives none. */
+export function pyusdEta(quote: any, chainId: string): number | null {
+  const s = meta(quote, chainId).eta_seconds;
+  return typeof s === 'number' && Number.isFinite(s) && s > 0 ? s : null;
+}
+
+/** The offered rows with PYUSD added where this quote lists it; the same array when it lists none. */
+export function withPyusd(rows: SourceRow[], quote: any, callerPays: string | null): SourceRow[] {
+  if (!rows.some((r) => pyusdListed(quote, r.chainId, callerPays))) return rows;
+  return rows.map((r) =>
+    pyusdListed(quote, r.chainId, callerPays)
+      ? { ...r, tokens: [...r.tokens, PYUSD], decimals: { ...r.decimals, PYUSD: PYUSD_DECIMALS }, tokenContracts: { PYUSD: PYUSD_CONTRACTS[r.chainId]! } }
+      : r,
+  );
+}
+
+export const PYUSD_NOTE =
+  'PYUSD (PayPal USD) is open for this invoice on the chains that list it in supportedSources. It always gets its own order and address: an order of this invoice in another coin cannot be switched to PYUSD or from it. ' +
+  'The chain must be the one PayPal shows when sending. It takes longer to confirm than USDC (sourceMeta eta_seconds). Never send PYUSD to the address of a USDC or USDT order.';
+
+const REFUSALS: Record<string, string> = {
+  PYUSD_CHAIN_CLOSED: 'PYUSD is not available on this chain right now. Nothing was created. Call quote_invoice again and use a coin from supportedSources.',
+  PYUSD_NOT_ELIGIBLE: 'This invoice cannot be paid with PYUSD. Nothing was created. Use another coin from supportedSources.',
+  PYUSD_ORDER_LIMIT: 'This invoice is above the PYUSD limit for one order. Nothing was created. Use another coin, or a smaller invoice.',
+  PYUSD_DAILY_LIMIT: 'PYUSD payments have reached their limit for now. Nothing was created. Use another coin, or retry later.',
+  PYUSD_USDC_UNAVAILABLE: 'PYUSD payments are temporarily unavailable. Nothing was created. Use another coin, or retry later.',
+  PYUSD_INVOICE_EXPIRES_TOO_SOON: 'This payment link expires too soon for PYUSD. Nothing was created. Ask for a new payment link, or use another coin.',
+  PYUSD_SWITCH_REFUSED:
+    'This payment link already has an unpaid order, and an order cannot be switched to or from PYUSD. If that order was already paid, do NOT pay again. Do not send PYUSD to its address. ' +
+    'If it was not paid, ask the user, then create an order from a new payment link, or call again after the old order has closed.',
+  PYUSD_PAYER_LIMIT: 'Too many unpaid PYUSD orders are open. Nothing was created. Wait for them to expire, or use another coin.',
+};
+
+/** The message for a PYUSD refusal of the router (4xx only: after a server error an order may exist), or null. */
+export function pyusdRefusal(code: string, httpStatus: number | null): string | null {
+  return httpStatus !== null && httpStatus >= 400 && httpStatus < 500 && Object.hasOwn(REFUSALS, code) ? REFUSALS[code]! : null;
+}
+
+// ---------------------------------------------------------------- the order
+
+const STAGES = ['awaiting_payment', 'expired', 'payin_seen', 'confirming', 'sweeping', 'paying_invoice', 'completed', 'needs_review'] as const;
+export type PyusdStage = (typeof STAGES)[number];
+
+export const isPyusdOrder = (payment: any): boolean => String(payment?.source?.tokenSymbol ?? '').toUpperCase() === PYUSD;
+
+/**
+ * The stage of a PYUSD order; null when it gives none that is known. Intents keeps the payment status unpaid until the
+ * payment is collected, so the stage decides. Of two reads the one further along wins.
+ */
+export function pyusdStage(payment: any, router: any = null): PyusdStage | null {
+  let at = -1;
+  for (const p of [payment?.pyusd, router?.pyusd]) {
+    if (p === undefined || p === null) continue;
+    const i = p.exceptionKind ? STAGES.indexOf('needs_review') : STAGES.indexOf(p.stage);
+    if (i < 0) return null;
+    at = Math.max(at, i);
+  }
+  return STAGES[at] ?? null;
+}
+
+/** Money was seen, or a person has the order. */
+export const pyusdTouched = (stage: PyusdStage | null): boolean => stage !== null && stage !== 'awaiting_payment' && stage !== 'expired';
+
+/** Why the details of a new PYUSD order must not be handed out, or null when every one of them fits. */
+export function pyusdOrderProblem(payment: any, chainId: string, callerPays: string | null): string | null {
+  const s = payment?.source ?? {};
+  if (pyusdStage(payment) !== 'awaiting_payment') return 'The order does not say that it is waiting for a PYUSD payment.';
+  if (s.tokenAddress && String(s.tokenAddress).toLowerCase() !== PYUSD_CONTRACTS[chainId]?.toLowerCase()) return 'The order names another token contract.';
+  if (!/^0x[0-9a-fA-F]{40}$/.test(String(s.receiverAddress ?? '')) || s.receiverMemo) return 'The order has no plain deposit address of its own.';
+  const raw = toBaseUnits(String(s.amount ?? ''), PYUSD_DECIMALS);
+  const due = callerPays === null ? null : toBaseUnits(callerPays, PYUSD_DECIMALS);
+  const expected = payment?.pyusd?.expectedRaw;
+  if (raw === null || raw !== due || (expected !== undefined && expected !== null && String(expected) !== raw)) return 'The order amount does not match the invoice total.';
+  return null;
+}
+
+type State = 'awaiting_payment' | 'started_unconfirmed' | 'processing' | 'completed' | 'needs_review' | 'expired' | 'unknown';
+const REVIEW = `A person needs to check this PYUSD payment. Do NOT pay again and do not create a new order for this bill. Contact ${SUPPORT.email} with the order id (rozoPaymentId).`;
+
+/** payment_status for a PYUSD order. `problem`: money arrived and did not settle it, or an unreadable amount. */
+export function pyusdState(stage: PyusdStage | null, f: { settled: boolean; problem: boolean; money: boolean; pastExpiry: boolean }): { state: State; guidance: string } {
+  if (f.settled) return { state: 'completed', guidance: 'Done: the Coinbase invoice is settled. Do NOT pay this order.' };
+  if (f.problem || stage === 'needs_review' || (stage === 'expired' && f.money)) return { state: 'needs_review', guidance: REVIEW };
+  switch (stage) {
+    case 'payin_seen':
+    case 'confirming':
+      return { state: 'started_unconfirmed', guidance: 'The PYUSD payment was seen and is waiting for network confirmation. This takes longer than USDC (etaSeconds in the create_deposit_order answer). Do NOT pay again; poll again in about 60 seconds.' };
+    case 'sweeping':
+    case 'paying_invoice':
+      return { state: 'processing', guidance: 'The PYUSD payment is confirmed and the invoice is being paid. Do NOT pay again; poll again in about 30 seconds.' };
+    case 'completed':
+      return { state: 'completed', guidance: 'The PYUSD payment is complete. Do NOT pay again. If the merchant does not show it yet, poll again in about 30 seconds.' };
+    case 'expired':
+      return { state: 'expired', guidance: 'Expired unfunded. Do not send anything to this order; create a fresh order if needed.' };
+    case 'awaiting_payment':
+      if (f.money) return { state: 'started_unconfirmed', guidance: 'Funds detected. Do NOT pay again; poll again in about 60 seconds.' };
+      return f.pastExpiry
+        ? { state: 'awaiting_payment', guidance: 'The time to pay has passed. Do not send anything now. If you already paid, do NOT pay again; poll again in about 60 seconds.' }
+        : { state: 'awaiting_payment', guidance: 'Awaiting deposit. PYUSD takes longer to confirm than USDC. If you already sent it, do NOT pay again. Poll again in about 60 seconds.' };
+    default:
+      return { state: 'unknown', guidance: `The progress of this PYUSD order could not be read. Do not pay it now, and do NOT pay again. Poll again in about 60 seconds, or contact ${SUPPORT.email} with the order id (rozoPaymentId).` };
+  }
+}

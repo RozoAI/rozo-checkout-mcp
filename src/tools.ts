@@ -42,6 +42,7 @@ import {
   unsettledGuidance,
   unsettledPayin,
 } from './order-state';
+import { PYUSD_CONTRACTS, PYUSD_DECIMALS, PYUSD_NOTE, isPyusdOrder, isPyusdSource, pyusdEta, pyusdListed, pyusdOrderProblem, pyusdRefusal, pyusdStage, pyusdState, pyusdTouched, withPyusd } from './pyusd';
 import { SUPPORT, normalizeContactEmail } from './support';
 import { paymentOptions } from './payment-options';
 import { NOT_FOUND_MESSAGE, findMerchant, listMerchants, loadDirectory, resolveMerchant } from './merchants';
@@ -69,7 +70,7 @@ function fail(code: string, message: string, extra: Record<string, unknown> = {}
 
 function fromError(err: unknown): ToolResult {
   if (err instanceof InputError) return fail(err.code, err.message);
-  if (err instanceof UpstreamError) return fail(err.code, err.message, { httpStatus: err.httpStatus });
+  if (err instanceof UpstreamError) return fail(err.code, pyusdRefusal(err.code, err.httpStatus) ?? err.message, { httpStatus: err.httpStatus });
   return fail('INTERNAL', 'Unexpected error.');
 }
 
@@ -453,7 +454,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const quote = await ctx.api.quoteInvoice(link.url);
         const snap = quoteSnapshot(quote);
         const p = derivePayable(snap, now());
-        const offered: SourceRow[] = offeredSources(quote?.supportedSources);
+        const standard = offeredSources(quote?.supportedSources);
+        const offered: SourceRow[] = withPyusd(standard, quote, snap.callerPays);
         const cap = await capP;
         const alphaRows = enabledAlphaRows(cap.pairs).filter((r) => !offered.some((o) => o.chainId === r.chainId));
         const tronTon = cap.pairs.length
@@ -470,6 +472,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           linkKind: link.kind,
           supportedSources: [...offered, ...alphaRows],
           tronTon,
+          ...(offered !== standard ? { pyusd: PYUSD_NOTE } : {}),
           nativeMinUsd: quote?.nativeMinUsd && typeof quote.nativeMinUsd === 'object' ? quote.nativeMinUsd : null,
           // Live from MPP Router quote-invoice when it sends them, else the ORDER_CAP_USD fallback.
           nativeMaxUsd: liveNativeMaxUsd(quote, '8453', 'ETH') ?? NATIVE_MAX_USD,
@@ -534,7 +537,18 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           return fail('INVALID_EMAIL', 'email must be a valid email address (name@example.com). It is optional: omit it to continue without one.');
         }
         const token = tokenSymbol.trim().toUpperCase();
-        if (!isSupportedSource(chainId, token)) {
+        // PYUSD is accepted only when this invoice's quote lists it; otherwise it is as unsupported as any other token.
+        const pyusd = isPyusdSource(chainId, token);
+        let pyusdQuote: any = null;
+        if (pyusd) {
+          try {
+            const q = await ctx.api.quoteInvoice(parseCoinbaseLink(url).url);
+            if (pyusdListed(q, chainId, quoteSnapshot(q).callerPays)) pyusdQuote = q;
+          } catch {
+            pyusdQuote = null;
+          }
+        }
+        if (!isSupportedSource(chainId, token) && !pyusdQuote) {
           return fail('UNSUPPORTED_SOURCE', `${token} on ${chainName(chainId) ?? chainId} is not supported.`, { supportedSources: ALL_SOURCES });
         }
         // LTC, DOGE, BCH: the payer's refund address is mandatory (MPP Router verifies its checksum).
@@ -566,7 +580,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         if (alpha) return await createAlphaOrder(ctx.api, now, link, alpha, token, Boolean(email));
 
         // 1. fresh quote + payability (same checks as the CLI)
-        const quote = await ctx.api.quoteInvoice(link.url);
+        const quote = pyusdQuote ?? (await ctx.api.quoteInvoice(link.url));
         const snap = quoteSnapshot(quote);
         const p = derivePayable(snap, now());
         if (!p.payable) return fail(p.code!, p.reason!);
@@ -574,7 +588,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         // 1b. native coins: offered for this invoice, within the USD limits
         const native = isNativeSource(chainId, token);
         if (native) {
-          const offered = offeredSources(quote?.supportedSources);
+          const offered = withPyusd(offeredSources(quote?.supportedSources), quote, snap.callerPays);
           if (!isOffered(offered, chainId, token)) {
             return fail('NATIVE_NOT_OFFERED', `${token} on ${chainName(chainId)} is not offered for this invoice. Pick a coin from supportedSources.`, {
               supportedSources: offered,
@@ -614,6 +628,10 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const base = { rozoPaymentId, reused: Boolean(created?.reused), support: SUPPORT };
 
         if (fundsSeen(payment)) return fail('ORDER_ALREADY_FUNDED', FUNDS_SEEN_GUIDANCE, base);
+        // A PYUSD order in progress still reads payment_unpaid; its stage says that money was seen.
+        if (isPyusdOrder(payment) && pyusdTouched(pyusdStage(payment))) {
+          return fail('ORDER_ALREADY_FUNDED', 'This link already has a funded or in-flight Rozo order. Do NOT pay again; check payment_status.', base);
+        }
         if (moneyDetected(source, status) || unsettledPayin(payment)) {
           return fail('ORDER_ALREADY_FUNDED', 'This link already has a funded or in-flight Rozo order. Do NOT pay again; check payment_status.', base);
         }
@@ -630,6 +648,11 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           );
         }
 
+        if (pyusd) {
+          const problem = pyusdOrderProblem(payment, chainId, snap.callerPays);
+          if (problem) return fail('DEPOSIT_INCOMPLETE', `${problem} Do not fund it.`, base);
+        }
+
         const lightning = chainId === 'lightning';
         const address = str(source.receiverAddress, 128);
         const memo = str(source.receiverMemo, 128);
@@ -642,7 +665,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         if (isBlacklisted(address)) return fail('BLACKLIST_HIT', 'The deposit address matches a known compromised address. Do NOT send anything.', base);
 
         // 3b. amount in base units, with the token's on-chain decimals
-        const decimals = lightning ? null : tokenDecimals(chainId, token);
+        const decimals = lightning ? null : pyusd ? PYUSD_DECIMALS : tokenDecimals(chainId, token);
         const amountBaseUnits = decimals === null ? null : toBaseUnits(amount, decimals);
         if (native && amountBaseUnits === null) {
           return fail('DEPOSIT_INCOMPLETE', `The order amount ${amount} cannot be expressed in ${token} base units. Do not fund it.`, base);
@@ -695,6 +718,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             amountBaseUnits,
             native,
             exactOut: native || lightning,
+            ...(pyusd ? { tokenContract: PYUSD_CONTRACTS[chainId], etaSeconds: pyusdEta(quote, chainId), canTopUp: false } : {}),
             ...(needsRefund
               ? { beta: true, refundAddress, addressSingleUse: true, etaSeconds: ALL_SOURCES.find((s) => s.chainId === chainId)?.etaSeconds ?? null }
               : {}),
@@ -711,7 +735,9 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             memo ? 'Include the memo exactly as given (TEXT memo). Without it the funds will likely be lost.' : 'No memo is used for this deposit.',
             native
               ? 'This is a native coin order: the coin amount includes the service fee plus an FX spread. Pay it from the chain native balance, not a wrapped token.'
-              : 'The amount can exceed the invoice: it includes bridge and network fees.',
+              : pyusd
+                ? `Send only PYUSD, token contract deposit.tokenContract, in one payment that arrives as exactly ${amount} PYUSD after any fee of the sending app. In PayPal, choose to send to an external wallet and check that it shows the network ${chainName(chainId)}; on another network the payment will not reach this order. PayPal shows its own limits and fees. Never send PYUSD to the address of a USDC or USDT order. PYUSD takes longer to confirm than USDC (deposit.etaSeconds). A wrong amount cannot be topped up: a person checks it.`
+                : 'The amount can exceed the invoice: it includes bridge and network fees.',
             ...(needsRefund
               ? [
                   `Beta: this ${token} deposit address is single use. Send one payment only and never reuse it. If the conversion cannot complete, or part of the coin is not used, that ${token} is returned to the refund address ${refundAddress}. If you send from an exchange, make sure its withdrawal fee is not taken out of the amount.`,
@@ -768,11 +794,18 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const seen = fundsSeen(payment);
         // A refunded order was paid, also when no pay-in is recorded on it.
         const refunded = status === 'payment_refunded';
-        const funded = bridge ? bridgeMoneyDetected(payment) : bounced || refunded || seen || routerPaid || unsettled !== null || moneyDetected(source, status);
+        const anyMoney = bridge ? bridgeMoneyDetected(payment) : bounced || refunded || seen || routerPaid || unsettled !== null || moneyDetected(source, status);
+        const stage = !bridge && isPyusdOrder(payment) ? { at: pyusdStage(payment, router) } : null;
+        const funded = anyMoney || (stage !== null && pyusdTouched(stage.at));
+        const expiry = parseTime(payment?.expiresAt);
+        const pyusd = stage && !bounced && !refunded && !seen
+          ? pyusdState(stage.at, { settled, problem: unsettled !== null, money: anyMoney, pastExpiry: status === 'payment_expired' || expiry === null || expiry <= now() })
+          : null;
         return ok({
           rozoPaymentId: id,
           status,
           ...(bridge ? { state: bridge.state } : {}),
+          ...(stage ? { ...(pyusd ? { state: pyusd.state } : {}), pyusdStage: stage.at, canTopUp: false } : {}),
           moneyDetected: funded,
           coinbaseSettled: router ? Boolean(settled) : null,
           coinbaseStatus: str(router?.coinbase?.status),
@@ -791,11 +824,13 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             senderAddressMasked: mask(source.senderAddress),
           },
           // A bounced or refunded order is closed upstream, and funds already seen may cover the rest: never advertise a top-up then.
-          ...(unsettled ? { unsettledPayin: bounced || refunded || seen || noTopUp ? { ...unsettled, canTopUp: false } : unsettled } : {}),
+          ...(unsettled ? { unsettledPayin: bounced || refunded || seen || noTopUp || stage ? { ...unsettled, canTopUp: false } : unsettled } : {}),
           payout: { txHash: str(payment?.destination?.txHash, 200), confirmedAt: str(payment?.destination?.confirmedAt) },
           support: SUPPORT,
           guidance: bridge
             ? bridge.guidance
+            : pyusd
+            ? pyusd.guidance
             : settled
             ? (unsettled
               ? 'Done: the Coinbase invoice is settled. Nothing more to send, although this order itself received a different amount.'

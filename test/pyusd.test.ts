@@ -1,0 +1,152 @@
+import { describe, expect, it } from 'vitest';
+import { INTENTS_BASE, MPP_BASE } from '../src/api';
+import { handleMcp } from '../src/index';
+import baseline from './fixtures/pyusd-baseline.json';
+
+/**
+ * test/fixtures/pyusd-baseline.json holds the public texts and the answers below as recorded on commit dd0cd69, before
+ * any PYUSD code (SHA-256 of each text). A release that changes a public text on purpose updates its entry.
+ */
+const LINK = 'https://payments.coinbase.com/payment-links/pl_01TEST';
+const ID = '11111111-2222-3333-4444-555555555555';
+const ARB = '0x46850aD61C2B7d64d08c9C754F45254596696984';
+const ETH = '0x6c3ea9036406852006290770bedfcaba0e23a0e8';
+const ADDRESS = `0x${'ab'.repeat(20)}`;
+const FUTURE = '2099-01-01T00:00:00.000Z';
+
+type Opt = { quote?: Record<string, unknown>; quoteStatus?: number; create?: [number, unknown]; payment?: Record<string, unknown>; source?: Record<string, unknown>; router?: Record<string, unknown> };
+const LISTED = { supportedSources: { '1': ['USDC', 'USDT', 'PYUSD'], '42161': ['USDC', 'USDT', 'PYUSD'] }, sourceMeta: { 'PYUSD@42161': { eta_seconds: 1200, max_usd: 200 }, 'PYUSD@1': { eta_seconds: 960, max_usd: 200 } } };
+function mock(o: Opt = {}) {
+  const calls: string[] = [];
+  const bodies: any[] = [];
+  const fn = async (url: string, init?: RequestInit) => {
+    const json = (j: unknown, status = 200) => new Response(JSON.stringify(j), { status, headers: { 'content-type': 'application/json' } });
+    calls.push(url.split('?')[0]!);
+    if (url === `${MPP_BASE}/quote-invoice`) {
+      return o.quoteStatus
+        ? json({ code: 'X' }, o.quoteStatus)
+        : json({ linkId: 'pl_01TEST', merchant: 'OpenRouter', invoice: { amount: '5.00', fiat: 'USD' }, original: '5', serviceFee: '0.05', callerPays: '5.05', feeBps: 100, coinbasePayment: { status: 'ACTIVE', usageCount: 0, maxUsage: 1, preApprovalExpiry: FUTURE }, quoteReceipt: 'r', ...o.quote });
+    }
+    if (url === `${MPP_BASE}/create-invoice`) {
+      bodies.push(JSON.parse(String(init?.body)));
+      return o.create ? json(o.create[1], o.create[0]) : json({ rozoPaymentId: ID, reused: false });
+    }
+    if (url === `${INTENTS_BASE}/payments/${ID}`) {
+      return json({ status: 'payment_unpaid', appId: 'merchant_openrouter', expiresAt: FUTURE, source: { chainId: '42161', tokenSymbol: 'PYUSD', tokenAddress: ARB, receiverAddress: ADDRESS, amount: '5.050000', amountReceived: null, txHash: null, ...o.source }, pyusd: { stage: 'awaiting_payment', expectedRaw: '5050000' }, ...o.payment });
+    }
+    if (url.startsWith(`${MPP_BASE}/invoice-status`)) return json({ coinbase: { settled: false, status: 'ACTIVE' }, ...o.router });
+    return json({ error: 'unexpected' }, 500);
+  };
+  return { fn: fn as unknown as typeof fetch, calls, bodies };
+}
+async function rpc(method: string, params: unknown, fn: typeof fetch) {
+  const res = await handleMcp(new Request('https://mcp.rozo.ai/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) }), fn, {});
+  return (await res.json()) as any;
+}
+const tool = async (name: string, args: unknown, o: Opt = {}) => {
+  const m = mock(o);
+  const text = (await rpc('tools/call', { name, arguments: args }, m.fn)).result.content[0].text as string;
+  return { ...m, text, body: JSON.parse(text) };
+};
+const create = (chainId: string, o: Opt = {}, tokenSymbol = 'PYUSD') => tool('create_deposit_order', { url: LINK, chainId, tokenSymbol }, o);
+
+describe('while no quote lists PYUSD every public text and answer is byte-identical to before', () => {
+  const same = async (k: keyof typeof baseline, text: string) => {
+    const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    expect([...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join(''), k).toBe(baseline[k]);
+  };
+  it('tools, descriptions, schemas, server instructions and supported_coins', async () => {
+    await same('tools/list', JSON.stringify((await rpc('tools/list', {}, mock().fn)).result));
+    await same('initialize', JSON.stringify((await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } }, mock().fn)).result));
+    await same('supported_coins', (await tool('supported_coins', {}, { quote: LISTED })).text);
+    await same('payment_options', (await tool('payment_options', { coin: 'PYUSD', chain: 'arbitrum' })).text);
+  });
+  it('quote_invoice and create_deposit_order', async () => {
+    await same('quote', (await tool('quote_invoice', { url: LINK })).text);
+    await same('quote with sources', (await tool('quote_invoice', { url: LINK }, { quote: { supportedSources: { '1': ['USDC', 'ETH'], '42161': ['USDC'] } } })).text);
+    for (const c of ['1', '42161', '8453', '900'] as const) await same(`create PYUSD ${c}`, (await create(c)).text);
+    await same('create PYUSD, quote fails', (await create('1', { quoteStatus: 500 })).text);
+    await same('create PYUSD, bad link', (await tool('create_deposit_order', { url: 'https://example.com/x', chainId: '1', tokenSymbol: 'PYUSD' })).text);
+    await same('create USDC', (await create('42161', { source: { tokenSymbol: 'USDC', tokenAddress: '' }, payment: { pyusd: undefined } }, 'USDC')).text);
+    await same('status USDC', (await tool('payment_status', { rozoPaymentId: ID }, { source: { tokenSymbol: 'USDC' }, payment: { pyusd: undefined } })).text);
+  });
+});
+
+describe('PYUSD listed in the quote', () => {
+  it('quote_invoice adds it only on the chains that list it', async () => {
+    const one = (await tool('quote_invoice', { url: LINK }, { quote: { ...LISTED, supportedSources: { '1': ['USDC'], '42161': ['USDC', 'PYUSD'], '8453': ['PYUSD'] } } })).body;
+    const row = (id: string) => one.supportedSources.find((r: any) => r.chainId === id);
+    expect(row('42161')).toMatchObject({ tokenContracts: { PYUSD: ARB }, decimals: { PYUSD: 6 } });
+    for (const id of ['1', '8453', '900']) expect(row(id).tokens).not.toContain('PYUSD');
+    expect(one.pyusd).toContain('its own order');
+  });
+  it.each([['5.05', 200, true], ['200.00', 200, true], ['200.000001', 500, false], ['11', 10, false]])('limit: %s with max_usd %s', async (callerPays, max_usd, open) => {
+    const q = { ...LISTED, callerPays, sourceMeta: { 'PYUSD@42161': { max_usd }, 'PYUSD@1': { max_usd } } };
+    expect((await tool('quote_invoice', { url: LINK }, { quote: q })).text.includes(ARB)).toBe(open);
+  });
+  it.each([['42161', 'Arbitrum', ARB, 1200], ['1', 'Ethereum', ETH, 960]])('creates on %s with contract, exact amount and eta', async (chainId, chain, contract, etaSeconds) => {
+    const r = await create(chainId, { quote: LISTED, source: { chainId, tokenAddress: contract } });
+    expect(r.body.deposit).toMatchObject({ chainId, chain, tokenSymbol: 'PYUSD', receiverAddress: ADDRESS, memo: null, amount: '5.050000', decimals: 6, amountBaseUnits: '5050000', tokenContract: contract, etaSeconds, canTopUp: false });
+    const says = r.body.instructions.join(' ');
+    for (const s of [`network ${chain}`, 'one payment', 'Never send PYUSD to the address of a USDC or USDT order', 'PayPal shows its own limits']) expect(says).toContain(s);
+    expect(r.bodies).toHaveLength(1);
+    expect(r.bodies[0].source).toEqual({ chainId, tokenSymbol: 'PYUSD' });
+  });
+  it('a chain that the quote does not list stays unsupported and creates nothing', async () => {
+    const r = await create('1', { quote: { supportedSources: { '42161': ['PYUSD'] } } });
+    expect(r.body.error.code).toBe('UNSUPPORTED_SOURCE');
+    expect(r.bodies).toEqual([]);
+  });
+  it.each(['PYUSD_CHAIN_CLOSED', 'PYUSD_NOT_ELIGIBLE', 'PYUSD_ORDER_LIMIT', 'PYUSD_DAILY_LIMIT', 'PYUSD_USDC_UNAVAILABLE', 'PYUSD_INVOICE_EXPIRES_TOO_SOON', 'PYUSD_SWITCH_REFUSED', 'PYUSD_PAYER_LIMIT'])('refusal %s', async (code) => {
+    const status = code === 'PYUSD_SWITCH_REFUSED' ? 409 : 400;
+    const r = await create('42161', { quote: LISTED, create: [status, { ok: false, code, message: 'router text' }] });
+    expect(r.body).toMatchObject({ error: { code }, httpStatus: status });
+    expect(r.body.error.message).not.toBe('router text');
+    expect(r.text).not.toContain('receiverAddress');
+  });
+  it('a server error makes no claim that nothing was created', async () => {
+    const r = await create('42161', { quote: LISTED, create: [502, { code: 'PYUSD_USDC_UNAVAILABLE', message: 'upstream' }] });
+    expect(r.text).not.toContain('Nothing was created');
+  });
+  it.each([
+    ['another contract', { source: { tokenAddress: ETH } }], ['a memo', { source: { receiverMemo: '1' } }], ['not an EVM address', { source: { receiverAddress: 'So1' } }],
+    ['another amount', { source: { amount: '5.06' } }], ['another expected amount', { payment: { pyusd: { stage: 'awaiting_payment', expectedRaw: '1' } } }],
+    ['no stage', { payment: { pyusd: undefined } }], ['unknown stage', { payment: { pyusd: { stage: 'x' } } }],
+  ])('hands out no address: %s', async (_n, o) => {
+    const r = await create('42161', { quote: LISTED, ...o });
+    expect(r.body.error.code).toBe('DEPOSIT_INCOMPLETE');
+    expect(r.text).not.toContain(ADDRESS);
+  });
+  it('never hands out an order of another coin, in either direction', async () => {
+    expect((await create('42161', { quote: LISTED, source: { tokenSymbol: 'USDC' }, payment: { pyusd: undefined } })).body.error.code).toBe('REUSED_SOURCE_MISMATCH');
+    expect((await create('42161', { quote: LISTED }, 'USDC')).body.error.code).toBe('REUSED_SOURCE_MISMATCH');
+  });
+  it.each(['PYUSD', 'USDC'])('an order with a payment in progress is "do not pay again" for %s', async (token) => {
+    for (const stage of ['payin_seen', 'confirming', 'sweeping', 'paying_invoice', 'needs_review']) {
+      expect((await create('42161', { quote: LISTED, payment: { pyusd: { stage } } }, token)).body.error.code).toBe('ORDER_ALREADY_FUNDED');
+    }
+  });
+});
+
+describe('payment_status of a PYUSD order', () => {
+  const status = (o: Opt) => tool('payment_status', { rozoPaymentId: ID }, o).then((r) => r.body);
+  it.each([
+    ['awaiting_payment', 'awaiting_payment', false], ['payin_seen', 'started_unconfirmed', true], ['confirming', 'started_unconfirmed', true], ['sweeping', 'processing', true],
+    ['paying_invoice', 'processing', true], ['completed', 'completed', true], ['needs_review', 'needs_review', true], ['expired', 'expired', false],
+  ])('%s is %s', async (stage, state, money) => {
+    const s = await status({ payment: { pyusd: { stage } } });
+    expect(s).toMatchObject({ state, pyusdStage: stage, canTopUp: false, moneyDetected: money });
+    if (money) expect(s.guidance).toContain('Do NOT pay again');
+    if (state === 'needs_review') expect(s.guidance).toContain('hi@rozo.ai');
+    expect(s.guidance).not.toMatch(/refund/i);
+  });
+  it('the further stage wins; an exception or a mismatch is a review without a top up; no stage is unknown', async () => {
+    expect((await status({ router: { pyusd: { stage: 'confirming' } } })).state).toBe('started_unconfirmed');
+    expect((await status({ payment: { pyusd: { stage: 'confirming', exceptionKind: 'late' } } })).state).toBe('needs_review');
+    const m = await status({ payment: { amountMismatch: { direction: 'underpay', expectedAmount: '5.05', receivedAmount: '5', remainingAmount: '0.05', canTopUp: true } } });
+    expect([m.state, m.unsettledPayin.canTopUp]).toEqual(['needs_review', false]);
+    expect((await status({ payment: { pyusd: undefined } })).state).toBe('unknown');
+    expect((await status({ payment: { expiresAt: '2020-01-01T00:00:00Z' } })).guidance).toContain('Do not send anything now');
+    expect((await status({ router: { coinbase: { settled: true } } })).state).toBe('completed');
+  });
+});
