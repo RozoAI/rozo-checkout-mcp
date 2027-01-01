@@ -22,7 +22,8 @@ const TIMEOUT_MS = 20_000;
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
 export class UpstreamError extends Error {
-  constructor(public code: string, message: string, public httpStatus: number | null) {
+  /** `body`: the parsed error body, for callers that know which of its fields are safe to pass on. */
+  constructor(public code: string, message: string, public httpStatus: number | null, public body: any = null) {
     super(message);
   }
 }
@@ -96,7 +97,7 @@ async function request(fetchFn: FetchLike, method: 'GET' | 'POST', url: string, 
       (typeof json?.error === 'string' && json.error) ||
       (typeof json?.error?.message === 'string' && json.error.message) ||
       `HTTP ${status}`;
-    throw new UpstreamError(short(code, 64), short(message), status);
+    throw new UpstreamError(short(code, 64), short(message), status, json);
   }
   if (json === null || typeof json !== 'object') {
     throw new UpstreamError('HTTP_BAD_JSON', 'Upstream returned a non-JSON body.', status);

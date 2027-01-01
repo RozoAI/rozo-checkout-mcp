@@ -42,7 +42,7 @@ import {
   unsettledGuidance,
   unsettledPayin,
 } from './order-state';
-import { PYUSD_CONTRACTS, PYUSD_DECIMALS, PYUSD_NOTE, isPyusdOrder, isPyusdSource, pyusdEta, pyusdListed, pyusdOrderProblem, pyusdRefusal, pyusdStage, pyusdState, pyusdTouched, withPyusd } from './pyusd';
+import { PYUSD_CONTRACTS, PYUSD_DECIMALS, PYUSD_NOTE, isPyusdOrder, isPyusdSource, pyusdEta, pyusdCreateFailure, pyusdListed, pyusdOrderProblem, pyusdStage, pyusdState, pyusdTouched, withPyusd } from './pyusd';
 import { SUPPORT, normalizeContactEmail } from './support';
 import { paymentOptions } from './payment-options';
 import { NOT_FOUND_MESSAGE, findMerchant, listMerchants, loadDirectory, resolveMerchant } from './merchants';
@@ -70,7 +70,7 @@ function fail(code: string, message: string, extra: Record<string, unknown> = {}
 
 function fromError(err: unknown): ToolResult {
   if (err instanceof InputError) return fail(err.code, err.message);
-  if (err instanceof UpstreamError) return fail(err.code, pyusdRefusal(err.code, err.httpStatus) ?? err.message, { httpStatus: err.httpStatus });
+  if (err instanceof UpstreamError) return fail(err.code, err.message, { httpStatus: err.httpStatus });
   return fail('INTERNAL', 'Unexpected error.');
 }
 
@@ -618,11 +618,21 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           src: ctx.src,
           email,
           ...(needsRefund ? { refundAddress } : {}),
+        }).catch((err: unknown) => {
+          const why = err instanceof UpstreamError ? pyusdCreateFailure(pyusd, err) : null;
+          if (!why) throw err;
+          return { failed: fail((err as UpstreamError).code, why.message, { httpStatus: (err as UpstreamError).httpStatus, ...why.extra }) };
         });
+        if (created?.failed) return created.failed as ToolResult;
         const rozoPaymentId = assertRozoPaymentId(created?.rozoPaymentId);
 
         // 3. authoritative deposit details
-        const payment = await ctx.api.getPayment(rozoPaymentId);
+        const payment = await ctx.api.getPayment(rozoPaymentId).catch((err: unknown) => {
+          const why = err instanceof UpstreamError && pyusd ? pyusdCreateFailure(true, { ...err, message: err.message, httpStatus: null, body: { rozoPaymentId } }) : null;
+          if (!why) throw err;
+          return { failed: fail((err as UpstreamError).code, why.message, { httpStatus: (err as UpstreamError).httpStatus, ...why.extra }) };
+        });
+        if (payment?.failed) return payment.failed as ToolResult;
         const source = payment?.source ?? {};
         const status = str(payment?.status);
         const base = { rozoPaymentId, reused: Boolean(created?.reused), support: SUPPORT };
@@ -798,7 +808,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const stage = !bridge && isPyusdOrder(payment) ? { at: pyusdStage(payment, router) } : null;
         const funded = anyMoney || (stage !== null && pyusdTouched(stage.at));
         const expiry = parseTime(payment?.expiresAt);
-        const pyusd = stage && !bounced && !refunded && !seen
+        const pyusd = stage && (stage.at === 'needs_review' || (!bounced && !refunded && !seen))
           ? pyusdState(stage.at, { settled, problem: unsettled !== null, money: anyMoney, pastExpiry: status === 'payment_expired' || expiry === null || expiry <= now() })
           : null;
         return ok({

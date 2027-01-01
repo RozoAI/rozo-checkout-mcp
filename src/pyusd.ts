@@ -68,9 +68,33 @@ const REFUSALS: Record<string, string> = {
   PYUSD_PAYER_LIMIT: 'Too many unpaid PYUSD orders are open. Nothing was created. Wait for them to expire, or use another coin.',
 };
 
-/** The message for a PYUSD refusal of the router (4xx only: after a server error an order may exist), or null. */
-export function pyusdRefusal(code: string, httpStatus: number | null): string | null {
-  return httpStatus !== null && httpStatus >= 400 && httpStatus < 500 && Object.hasOwn(REFUSALS, code) ? REFUSALS[code]! : null;
+const EXISTS =
+  'This payment link already has a PYUSD order, but it cannot be paid right now. Do not send anything to it. If it was already paid, do NOT pay again; check payment_status with rozoPaymentId. If not, ask for a new payment link.';
+const UNREAD = `This payment link already has an order, but its progress could not be read. Do NOT pay (again) and do not create another order. Check payment_status with rozoPaymentId, or retry in a few seconds. If a payment was sent and this stays so, contact ${SUPPORT.email}.`;
+const MAYBE =
+  'No clear answer: a PYUSD order may exist for this payment link. Do not pay anything yet. Check the status before you retry: payment_status if you have a rozoPaymentId, otherwise quote_invoice to see that the invoice is still unpaid. Then retry with the same chain and token only, which returns the existing order instead of a second one.';
+
+/**
+ * What to say when create-invoice failed and PYUSD is on either side: asked for, or the coin of the order in the way.
+ * Null for every other create. "Nothing was created" only when the router names no order; the order id is passed on.
+ */
+export function pyusdCreateFailure(asked: boolean, err: { code: string; message: string; httpStatus: number | null; body: any }): { message: string; extra: Record<string, unknown> } | null {
+  const b = err.body && typeof err.body === 'object' ? err.body : {};
+  const refusal = Object.hasOwn(REFUSALS, err.code);
+  if (!asked && !refusal && !b.pyusd && b.existingOrder?.source?.tokenSymbol !== PYUSD) return null;
+  const id = typeof b.rozoPaymentId === 'string' && /^[0-9a-f-]{36}$/i.test(b.rozoPaymentId) ? b.rozoPaymentId : null;
+  const exists = id !== null || b.orderExists === true;
+  const src = b.existingOrder?.source;
+  const extra = {
+    ...(id ? { rozoPaymentId: id } : {}),
+    ...(exists ? { orderExists: true } : {}),
+    ...(typeof src?.tokenSymbol === 'string' ? { existingOrder: { tokenSymbol: src.tokenSymbol.slice(0, 12), chainId: String(src.chainId ?? '').slice(0, 12) } } : {}),
+    ...(b.pyusd ? { pyusdStage: pyusdStage({ pyusd: b.pyusd }) } : {}),
+  };
+  const known = err.httpStatus !== null && err.httpStatus >= 400 && err.httpStatus < 500;
+  if (!known) return { message: exists ? UNREAD : MAYBE, extra };
+  if (!refusal) return { message: err.message, extra };
+  return { message: exists && err.code !== 'PYUSD_SWITCH_REFUSED' ? EXISTS : REFUSALS[err.code]!, extra };
 }
 
 // ---------------------------------------------------------------- the order
@@ -114,10 +138,14 @@ export function pyusdOrderProblem(payment: any, chainId: string, callerPays: str
 type State = 'awaiting_payment' | 'started_unconfirmed' | 'processing' | 'completed' | 'needs_review' | 'expired' | 'unknown';
 const REVIEW = `A person needs to check this PYUSD payment. Do NOT pay again and do not create a new order for this bill. Contact ${SUPPORT.email} with the order id (rozoPaymentId).`;
 
-/** payment_status for a PYUSD order. `problem`: money arrived and did not settle it, or an unreadable amount. */
+/**
+ * payment_status for a PYUSD order. `problem`: money arrived and did not settle it, or an unreadable amount. A review
+ * comes first, also when the invoice was settled another way: this payment still needs a person. A settled invoice ends
+ * an order that saw no money; an order in progress is done only at stage completed.
+ */
 export function pyusdState(stage: PyusdStage | null, f: { settled: boolean; problem: boolean; money: boolean; pastExpiry: boolean }): { state: State; guidance: string } {
-  if (f.settled) return { state: 'completed', guidance: 'Done: the Coinbase invoice is settled. Do NOT pay this order.' };
   if (f.problem || stage === 'needs_review' || (stage === 'expired' && f.money)) return { state: 'needs_review', guidance: REVIEW };
+  if (f.settled && !f.money && (stage === 'awaiting_payment' || stage === 'expired')) return { state: 'completed', guidance: 'Done: the Coinbase invoice is settled. Do NOT pay this order.' };
   switch (stage) {
     case 'payin_seen':
     case 'confirming':

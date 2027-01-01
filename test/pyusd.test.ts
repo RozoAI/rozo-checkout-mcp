@@ -14,7 +14,7 @@ const ETH = '0x6c3ea9036406852006290770bedfcaba0e23a0e8';
 const ADDRESS = `0x${'ab'.repeat(20)}`;
 const FUTURE = '2099-01-01T00:00:00.000Z';
 
-type Opt = { quote?: Record<string, unknown>; quoteStatus?: number; create?: [number, unknown]; payment?: Record<string, unknown>; source?: Record<string, unknown>; router?: Record<string, unknown> };
+type Opt = { quote?: Record<string, unknown>; quoteStatus?: number; create?: [number, unknown]; payment?: Record<string, unknown>; source?: Record<string, unknown>; router?: Record<string, unknown>; hang?: string };
 const LISTED = { supportedSources: { '1': ['USDC', 'USDT', 'PYUSD'], '42161': ['USDC', 'USDT', 'PYUSD'] }, sourceMeta: { 'PYUSD@42161': { eta_seconds: 1200, max_usd: 200 }, 'PYUSD@1': { eta_seconds: 960, max_usd: 200 } } };
 function mock(o: Opt = {}) {
   const calls: string[] = [];
@@ -22,6 +22,7 @@ function mock(o: Opt = {}) {
   const fn = async (url: string, init?: RequestInit) => {
     const json = (j: unknown, status = 200) => new Response(JSON.stringify(j), { status, headers: { 'content-type': 'application/json' } });
     calls.push(url.split('?')[0]!);
+    if (o.hang && url.includes(o.hang)) throw new TypeError('fetch failed');
     if (url === `${MPP_BASE}/quote-invoice`) {
       return o.quoteStatus
         ? json({ code: 'X' }, o.quoteStatus)
@@ -104,9 +105,41 @@ describe('PYUSD listed in the quote', () => {
     expect(r.body.error.message).not.toBe('router text');
     expect(r.text).not.toContain('receiverAddress');
   });
-  it('a server error makes no claim that nothing was created', async () => {
-    const r = await create('42161', { quote: LISTED, create: [502, { code: 'PYUSD_USDC_UNAVAILABLE', message: 'upstream' }] });
+  it.each(['PYUSD_CHAIN_CLOSED', 'PYUSD_INVOICE_EXPIRES_TOO_SOON', 'PYUSD_SWITCH_REFUSED'])('%s about an existing order names it and never says that nothing was created', async (code) => {
+    const r = await create('42161', { quote: LISTED, create: [code === 'PYUSD_SWITCH_REFUSED' ? 409 : 400, { ok: false, code, message: 'm', rozoPaymentId: ID, orderExists: true, existingOrder: { source: { tokenSymbol: 'PYUSD', chainId: '42161' } }, pyusd: { stage: 'awaiting_payment' } }] });
+    expect(r.body).toMatchObject({ error: { code }, rozoPaymentId: ID, orderExists: true, existingOrder: { tokenSymbol: 'PYUSD', chainId: '42161' }, pyusdStage: 'awaiting_payment' });
     expect(r.text).not.toContain('Nothing was created');
+    expect(r.body.error.message).toContain('do NOT pay again');
+  });
+  it('a USDC create with a PYUSD order in the way: the order is named, no address', async () => {
+    for (const [status, code] of [[409, 'PYUSD_SWITCH_REFUSED'], [409, 'ORDER_ALREADY_ACTIVE'], [409, 'PAYMENT_DETECTED'], [503, 'SERVICE_UNAVAILABLE']] as const) {
+      const r = await create('42161', { create: [status, { code, message: 'Do not pay again.', rozoPaymentId: ID, orderExists: true, pyusd: { stage: 'confirming' } }] }, 'USDC');
+      expect(r.body).toMatchObject({ error: { code }, httpStatus: status, rozoPaymentId: ID, pyusdStage: 'confirming' });
+      expect(r.text).not.toContain(ADDRESS);
+    }
+  });
+  it('the same errors without PYUSD on either side are unchanged', async () => {
+    for (const [status, code] of [[409, 'ORDER_ALREADY_ACTIVE'], [503, 'SERVICE_UNAVAILABLE']] as const) {
+      expect((await create('42161', { create: [status, { code, message: 'm', rozoPaymentId: ID }] }, 'USDC')).body).toEqual({ error: { code, message: 'm' }, httpStatus: status });
+    }
+  });
+  it('a server error, a timeout or an unreadable answer: an order may exist, check before a retry', async () => {
+    for (const create_ of [[502, { code: 'PYUSD_USDC_UNAVAILABLE', message: 'upstream' }], [503, { code: 'X' }], [200, null]] as Array<[number, unknown]>) {
+      const r = await create('42161', { quote: LISTED, create: create_ });
+      expect(r.body.error.message).toContain('may exist');
+      expect(r.body.error.message).toContain('before you retry');
+      expect(r.text).not.toContain('Nothing was created');
+    }
+    const r = await create('42161', { quote: LISTED, hang: 'create-invoice' });
+    expect([r.body.error.code, r.body.error.message.includes('may exist')]).toEqual(['HTTP_UNREACHABLE', true]);
+    const p = await create('42161', { quote: LISTED, hang: '/payments/' });
+    expect(p.body).toMatchObject({ rozoPaymentId: ID, orderExists: true });
+    expect(p.body.error.message).toContain('do not create another order');
+  });
+  it('an order whose progress the router cannot read (503): do not pay, do not create another', async () => {
+    const r = await create('42161', { quote: LISTED, create: [503, { code: 'SERVICE_UNAVAILABLE', retryable: true, orderExists: true, rozoPaymentId: ID }] });
+    expect(r.body).toMatchObject({ rozoPaymentId: ID, orderExists: true });
+    expect(r.body.error.message).toContain('do not create another order');
   });
   it.each([
     ['another contract', { source: { tokenAddress: ETH } }], ['a memo', { source: { receiverMemo: '1' } }], ['not an EVM address', { source: { receiverAddress: 'So1' } }],
@@ -148,5 +181,15 @@ describe('payment_status of a PYUSD order', () => {
     expect((await status({ payment: { pyusd: undefined } })).state).toBe('unknown');
     expect((await status({ payment: { expiresAt: '2020-01-01T00:00:00Z' } })).guidance).toContain('Do not send anything now');
     expect((await status({ router: { coinbase: { settled: true } } })).state).toBe('completed');
+  });
+  it('the invoice was settled while this order had money: a review keeps its support contact, progress is not "done"', async () => {
+    const router = { coinbase: { settled: true, status: 'ACTIVE' } };
+    for (const payment of [{ pyusd: { stage: 'needs_review' } }, { pyusd: { stage: 'needs_review' }, status: 'payment_payin_completed' }, { pyusd: { stage: 'confirming', exceptionKind: 'late' } }, { pyusd: { stage: 'needs_review' }, fundsDetected: true }]) {
+      const s = await status({ router, payment });
+      expect([s.state, s.guidance.includes('hi@rozo.ai'), s.guidance.includes('Done')]).toEqual(['needs_review', true, false]);
+    }
+    expect((await status({ router, payment: { pyusd: { stage: 'paying_invoice' } } })).state).toBe('processing');
+    expect((await status({ router, payment: { pyusd: { stage: 'completed' } } })).state).toBe('completed');
+    expect((await status({ payment: { status: 'payment_payin_completed', pyusd: { stage: 'sweeping' } } })).state).toBe('processing');
   });
 });
