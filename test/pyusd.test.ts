@@ -153,9 +153,23 @@ describe('PYUSD listed in the quote', () => {
     const r = await create('42161', { quote: LISTED, create: [409, b] }, token);
     expect(r.body).toMatchObject({ error: { code }, httpStatus: 409, rozoPaymentId: ID, pyusdStage: (b.pyusd as any).exceptionKind ? 'needs_review' : (b.pyusd as any).stage });
     const m = r.body.error.message as string;
+    if (b.reason) {
+      expect(m).toBe('A payment was found on this order. Do NOT pay again. Contact hi@rozo.ai with the order id.');
+      return;
+    }
     for (const part of ['NOT pay again', 'Keep the order id (rozoPaymentId) and call payment_status', 'A new payment link helps only after this order has expired or completed.']) expect(m).toContain(part);
     expect(m).not.toMatch(/ask the user|ask for a new|create an order|another coin/i);
     expect(r.text).not.toContain(ADDRESS);
+  });
+  it.each(['USDC', 'PYUSD'])('an order that may be PYUSD, asked for %s: no pay, no new link, payment_status', async (token) => {
+    const sw = both('PYUSD_SWITCH_REFUSED', 'm');
+    for (const b of [sw, { ...sw, orderExists: true, pyusdPossible: true }, { ...sw, ...ids }, { ...both('ORDER_ALREADY_ACTIVE', 'm'), ...ids, pyusdPossible: true }]) {
+      const m = (await create('42161', { quote: LISTED, create: [409, b] }, token)).body.error.message as string;
+      for (const part of ['may be a PYUSD order', 'Do NOT pay', 'do not create a new payment link', 'payment_status']) expect(m).toContain(part);
+      expect(m).not.toMatch(/from a new payment link|another coin/);
+    }
+    const funded = await create('42161', { quote: LISTED, create: [409, { ...both('ORDER_ALREADY_ACTIVE', 'm'), ...ids, ...py('expired'), reason: 'previous_order_funds_found' }] }, token);
+    expect(funded.body.error.message).toContain('A payment was found on this order.');
   });
   it('asked for PYUSD while the order in the way is in another coin: as before, a new link is the way on', async () => {
     const r = await create('42161', { quote: LISTED, create: [409, { ...both('PYUSD_SWITCH_REFUSED', 'm'), ...ids, orderExists: true, status: 'payment_unpaid', existingOrder: { source: { tokenSymbol: 'USDC', chainId: '8453' } } }] });

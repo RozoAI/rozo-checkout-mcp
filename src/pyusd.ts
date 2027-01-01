@@ -87,6 +87,11 @@ const existing = (id: string | null, seen: boolean): string =>
     : 'This payment link already has a PYUSD order. It cannot be switched, replaced or paid with this call. Do not send anything now, and do NOT pay again. ') +
   (id ? 'Keep the order id (rozoPaymentId) and call payment_status with it. ' : '') +
   'A new payment link helps only after this order has expired or completed.';
+/** The router names an order without saying which coin it is in, and PYUSD is possible. */
+const possible = (id: string | null): string =>
+  'An order already exists on this payment link, and it may be a PYUSD order. Do NOT pay (again), and do not create a new payment link. ' +
+  (id ? 'Call payment_status with the order id (rozoPaymentId).' : `Call payment_status with the order id (rozoPaymentId) of the earlier create_deposit_order answer, or contact ${SUPPORT.email}.`);
+const FUNDED = `A payment was found on this order. Do NOT pay again. Contact ${SUPPORT.email} with the order id.`;
 const UNREAD = `This payment link already has an order, but its progress could not be read. Do NOT pay (again) and do not create another order. Check payment_status with rozoPaymentId, or retry in a few seconds. If a payment was sent and this stays so, contact ${SUPPORT.email}.`;
 const MAYBE =
   'No clear answer: a PYUSD order may exist for this payment link. Do not pay anything yet. Check the status before you retry: payment_status if you have a rozoPaymentId, otherwise quote_invoice to see that the invoice is still unpaid. Then retry with the same chain and token only, which returns the existing order instead of a second one.';
@@ -99,10 +104,12 @@ export function pyusdCreateFailure(asked: boolean, err: { code: string; message:
   const b = err.body && typeof err.body === 'object' ? err.body : {};
   const refusal = Object.hasOwn(REFUSALS, err.code);
   const marked = isPyusdOrder({ source: b.existingOrder?.source, pyusd: b.pyusd });
-  if (!asked && !refusal && !marked) return null;
+  const src = b.existingOrder?.source;
+  const other = typeof src?.tokenSymbol === 'string' && !marked;
+  const maybe = b.pyusdPossible === true && !other;
+  if (!asked && !refusal && !marked && !maybe) return null;
   const id = typeof b.rozoPaymentId === 'string' && /^[0-9a-f-]{36}$/i.test(b.rozoPaymentId) ? b.rozoPaymentId : null;
   const exists = id !== null || b.orderExists === true;
-  const src = b.existingOrder?.source;
   const extra = {
     ...(id ? { rozoPaymentId: id } : {}),
     ...(exists ? { orderExists: true } : {}),
@@ -111,10 +118,12 @@ export function pyusdCreateFailure(asked: boolean, err: { code: string; message:
   };
   const known = err.httpStatus !== null && err.httpStatus >= 400 && err.httpStatus < 500;
   if (!known) return { message: exists ? UNREAD : MAYBE, extra };
-  // The order in the way is PYUSD: by its marks, or because only another coin asked can be refused a switch, or because
-  // this refusal names an order without saying that it is in another coin.
-  const other = typeof src?.tokenSymbol === 'string' && !marked;
-  if (marked || (refusal && !other && (exists || !asked))) return { message: existing(id, err.code === 'PAYMENT_DETECTED'), extra };
+  // Money found on an earlier order of the link: a person has to look at it, no wait for an expiry helps.
+  if ((marked || maybe) && String(b.reason ?? '').startsWith('previous_order_fund')) return { message: FUNDED, extra };
+  if (marked) return { message: existing(id, err.code === 'PAYMENT_DETECTED'), extra };
+  // A switch is only refused because of an order. The other codes mean one only when the answer says so, or when PYUSD
+  // was not asked for; else nothing was created.
+  if (maybe || (refusal && !other && (exists || !asked || err.code === 'PYUSD_SWITCH_REFUSED'))) return { message: possible(id), extra };
   return { message: refusal ? REFUSALS[err.code]! : err.message, extra };
 }
 
