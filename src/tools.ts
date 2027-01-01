@@ -42,7 +42,7 @@ import {
   unsettledGuidance,
   unsettledPayin,
 } from './order-state';
-import { PYUSD_CONTRACTS, PYUSD_DECIMALS, PYUSD_NOTE, isPyusdOrder, isPyusdSource, pyusdEta, pyusdCreateFailure, pyusdListed, pyusdOrderProblem, pyusdStage, pyusdState, pyusdTouched, withPyusd } from './pyusd';
+import { PYUSD_CONTRACTS, PYUSD_DECIMALS, PYUSD_NOTE, isPyusdOrder, isPyusdSource, pyusdEta, pyusdCreateFailure, pyusdListed, pyusdOrderProblem, pyusdPayable, pyusdStage, pyusdState, pyusdTouched, withPyusd } from './pyusd';
 import { SUPPORT, normalizeContactEmail } from './support';
 import { paymentOptions } from './payment-options';
 import { NOT_FOUND_MESSAGE, findMerchant, listMerchants, loadDirectory, resolveMerchant } from './merchants';
@@ -809,7 +809,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const funded = anyMoney || (stage !== null && pyusdTouched(stage.at));
         const expiry = parseTime(payment?.expiresAt);
         const pyusd = stage && (stage.at === 'needs_review' || (!bounced && !refunded && !seen))
-          ? pyusdState(stage.at, { settled, problem: unsettled !== null, money: anyMoney, pastExpiry: status === 'payment_expired' || expiry === null || expiry <= now() })
+          ? pyusdState(stage.at, { settled, problem: unsettled !== null, money: anyMoney, pastExpiry: status === 'payment_expired' || expiry === null || expiry <= now(), payable: pyusdPayable(payment, router) })
           : null;
         return ok({
           rozoPaymentId: id,

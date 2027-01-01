@@ -123,6 +123,9 @@ export function pyusdStage(payment: any, router: any = null): PyusdStage | null 
   return STAGES[at] ?? null;
 }
 
+/** Intents says that the order can be paid now, and the router, when it says anything, agrees. Missing is no. */
+export const pyusdPayable = (payment: any, router: any = null): boolean => payment?.pyusd?.payable === true && (router?.pyusd?.payable ?? true) === true;
+
 /** Money was seen, or a person has the order. */
 export const pyusdTouched = (stage: PyusdStage | null): boolean => stage !== null && stage !== 'awaiting_payment' && stage !== 'expired';
 
@@ -130,7 +133,7 @@ const CHECKING = `Checking the order: do not pay now, and do NOT pay again if yo
 
 /**
  * Why the details of a PYUSD order must not be handed out, or null. Every fact must be stated by the order and fit:
- * coin, chain, pinned contract, address, amount, expected amount and stage. A missing one is never assumed.
+ * coin, chain, pinned contract, address, amount, expected amount, stage and `payable`. A missing one is never assumed.
  */
 export function pyusdOrderProblem(payment: any, chainId: string, callerPays: string | null): string | null {
   const s = payment?.source ?? {};
@@ -139,6 +142,7 @@ export function pyusdOrderProblem(payment: any, chainId: string, callerPays: str
   const no = (why: string) => `${why} ${CHECKING}`;
   if (!isPyusdOrder(payment) || String(s.chainId ?? '') !== chainId) return no('The order is not a PYUSD order on this chain.');
   if (pyusdStage(payment) !== 'awaiting_payment' || p.exceptionKind) return no('The order does not say that it is waiting for a PYUSD payment.');
+  if (!pyusdPayable(payment)) return no('The order does not say that it can be paid now.');
   if (!text(s.tokenAddress)) return no('The order does not name its token contract.');
   if (text(s.tokenAddress).toLowerCase() !== PYUSD_CONTRACTS[chainId]?.toLowerCase()) return no('The order names another token contract.');
   if (!/^0x[0-9a-fA-F]{40}$/.test(text(s.receiverAddress)) || s.receiverMemo) return no('The order has no plain deposit address of its own.');
@@ -157,7 +161,7 @@ const REVIEW = `A person needs to check this PYUSD payment. Do NOT pay again and
  * comes first, also when the invoice was settled another way: this payment still needs a person. A settled invoice ends
  * an order that saw no money; an order in progress is done only at stage completed.
  */
-export function pyusdState(stage: PyusdStage | null, f: { settled: boolean; problem: boolean; money: boolean; pastExpiry: boolean }): { state: State; guidance: string } {
+export function pyusdState(stage: PyusdStage | null, f: { settled: boolean; problem: boolean; money: boolean; pastExpiry: boolean; payable: boolean }): { state: State; guidance: string } {
   if (f.problem || stage === 'needs_review' || (stage === 'expired' && f.money)) return { state: 'needs_review', guidance: REVIEW };
   if (f.settled && !f.money && (stage === 'awaiting_payment' || stage === 'expired')) return { state: 'completed', guidance: 'Done: the Coinbase invoice is settled. Do NOT pay this order.' };
   switch (stage) {
@@ -173,6 +177,7 @@ export function pyusdState(stage: PyusdStage | null, f: { settled: boolean; prob
       return { state: 'expired', guidance: 'Expired unfunded. Do not send anything to this order; create a fresh order if needed.' };
     case 'awaiting_payment':
       if (f.money) return { state: 'started_unconfirmed', guidance: 'Funds detected. Do NOT pay again; poll again in about 60 seconds.' };
+      if (!f.pastExpiry && !f.payable) return { state: 'awaiting_payment', guidance: `This order cannot be paid right now. ${CHECKING}` };
       return f.pastExpiry
         ? { state: 'awaiting_payment', guidance: 'The time to pay has passed. Do not send anything now. If you already paid, do NOT pay again; poll again in about 60 seconds.' }
         : { state: 'awaiting_payment', guidance: 'Awaiting deposit. PYUSD takes longer to confirm than USDC. If you already sent it, do NOT pay again. Poll again in about 60 seconds.' };

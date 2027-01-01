@@ -33,7 +33,7 @@ function mock(o: Opt = {}) {
       return o.create ? json(o.create[1], o.create[0]) : json({ rozoPaymentId: ID, reused: false });
     }
     if (url === `${INTENTS_BASE}/payments/${ID}`) {
-      return json({ status: 'payment_unpaid', appId: 'merchant_openrouter', expiresAt: FUTURE, source: { chainId: '42161', tokenSymbol: 'PYUSD', tokenAddress: ARB, receiverAddress: ADDRESS, amount: '5.050000', amountReceived: null, txHash: null, ...o.source }, pyusd: { stage: 'awaiting_payment', expectedRaw: '5050000' }, ...o.payment });
+      return json({ status: 'payment_unpaid', appId: 'merchant_openrouter', expiresAt: FUTURE, source: { chainId: '42161', tokenSymbol: 'PYUSD', tokenAddress: ARB, receiverAddress: ADDRESS, amount: '5.050000', amountReceived: null, txHash: null, ...o.source }, pyusd: { stage: 'awaiting_payment', expectedRaw: '5050000', payable: true }, ...o.payment });
     }
     if (url.startsWith(`${MPP_BASE}/invoice-status`)) return json({ coinbase: { settled: false, status: 'ACTIVE' }, ...o.router });
     return json({ error: 'unexpected' }, 500);
@@ -153,9 +153,10 @@ describe('PYUSD listed in the quote', () => {
   });
   it.each([
     ['another contract', { source: { tokenAddress: ETH } }], ['a memo', { source: { receiverMemo: '1' } }], ['not an EVM address', { source: { receiverAddress: 'So1' } }],
-    ['another amount', { source: { amount: '5.06' } }], ['another expected amount', { payment: { pyusd: { stage: 'awaiting_payment', expectedRaw: '1' } } }],
+    ['another amount', { source: { amount: '5.06' } }], ['another expected amount', { payment: { pyusd: { stage: 'awaiting_payment', expectedRaw: '1', payable: true } } }],
     ['no contract', { source: { tokenAddress: null } }], ['an empty contract', { source: { tokenAddress: '' } }], ['no address', { source: { receiverAddress: null } }], ['no amount', { source: { amount: null } }],
-    ['no expected amount', { payment: { pyusd: { stage: 'awaiting_payment' } } }], ['no stage but an expected amount', { payment: { pyusd: { expectedRaw: '5050000' } } }],
+    ['no expected amount', { payment: { pyusd: { stage: 'awaiting_payment', payable: true } } }], ['no stage but an expected amount', { payment: { pyusd: { expectedRaw: '5050000', payable: true } } }],
+    ...[false, undefined, null, 'true'].map((payable) => [`payable ${payable}`, { payment: { pyusd: { stage: 'awaiting_payment', expectedRaw: '5050000', payable } } }] as [string, Opt]),
     ['no stage', { payment: { pyusd: undefined } }], ['unknown stage', { payment: { pyusd: { stage: 'x' } } }],
   ])('hands out no address: %s', async (_n, o) => {
     const r = await create('42161', { quote: LISTED, ...o });
@@ -186,6 +187,16 @@ describe('payment_status of a PYUSD order', () => {
     if (money) expect(s.guidance).toContain('Do NOT pay again');
     if (state === 'needs_review') expect(s.guidance).toContain('hi@rozo.ai');
     expect(s.guidance).not.toMatch(/refund/i);
+  });
+  it('not payable now: says so, and never "awaiting deposit"', async () => {
+    const p = { stage: 'awaiting_payment', expectedRaw: '5050000' };
+    for (const o of [{ payment: { pyusd: { ...p, payable: false } } }, { payment: { pyusd: p } }, { router: { pyusd: { ...p, payable: false } } }]) {
+      const s = await status(o);
+      expect(s.guidance).toContain('cannot be paid right now');
+      expect(s.guidance).toContain('do NOT pay again');
+      expect(JSON.stringify(s)).not.toContain(ADDRESS);
+    }
+    expect((await status({ router: { pyusd: p } })).guidance).toContain('Awaiting deposit');
   });
   it('the further stage wins; an exception or a mismatch is a review without a top up; no stage is unknown', async () => {
     expect((await status({ router: { pyusd: { stage: 'confirming' } } })).state).toBe('started_unconfirmed');
