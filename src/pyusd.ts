@@ -25,20 +25,24 @@ export function isPyusdSource(chainId: string, token: string): boolean {
   return token === PYUSD && Object.hasOwn(PYUSD_CONTRACTS, chainId);
 }
 
-/** The quote lists PYUSD on this chain and the total is within the order limit. */
+/**
+ * The quote lists PYUSD on this chain, with its limit (`max_raw`, base units) and waiting time, and the total is within
+ * the limit. A listing without both is not an offer. Integers only.
+ */
 export function pyusdListed(quote: any, chainId: string, callerPays: string | null): boolean {
   const tokens = quote?.supportedSources?.[chainId];
   if (!Object.hasOwn(PYUSD_CONTRACTS, chainId) || !Array.isArray(tokens) || !tokens.includes(PYUSD)) return false;
   const raw = callerPays === null ? null : toBaseUnits(callerPays, PYUSD_DECIMALS);
   if (raw === null || raw === '0' || BigInt(raw) > MAX_RAW) return false;
-  const max = meta(quote, chainId).max_usd;
-  return !(typeof max === 'number' && Number.isFinite(max)) || Number(raw) <= max * 1e6;
+  const max = meta(quote, chainId).max_raw;
+  if (typeof max !== 'string' || !/^[1-9]\d{0,29}$/.test(max) || pyusdEta(quote, chainId) === null) return false;
+  return BigInt(raw) <= BigInt(max);
 }
 
 /** Usual seconds until the payment is confirmed, from the quote; null when it gives none. */
 export function pyusdEta(quote: any, chainId: string): number | null {
   const s = meta(quote, chainId).eta_seconds;
-  return typeof s === 'number' && Number.isFinite(s) && s > 0 ? s : null;
+  return typeof s === 'number' && Number.isFinite(s) && s > 0 && s <= 86_400 ? s : null;
 }
 
 /** The offered rows with PYUSD added where this quote lists it; the same array when it lists none. */
@@ -122,16 +126,26 @@ export function pyusdStage(payment: any, router: any = null): PyusdStage | null 
 /** Money was seen, or a person has the order. */
 export const pyusdTouched = (stage: PyusdStage | null): boolean => stage !== null && stage !== 'awaiting_payment' && stage !== 'expired';
 
-/** Why the details of a new PYUSD order must not be handed out, or null when every one of them fits. */
+const CHECKING = `Checking the order: do not pay now, and do NOT pay again if you already did. Check payment_status with rozoPaymentId, or retry in a few seconds.`;
+
+/**
+ * Why the details of a PYUSD order must not be handed out, or null. Every fact must be stated by the order and fit:
+ * coin, chain, pinned contract, address, amount, expected amount and stage. A missing one is never assumed.
+ */
 export function pyusdOrderProblem(payment: any, chainId: string, callerPays: string | null): string | null {
   const s = payment?.source ?? {};
-  if (pyusdStage(payment) !== 'awaiting_payment') return 'The order does not say that it is waiting for a PYUSD payment.';
-  if (s.tokenAddress && String(s.tokenAddress).toLowerCase() !== PYUSD_CONTRACTS[chainId]?.toLowerCase()) return 'The order names another token contract.';
-  if (!/^0x[0-9a-fA-F]{40}$/.test(String(s.receiverAddress ?? '')) || s.receiverMemo) return 'The order has no plain deposit address of its own.';
-  const raw = toBaseUnits(String(s.amount ?? ''), PYUSD_DECIMALS);
+  const p = payment?.pyusd ?? {};
+  const text = (v: unknown) => (typeof v === 'string' ? v : '');
+  const no = (why: string) => `${why} ${CHECKING}`;
+  if (!isPyusdOrder(payment) || String(s.chainId ?? '') !== chainId) return no('The order is not a PYUSD order on this chain.');
+  if (pyusdStage(payment) !== 'awaiting_payment' || p.exceptionKind) return no('The order does not say that it is waiting for a PYUSD payment.');
+  if (!text(s.tokenAddress)) return no('The order does not name its token contract.');
+  if (text(s.tokenAddress).toLowerCase() !== PYUSD_CONTRACTS[chainId]?.toLowerCase()) return no('The order names another token contract.');
+  if (!/^0x[0-9a-fA-F]{40}$/.test(text(s.receiverAddress)) || s.receiverMemo) return no('The order has no plain deposit address of its own.');
+  const raw = toBaseUnits(text(s.amount), PYUSD_DECIMALS);
   const due = callerPays === null ? null : toBaseUnits(callerPays, PYUSD_DECIMALS);
-  const expected = payment?.pyusd?.expectedRaw;
-  if (raw === null || raw !== due || (expected !== undefined && expected !== null && String(expected) !== raw)) return 'The order amount does not match the invoice total.';
+  if (raw === null || raw === '0' || due === null || p.expectedRaw === undefined || p.expectedRaw === null) return no('The order or the invoice does not state its amount.');
+  if (raw !== due || String(p.expectedRaw) !== raw) return no('The order amount does not match the invoice total.');
   return null;
 }
 

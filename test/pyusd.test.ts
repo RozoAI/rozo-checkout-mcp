@@ -15,7 +15,7 @@ const ADDRESS = `0x${'ab'.repeat(20)}`;
 const FUTURE = '2099-01-01T00:00:00.000Z';
 
 type Opt = { quote?: Record<string, unknown>; quoteStatus?: number; create?: [number, unknown]; payment?: Record<string, unknown>; source?: Record<string, unknown>; router?: Record<string, unknown>; hang?: string };
-const LISTED = { supportedSources: { '1': ['USDC', 'USDT', 'PYUSD'], '42161': ['USDC', 'USDT', 'PYUSD'] }, sourceMeta: { 'PYUSD@42161': { eta_seconds: 1200, max_usd: 200 }, 'PYUSD@1': { eta_seconds: 960, max_usd: 200 } } };
+const LISTED = { supportedSources: { '1': ['USDC', 'USDT', 'PYUSD'], '42161': ['USDC', 'USDT', 'PYUSD'] }, sourceMeta: { 'PYUSD@42161': { eta_seconds: 1200, max_usd: 200, max_raw: '200000000' }, 'PYUSD@1': { eta_seconds: 960, max_usd: 200, max_raw: '200000000' } } };
 function mock(o: Opt = {}) {
   const calls: string[] = [];
   const bodies: any[] = [];
@@ -81,9 +81,19 @@ describe('PYUSD listed in the quote', () => {
     for (const id of ['1', '8453', '900']) expect(row(id).tokens).not.toContain('PYUSD');
     expect(one.pyusd).toContain('its own order');
   });
-  it.each([['5.05', 200, true], ['200.00', 200, true], ['200.000001', 500, false], ['11', 10, false]])('limit: %s with max_usd %s', async (callerPays, max_usd, open) => {
-    const q = { ...LISTED, callerPays, sourceMeta: { 'PYUSD@42161': { max_usd }, 'PYUSD@1': { max_usd } } };
+  it.each([['5.05', '200000000', true], ['200.00', '200000000', true], ['200.000001', '500000000', false], ['11', '10999999', false], ['11', '11000000', true]])('limit: %s with max_raw %s', async (callerPays, max_raw, open) => {
+    const m = { eta_seconds: 900, max_raw };
+    const q = { ...LISTED, callerPays, sourceMeta: { 'PYUSD@42161': m, 'PYUSD@1': m } };
     expect((await tool('quote_invoice', { url: LINK }, { quote: q })).text.includes(ARB)).toBe(open);
+  });
+  it.each([
+    undefined, null, {}, { eta_seconds: 900 }, { max_raw: '200000000' }, { eta_seconds: 900, max_usd: 200 },
+    ...[200000000, '200.0', '-1', '0', '', '1e9', null].map((max_raw) => ({ eta_seconds: 900, max_raw })), ...[0, -1, '900', null].map((eta_seconds) => ({ eta_seconds, max_raw: '200000000' })),
+  ])('a listing with sourceMeta %j is not an offer: nothing is created', async (m) => {
+    const quote = { ...LISTED, sourceMeta: { 'PYUSD@42161': m } };
+    expect((await tool('quote_invoice', { url: LINK }, { quote })).text).not.toContain(ARB);
+    const r = await create('42161', { quote });
+    expect([r.body.error.code, r.bodies]).toEqual(['UNSUPPORTED_SOURCE', []]);
   });
   it.each([['42161', 'Arbitrum', ARB, 1200], ['1', 'Ethereum', ETH, 960]])('creates on %s with contract, exact amount and eta', async (chainId, chain, contract, etaSeconds) => {
     const r = await create(chainId, { quote: LISTED, source: { chainId, tokenAddress: contract } });
@@ -94,7 +104,7 @@ describe('PYUSD listed in the quote', () => {
     expect(r.bodies[0].source).toEqual({ chainId, tokenSymbol: 'PYUSD' });
   });
   it('a chain that the quote does not list stays unsupported and creates nothing', async () => {
-    const r = await create('1', { quote: { supportedSources: { '42161': ['PYUSD'] } } });
+    const r = await create('1', { quote: { ...LISTED, supportedSources: { '42161': ['PYUSD'] } } });
     expect(r.body.error.code).toBe('UNSUPPORTED_SOURCE');
     expect(r.bodies).toEqual([]);
   });
@@ -144,10 +154,14 @@ describe('PYUSD listed in the quote', () => {
   it.each([
     ['another contract', { source: { tokenAddress: ETH } }], ['a memo', { source: { receiverMemo: '1' } }], ['not an EVM address', { source: { receiverAddress: 'So1' } }],
     ['another amount', { source: { amount: '5.06' } }], ['another expected amount', { payment: { pyusd: { stage: 'awaiting_payment', expectedRaw: '1' } } }],
+    ['no contract', { source: { tokenAddress: null } }], ['an empty contract', { source: { tokenAddress: '' } }], ['no address', { source: { receiverAddress: null } }], ['no amount', { source: { amount: null } }],
+    ['no expected amount', { payment: { pyusd: { stage: 'awaiting_payment' } } }], ['no stage but an expected amount', { payment: { pyusd: { expectedRaw: '5050000' } } }],
     ['no stage', { payment: { pyusd: undefined } }], ['unknown stage', { payment: { pyusd: { stage: 'x' } } }],
   ])('hands out no address: %s', async (_n, o) => {
     const r = await create('42161', { quote: LISTED, ...o });
     expect(r.body.error.code).toBe('DEPOSIT_INCOMPLETE');
+    expect(r.body.error.message).toContain('do NOT pay again');
+    expect(r.body.rozoPaymentId).toBe(ID);
     expect(r.text).not.toContain(ADDRESS);
   });
   it('never hands out an order of another coin, in either direction', async () => {

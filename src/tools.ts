@@ -660,7 +660,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
 
         if (pyusd) {
           const problem = pyusdOrderProblem(payment, chainId, snap.callerPays);
-          if (problem) return fail('DEPOSIT_INCOMPLETE', `${problem} Do not fund it.`, base);
+          if (problem) return fail('DEPOSIT_INCOMPLETE', problem, base);
         }
 
         const lightning = chainId === 'lightning';
