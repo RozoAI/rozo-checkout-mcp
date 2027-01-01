@@ -136,6 +136,31 @@ describe('PYUSD listed in the quote', () => {
     expect(r.text).not.toContain('Nothing was created');
     expect(r.body.error.message).toContain('do NOT pay again');
   });
+  // Field for field as rozo-mpprouter src/routes/create-invoice.ts (9662c1d) builds them. Two ORDER_ALREADY_ACTIVE
+  // bodies have no `orderExists`, and one has its code under `error` only.
+  const both = (code: string, message: string) => ({ ok: false, code, message, error: { code, message } });
+  const py = (stage: string, more = {}) => ({ existingOrder: { source: { tokenSymbol: 'PYUSD', chainId: '42161' } }, pyusd: { stage, ...more } });
+  const ids = { linkId: 'pl_01TEST', rozoPaymentId: ID, expiresAt: FUTURE };
+  const seen = 'We received a payment on this order. It is being processed, please do not pay again.';
+  const ROUTER: Array<[string, string, Record<string, unknown>]> = [
+    ['switch refused', 'PYUSD_SWITCH_REFUSED', { ...both('PYUSD_SWITCH_REFUSED', 'A different coin needs a new payment link.'), ...ids, orderExists: true, status: 'payment_unpaid', ...py('awaiting_payment', { payable: true }) }],
+    ['in flight', 'ORDER_ALREADY_ACTIVE', { ok: false, error: { code: 'ORDER_ALREADY_ACTIVE', message: 'An order already exists.' }, ...ids, status: 'payment_payin_completed', ...py('confirming', { payable: false }) }],
+    ['past its deadline', 'ORDER_ALREADY_ACTIVE', { ...both('ORDER_ALREADY_ACTIVE', 'The time to pay this PYUSD order has ended.'), ...ids, status: 'payment_unpaid', orderExists: true, ...py('awaiting_payment', { payable: false }) }],
+    ['previous order funded', 'ORDER_ALREADY_ACTIVE', { ...both('ORDER_ALREADY_ACTIVE', 'An earlier order received a payment.'), reason: 'previous_order_funded', ...ids, status: 'payment_expired', ...py('needs_review', { payable: false, exceptionKind: 'late' }) }],
+    ['payment detected', 'PAYMENT_DETECTED', { ok: false, code: 'PAYMENT_DETECTED', error: { code: 'PAYMENT_DETECTED', message: seen }, ...ids, orderExists: true, ...py('confirming', { payable: false }), status: 'payment_unpaid', detected: { message: seen, chainId: null, chainName: null, tokenSymbol: null, amount: null } }],
+  ];
+  it.each(ROUTER.flatMap(([n, code, b]) => ['USDC', 'PYUSD'].map((t) => [n, code, t, b] as const)))('%s (%s), asked for %s: keep the order, payment_status, no new link before it ends', async (_n, code, token, b) => {
+    const r = await create('42161', { quote: LISTED, create: [409, b] }, token);
+    expect(r.body).toMatchObject({ error: { code }, httpStatus: 409, rozoPaymentId: ID, pyusdStage: (b.pyusd as any).exceptionKind ? 'needs_review' : (b.pyusd as any).stage });
+    const m = r.body.error.message as string;
+    for (const part of ['NOT pay again', 'Keep the order id (rozoPaymentId) and call payment_status', 'A new payment link helps only after this order has expired or completed.']) expect(m).toContain(part);
+    expect(m).not.toMatch(/ask the user|ask for a new|create an order|another coin/i);
+    expect(r.text).not.toContain(ADDRESS);
+  });
+  it('asked for PYUSD while the order in the way is in another coin: as before, a new link is the way on', async () => {
+    const r = await create('42161', { quote: LISTED, create: [409, { ...both('PYUSD_SWITCH_REFUSED', 'm'), ...ids, orderExists: true, status: 'payment_unpaid', existingOrder: { source: { tokenSymbol: 'USDC', chainId: '8453' } } }] });
+    expect(r.body.error.message).toContain('create an order from a new payment link');
+  });
   it('a USDC create with a PYUSD order in the way: the order is named, no address', async () => {
     for (const [status, code] of [[409, 'PYUSD_SWITCH_REFUSED'], [409, 'ORDER_ALREADY_ACTIVE'], [409, 'PAYMENT_DETECTED'], [503, 'SERVICE_UNAVAILABLE']] as const) {
       const r = await create('42161', { create: [status, { code, message: 'Do not pay again.', rozoPaymentId: ID, orderExists: true, pyusd: { stage: 'confirming' } }] }, 'USDC');

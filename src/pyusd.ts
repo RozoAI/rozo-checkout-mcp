@@ -66,14 +66,20 @@ const REFUSALS: Record<string, string> = {
   PYUSD_DAILY_LIMIT: 'PYUSD payments have reached their limit for now. Nothing was created. Use another coin, or retry later.',
   PYUSD_USDC_UNAVAILABLE: 'PYUSD payments are temporarily unavailable. Nothing was created. Use another coin, or retry later.',
   PYUSD_INVOICE_EXPIRES_TOO_SOON: 'This payment link expires too soon for PYUSD. Nothing was created. Ask for a new payment link, or use another coin.',
+  // Only about an order in another coin. A PYUSD order in the way gets `existing`.
   PYUSD_SWITCH_REFUSED:
     'This payment link already has an unpaid order, and an order cannot be switched to or from PYUSD. If that order was already paid, do NOT pay again. Do not send PYUSD to its address. ' +
     'If it was not paid, ask the user, then create an order from a new payment link, or call again after the old order has closed.',
   PYUSD_PAYER_LIMIT: 'Too many unpaid PYUSD orders are open. Nothing was created. Wait for them to expire, or use another coin.',
 };
 
-const EXISTS =
-  'This payment link already has a PYUSD order, but it cannot be paid right now. Do not send anything to it. If it was already paid, do NOT pay again; check payment_status with rozoPaymentId. If not, ask for a new payment link.';
+/** The link has a PYUSD order, and a payment may be on its way to it: follow that order, never "make a new link" now. */
+const existing = (id: string | null, seen: boolean): string =>
+  (seen
+    ? 'A payment was seen on the PYUSD order of this payment link. Do NOT pay again. '
+    : 'This payment link already has a PYUSD order. It cannot be switched, replaced or paid with this call. Do not send anything now, and do NOT pay again. ') +
+  (id ? 'Keep the order id (rozoPaymentId) and call payment_status with it. ' : '') +
+  'A new payment link helps only after this order has expired or completed.';
 const UNREAD = `This payment link already has an order, but its progress could not be read. Do NOT pay (again) and do not create another order. Check payment_status with rozoPaymentId, or retry in a few seconds. If a payment was sent and this stays so, contact ${SUPPORT.email}.`;
 const MAYBE =
   'No clear answer: a PYUSD order may exist for this payment link. Do not pay anything yet. Check the status before you retry: payment_status if you have a rozoPaymentId, otherwise quote_invoice to see that the invoice is still unpaid. Then retry with the same chain and token only, which returns the existing order instead of a second one.';
@@ -85,7 +91,8 @@ const MAYBE =
 export function pyusdCreateFailure(asked: boolean, err: { code: string; message: string; httpStatus: number | null; body: any }): { message: string; extra: Record<string, unknown> } | null {
   const b = err.body && typeof err.body === 'object' ? err.body : {};
   const refusal = Object.hasOwn(REFUSALS, err.code);
-  if (!asked && !refusal && !isPyusdOrder({ source: b.existingOrder?.source, pyusd: b.pyusd })) return null;
+  const marked = isPyusdOrder({ source: b.existingOrder?.source, pyusd: b.pyusd });
+  if (!asked && !refusal && !marked) return null;
   const id = typeof b.rozoPaymentId === 'string' && /^[0-9a-f-]{36}$/i.test(b.rozoPaymentId) ? b.rozoPaymentId : null;
   const exists = id !== null || b.orderExists === true;
   const src = b.existingOrder?.source;
@@ -97,8 +104,11 @@ export function pyusdCreateFailure(asked: boolean, err: { code: string; message:
   };
   const known = err.httpStatus !== null && err.httpStatus >= 400 && err.httpStatus < 500;
   if (!known) return { message: exists ? UNREAD : MAYBE, extra };
-  if (!refusal) return { message: err.message, extra };
-  return { message: exists && err.code !== 'PYUSD_SWITCH_REFUSED' ? EXISTS : REFUSALS[err.code]!, extra };
+  // The order in the way is PYUSD: by its marks, or because only another coin asked can be refused a switch, or because
+  // this refusal names an order without saying that it is in another coin.
+  const other = typeof src?.tokenSymbol === 'string' && !marked;
+  if (marked || (refusal && !other && (exists || !asked))) return { message: existing(id, err.code === 'PAYMENT_DETECTED'), extra };
+  return { message: refusal ? REFUSALS[err.code]! : err.message, extra };
 }
 
 // ---------------------------------------------------------------- the order
