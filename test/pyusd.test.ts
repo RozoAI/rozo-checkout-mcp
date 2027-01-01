@@ -52,9 +52,9 @@ const tool = async (name: string, args: unknown, o: Opt = {}) => {
 const create = (chainId: string, o: Opt = {}, tokenSymbol = 'PYUSD') => tool('create_deposit_order', { url: LINK, chainId, tokenSymbol }, o);
 
 describe('while no quote lists PYUSD every public text and answer is byte-identical to before', () => {
-  const same = async (k: keyof typeof baseline, text: string) => {
+  const same = async (k: string, text: string) => {
     const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-    expect([...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join(''), k).toBe(baseline[k]);
+    expect([...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join(''), k).toBe((baseline as Record<string, string>)[k]);
   };
   it('tools, descriptions, schemas, server instructions and supported_coins', async () => {
     await same('tools/list', JSON.stringify((await rpc('tools/list', {}, mock().fn)).result));
@@ -69,7 +69,22 @@ describe('while no quote lists PYUSD every public text and answer is byte-identi
     await same('create PYUSD, quote fails', (await create('1', { quoteStatus: 500 })).text);
     await same('create PYUSD, bad link', (await tool('create_deposit_order', { url: 'https://example.com/x', chainId: '1', tokenSymbol: 'PYUSD' })).text);
     await same('create USDC', (await create('42161', { source: { tokenSymbol: 'USDC', tokenAddress: '' }, payment: { pyusd: undefined } }, 'USDC')).text);
-    await same('status USDC', (await tool('payment_status', { rozoPaymentId: ID }, { source: { tokenSymbol: 'USDC' }, payment: { pyusd: undefined } })).text);
+    await same('status USDC', (await tool('payment_status', { rozoPaymentId: ID }, { source: { tokenSymbol: 'USDC', tokenAddress: '' }, payment: { pyusd: undefined } })).text);
+  });
+  it('failed quotes and creates', async () => {
+    const usdc: Opt = { source: { tokenSymbol: 'USDC', tokenAddress: '' }, payment: { pyusd: undefined } };
+    for (const s of [404, 409, 429, 500]) {
+      await same(`quote ${s}`, (await tool('quote_invoice', { url: LINK }, { quoteStatus: s })).text);
+      for (const c of ['USDC', 'PYUSD']) await same(`create ${c}, quote ${s}`, (await create('42161', { ...usdc, quoteStatus: s }, c)).text);
+    }
+    await same('quote unreachable', (await tool('quote_invoice', { url: LINK }, { hang: 'quote-invoice' })).text);
+    const ids = { rozoPaymentId: ID, orderExists: true };
+    for (const [s, b] of [[400, { code: 'INVALID_SOURCE', message: 'm' }], [409, { code: 'PAYMENT_DETECTED', message: 'm', ...ids }], [409, { code: 'ORDER_ALREADY_ACTIVE', message: 'm', ...ids }], [429, { code: 'RATE_LIMITED' }], [500, {}], [502, { code: 'UPSTREAM' }], [503, { code: 'SERVICE_UNAVAILABLE', ...ids }], [200, null]] as Array<[number, any]>) {
+      await same(`create USDC ${s} ${b?.code ?? ''}`, (await create('42161', { ...usdc, create: [s, b] }, 'USDC')).text);
+    }
+    for (const hang of ['create-invoice', '/payments/']) await same(`create USDC, ${hang} unreachable`, (await create('42161', { ...usdc, hang }, 'USDC')).text);
+    await same('status USDC settled', (await tool('payment_status', { rozoPaymentId: ID }, { ...usdc, router: { coinbase: { settled: true } } })).text);
+    await same('status USDC, router unreachable', (await tool('payment_status', { rozoPaymentId: ID }, { ...usdc, hang: 'invoice-status' })).text);
   });
 });
 
@@ -166,7 +181,7 @@ describe('PYUSD listed in the quote', () => {
     expect(r.text).not.toContain(ADDRESS);
   });
   it('never hands out an order of another coin, in either direction', async () => {
-    expect((await create('42161', { quote: LISTED, source: { tokenSymbol: 'USDC' }, payment: { pyusd: undefined } })).body.error.code).toBe('REUSED_SOURCE_MISMATCH');
+    expect((await create('42161', { quote: LISTED, source: { tokenSymbol: 'USDC', tokenAddress: '' }, payment: { pyusd: undefined } })).body.error.code).toBe('REUSED_SOURCE_MISMATCH');
     expect((await create('42161', { quote: LISTED }, 'USDC')).body.error.code).toBe('REUSED_SOURCE_MISMATCH');
   });
   it.each(['PYUSD', 'USDC'])('an order with a payment in progress is "do not pay again" for %s', async (token) => {
@@ -205,7 +220,28 @@ describe('payment_status of a PYUSD order', () => {
     expect([m.state, m.unsettledPayin.canTopUp]).toEqual(['needs_review', false]);
     expect((await status({ payment: { pyusd: undefined } })).state).toBe('unknown');
     expect((await status({ payment: { expiresAt: '2020-01-01T00:00:00Z' } })).guidance).toContain('Do not send anything now');
-    expect((await status({ router: { coinbase: { settled: true } } })).state).toBe('completed');
+  });
+  it('the invoice was settled another way: never "done" or "completed", do not pay, support contact', async () => {
+    const router = { coinbase: { settled: true }, routerState: { status: 'paid' } };
+    for (const stage of ['awaiting_payment', 'expired']) {
+      const s = await status({ router, payment: { pyusd: { stage, payable: stage === 'awaiting_payment' } } });
+      expect([s.state, s.coinbaseSettled, s.moneyDetected]).toEqual(['invoice_settled_elsewhere', true, false]);
+      for (const part of ['settled outside this order', 'Do NOT pay this order', 'hi@rozo.ai']) expect(s.guidance).toContain(part);
+    }
+    // Every other path of a PYUSD order that did not complete.
+    for (const payment of [{ status: 'payment_bounced' }, { status: 'payment_refunded' }, { fundsDetected: true }, { earlierPayment: { detected: true } }, { pyusd: { stage: 'x' } }, { pyusd: { stage: 'sweeping' } }]) {
+      const s = await status({ router, payment });
+      expect([payment, s.state === 'completed', /Done|complete\b/.test(s.guidance)]).toEqual([payment, false, false]);
+    }
+  });
+  it('PYUSD by symbol, pinned contract or pyusd block; only the symbol gets details', async () => {
+    for (const o of [{ source: { tokenSymbol: 'USDC', tokenAddress: '' } }, { source: { tokenSymbol: 'USDC' }, payment: { pyusd: undefined } }]) {
+      expect((await status(o))).toMatchObject({ canTopUp: false, pyusdStage: o.payment ? null : 'awaiting_payment' });
+      for (const t of ['USDC', 'PYUSD']) {
+        const r = await create('42161', { quote: LISTED, ...o }, t);
+        expect([r.body.error.code, r.text.includes(ADDRESS)]).toEqual([t === 'USDC' ? 'REUSED_SOURCE_MISMATCH' : 'DEPOSIT_INCOMPLETE', false]);
+      }
+    }
   });
   it('the invoice was settled while this order had money: a review keeps its support contact, progress is not "done"', async () => {
     const router = { coinbase: { settled: true, status: 'ACTIVE' } };

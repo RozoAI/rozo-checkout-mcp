@@ -42,7 +42,7 @@ import {
   unsettledGuidance,
   unsettledPayin,
 } from './order-state';
-import { PYUSD_CONTRACTS, PYUSD_DECIMALS, PYUSD_NOTE, isPyusdOrder, isPyusdSource, pyusdEta, pyusdCreateFailure, pyusdListed, pyusdOrderProblem, pyusdPayable, pyusdStage, pyusdState, pyusdTouched, withPyusd } from './pyusd';
+import { PYUSD, PYUSD_CONTRACTS, PYUSD_DECIMALS, PYUSD_NOTE, isPyusdOrder, isPyusdSource, pyusdEta, pyusdCreateFailure, pyusdListed, pyusdOrderProblem, pyusdPayable, pyusdStage, pyusdState, pyusdTouched, withPyusd } from './pyusd';
 import { SUPPORT, normalizeContactEmail } from './support';
 import { paymentOptions } from './payment-options';
 import { NOT_FOUND_MESSAGE, findMerchant, listMerchants, loadDirectory, resolveMerchant } from './merchants';
@@ -649,7 +649,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           return fail('ORDER_NOT_PAYABLE', `Order status is "${status ?? 'unknown'}", not payment_unpaid. Do not fund it.`, base);
         }
         const gotChain = String(source.chainId ?? '');
-        const gotToken = String(source.tokenSymbol ?? '').toUpperCase();
+        const gotToken = isPyusdOrder(payment) ? PYUSD : String(source.tokenSymbol ?? '').toUpperCase();
         if (gotChain !== chainId || gotToken !== token) {
           return fail(
             'REUSED_SOURCE_MISMATCH',
@@ -841,7 +841,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             ? bridge.guidance
             : pyusd
             ? pyusd.guidance
-            : settled
+            // A PYUSD order is done only at its stage completed, whatever settled the invoice.
+            : settled && (!stage || stage.at === 'completed')
             ? (unsettled
               ? 'Done: the Coinbase invoice is settled. Nothing more to send, although this order itself received a different amount.'
               : 'Done: the Coinbase invoice is settled.') + (seen ? ' Do NOT pay again.' : '')
