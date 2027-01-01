@@ -205,6 +205,27 @@ describe('PYUSD listed in the quote', () => {
     expect(r.body.rozoPaymentId).toBe(ID);
     expect(r.text).not.toContain(ADDRESS);
   });
+  const NEARLY = 'The time to pay has nearly ended. If PYUSD was already sent, do not send again. Otherwise do not pay this order now; check payment_status.';
+  const LATE = 'Send before expiresAt. A payment that arrives late is not applied automatically and needs manual review.';
+  const left = (ms: number): Opt => ({ quote: LISTED, payment: { expiresAt: new Date(Date.now() + ms).toISOString() } });
+  it('the deposit instructions and payment_status say that a late payment is not applied; other coins do not', async () => {
+    expect((await create('42161', { quote: LISTED })).body.instructions).toContain(LATE);
+    expect((await tool('payment_status', { rozoPaymentId: ID }, left(200_000))).body.guidance).toContain(LATE);
+    const usdc: Opt = { source: { tokenSymbol: 'USDC', tokenAddress: '' }, payment: { pyusd: undefined } };
+    for (const r of [await create('42161', usdc, 'USDC'), await tool('payment_status', { rozoPaymentId: ID }, usdc)]) expect(r.text).not.toContain('arrives late');
+  });
+  it.each([1_000, 60_000, 179_000])('%d ms before the expiry: no address, neither expired nor payable', async (ms) => {
+    const r = await create('42161', left(ms));
+    expect(r.body).toMatchObject({ error: { code: 'NOT_ENOUGH_TIME', message: NEARLY }, rozoPaymentId: ID });
+    const s = await tool('payment_status', { rozoPaymentId: ID }, left(ms));
+    expect(s.body).toMatchObject({ state: 'awaiting_payment', guidance: NEARLY });
+    for (const t of [r.text, s.text]) expect(t).not.toContain(ADDRESS);
+  });
+  it('under the general 10 minutes: the same answer, never "ask for a fresh link"', async () => {
+    const r = await create('42161', left(5 * 60_000));
+    expect([r.body.error.message, r.text.includes(ADDRESS)]).toEqual([NEARLY, false]);
+    expect((await create('42161', left(11 * 60_000))).body.deposit.receiverAddress).toBe(ADDRESS);
+  });
   it('never hands out an order of another coin, in either direction', async () => {
     expect((await create('42161', { quote: LISTED, source: { tokenSymbol: 'USDC', tokenAddress: '' }, payment: { pyusd: undefined } })).body.error.code).toBe('REUSED_SOURCE_MISMATCH');
     expect((await create('42161', { quote: LISTED }, 'USDC')).body.error.code).toBe('REUSED_SOURCE_MISMATCH');

@@ -59,6 +59,13 @@ export const PYUSD_NOTE =
   'PYUSD (PayPal USD) is open for this invoice on the chains that list it in supportedSources. It always gets its own order and address: an order of this invoice in another coin cannot be switched to PYUSD or from it. ' +
   'The chain must be the one PayPal shows when sending. It takes longer to confirm than USDC (sourceMeta eta_seconds). Never send PYUSD to the address of a USDC or USDT order.';
 
+/** From this long before its expiry a PYUSD order is not to be paid any more: a payment in a later block is not applied. Same as the ROZO pages. */
+export const PYUSD_HIDE_BEFORE_EXPIRY_MS = 180_000;
+/** Goes with every invitation to pay a PYUSD order. */
+export const PYUSD_LATE = 'Send before expiresAt. A payment that arrives late is not applied automatically and needs manual review.';
+export const PYUSD_NEARLY_OVER =
+  'The time to pay has nearly ended. If PYUSD was already sent, do not send again. Otherwise do not pay this order now; check payment_status.';
+
 const REFUSALS: Record<string, string> = {
   PYUSD_CHAIN_CLOSED: 'PYUSD is not available on this chain right now. Nothing was created. Call quote_invoice again and use a coin from supportedSources.',
   PYUSD_NOT_ELIGIBLE: 'This invoice cannot be paid with PYUSD. Nothing was created. Use another coin from supportedSources.',
@@ -176,7 +183,7 @@ const REVIEW = `A person needs to check this PYUSD payment. Do NOT pay again and
  * comes first, also when the invoice was settled another way: this payment still needs a person. Only stage completed is
  * "completed": a settled invoice with an order that saw no money is its own state, neither paid nor to be paid.
  */
-export function pyusdState(stage: PyusdStage | null, f: { settled: boolean; problem: boolean; money: boolean; pastExpiry: boolean; payable: boolean }): { state: State; guidance: string } {
+export function pyusdState(stage: PyusdStage | null, f: { settled: boolean; problem: boolean; money: boolean; pastExpiry: boolean; nearlyOver: boolean; payable: boolean }): { state: State; guidance: string } {
   if (f.problem || stage === 'needs_review' || (stage === 'expired' && f.money)) return { state: 'needs_review', guidance: REVIEW };
   if (f.settled && !f.money && (stage === 'awaiting_payment' || stage === 'expired')) {
     return { state: 'invoice_settled_elsewhere', guidance: `The invoice is already settled outside this order. Do NOT pay this order. If you already paid it, do NOT pay again; contact ${SUPPORT.email} with the order id (rozoPaymentId).` };
@@ -195,9 +202,10 @@ export function pyusdState(stage: PyusdStage | null, f: { settled: boolean; prob
     case 'awaiting_payment':
       if (f.money) return { state: 'started_unconfirmed', guidance: 'Funds detected. Do NOT pay again; poll again in about 60 seconds.' };
       if (!f.pastExpiry && !f.payable) return { state: 'awaiting_payment', guidance: `This order cannot be paid right now. ${CHECKING}` };
+      if (!f.pastExpiry && f.nearlyOver) return { state: 'awaiting_payment', guidance: PYUSD_NEARLY_OVER };
       return f.pastExpiry
         ? { state: 'awaiting_payment', guidance: 'The time to pay has passed. Do not send anything now. If you already paid, do NOT pay again; poll again in about 60 seconds.' }
-        : { state: 'awaiting_payment', guidance: 'Awaiting deposit. PYUSD takes longer to confirm than USDC. If you already sent it, do NOT pay again. Poll again in about 60 seconds.' };
+        : { state: 'awaiting_payment', guidance: `Awaiting deposit. ${PYUSD_LATE} PYUSD takes longer to confirm than USDC. If you already sent it, do NOT pay again. Poll again in about 60 seconds.` };
     default:
       return { state: 'unknown', guidance: `The progress of this PYUSD order could not be read. Do not pay it now, and do NOT pay again. Poll again in about 60 seconds, or contact ${SUPPORT.email} with the order id (rozoPaymentId).` };
   }

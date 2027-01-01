@@ -42,7 +42,7 @@ import {
   unsettledGuidance,
   unsettledPayin,
 } from './order-state';
-import { PYUSD, PYUSD_CONTRACTS, PYUSD_DECIMALS, PYUSD_NOTE, isPyusdOrder, isPyusdSource, pyusdEta, pyusdCreateFailure, pyusdListed, pyusdOrderProblem, pyusdPayable, pyusdStage, pyusdState, pyusdTouched, withPyusd } from './pyusd';
+import { PYUSD, PYUSD_CONTRACTS, PYUSD_DECIMALS, PYUSD_HIDE_BEFORE_EXPIRY_MS, PYUSD_LATE, PYUSD_NEARLY_OVER, PYUSD_NOTE, isPyusdOrder, isPyusdSource, pyusdEta, pyusdCreateFailure, pyusdListed, pyusdOrderProblem, pyusdPayable, pyusdStage, pyusdState, pyusdTouched, withPyusd } from './pyusd';
 import { SUPPORT, normalizeContactEmail } from './support';
 import { paymentOptions } from './payment-options';
 import { NOT_FOUND_MESSAGE, findMerchant, listMerchants, loadDirectory, resolveMerchant } from './merchants';
@@ -702,6 +702,10 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           }
         }
         const deadline = Math.min(intentExp, p.expiryMs ?? Infinity, quoteExp ?? Infinity);
+        // PYUSD: its own floor lies within the general one, and "ask for a fresh link" is wrong while this order is open.
+        if (pyusd && deadline - now() < Math.max(MIN_REMAINING_MS, PYUSD_HIDE_BEFORE_EXPIRY_MS)) {
+          return fail('NOT_ENOUGH_TIME', PYUSD_NEARLY_OVER, { ...base, expiresAt: new Date(deadline).toISOString() });
+        }
         if (!Number.isFinite(deadline) || deadline - now() < MIN_REMAINING_MS) {
           return fail('NOT_ENOUGH_TIME', 'Less than 10 minutes remain on the order or the Coinbase link. Ask for a fresh link; do not fund this order.', base);
         }
@@ -748,6 +752,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
               : pyusd
                 ? `Send only PYUSD, token contract deposit.tokenContract, in one payment that arrives as exactly ${amount} PYUSD after any fee of the sending app. In PayPal, choose to send to an external wallet and check that it shows the network ${chainName(chainId)}; on another network the payment will not reach this order. PayPal shows its own limits and fees. Never send PYUSD to the address of a USDC or USDT order. PYUSD takes longer to confirm than USDC (deposit.etaSeconds). A wrong amount cannot be topped up: a person checks it.`
                 : 'The amount can exceed the invoice: it includes bridge and network fees.',
+            ...(pyusd ? [PYUSD_LATE] : []),
             ...(needsRefund
               ? [
                   `Beta: this ${token} deposit address is single use. Send one payment only and never reuse it. If the conversion cannot complete, or part of the coin is not used, that ${token} is returned to the refund address ${refundAddress}. If you send from an exchange, make sure its withdrawal fee is not taken out of the amount.`,
@@ -809,7 +814,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const funded = anyMoney || (stage !== null && pyusdTouched(stage.at));
         const expiry = parseTime(payment?.expiresAt);
         const pyusd = stage && (stage.at === 'needs_review' || (!bounced && !refunded && !seen))
-          ? pyusdState(stage.at, { settled, problem: unsettled !== null, money: anyMoney, pastExpiry: status === 'payment_expired' || expiry === null || expiry <= now(), payable: pyusdPayable(payment, router) })
+          ? pyusdState(stage.at, { settled, problem: unsettled !== null, money: anyMoney, pastExpiry: status === 'payment_expired' || expiry === null || expiry <= now(), nearlyOver: expiry !== null && expiry - now() <= PYUSD_HIDE_BEFORE_EXPIRY_MS, payable: pyusdPayable(payment, router) })
           : null;
         return ok({
           rozoPaymentId: id,

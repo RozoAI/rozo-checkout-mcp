@@ -12,7 +12,8 @@ text change the patch version. "Hidden" tools are not registered on the public s
   `supportedSources` with its token contract, `create_deposit_order` makes an order of its own for it, and
   `payment_status` returns `state`, `pyusdStage` and `canTopUp: false` for such an order. Its `state` is `completed`
   only when the order itself completed; an invoice settled another way reads `invoice_settled_elsewhere`. A failed create says whether an
-  order already exists (`orderExists`, `rozoPaymentId`), may exist, or was not created. While no quote lists it, no tool,
+  order already exists (`orderExists`, `rozoPaymentId`), may exist, or was not created. Both tools say that a late payment is
+  not applied automatically, and near `expiresAt` they say not to pay the order any more. While no quote lists it, no tool,
   schema, description, server instruction or answer changes; `supported_coins` never lists it.
 
 ### Changed
