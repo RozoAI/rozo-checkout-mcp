@@ -119,13 +119,13 @@ export function pyusdCreateFailure(asked: boolean, err: { code: string; message:
   const extra = {
     ...(id ? { rozoPaymentId: id } : {}),
     ...(exists ? { orderExists: true } : {}),
-    ...(named ? { existingOrder: { tokenSymbol: named.slice(0, 12), chainId: String(src.chainId ?? '').slice(0, 12) } } : {}),
-    ...(b.pyusd ? { pyusdStage: pyusdStage(b) } : {}),
+    ...(named ? { existingOrder: { tokenSymbol: named.slice(0, 12), chainId: plain(src.chainId).slice(0, 12) } } : {}),
+    ...(b.pyusd ? { pyusdStage: stageOf([b]) } : {}),
   };
   const known = err.httpStatus !== null && err.httpStatus >= 400 && err.httpStatus < 500;
   if (!known) return { message: exists ? UNREAD : MAYBE, extra };
   // Money found on an earlier order of the link: a person has to look at it, no wait for an expiry helps.
-  if ((marked || maybe) && String(b.reason ?? '').startsWith('previous_order_fund')) return { message: FUNDED, extra };
+  if ((marked || maybe) && text(b.reason).startsWith('previous_order_fund')) return { message: FUNDED, extra };
   if (marked) return { message: existing(id, err.code === 'PAYMENT_DETECTED'), extra };
   // A switch is only refused because of an order. The other codes mean one only when the answer says so, or when PYUSD
   // was not asked for; else nothing was created.
@@ -139,11 +139,15 @@ const STAGES = ['awaiting_payment', 'expired', 'payin_seen', 'confirming', 'swee
 export type PyusdStage = (typeof STAGES)[number];
 
 const PINNED = new Set(Object.values(PYUSD_CONTRACTS).map((a) => a.toLowerCase()));
-const obj = (v: any): any => (v && typeof v === 'object' ? v : null);
+const obj = (v: any): any => (v && typeof v === 'object' && !Array.isArray(v) ? v : null);
+// Upstream values can be of any type. They are never coerced: an object in a text field must not throw or match.
+const text = (v: unknown): string => (typeof v === 'string' ? v : '');
+/** Text or a number, as text; '' for everything else. */
+const plain = (v: unknown): string => (typeof v === 'number' ? String(v) : text(v));
 const orderId = (v: unknown): string | null => (typeof v === 'string' && /^[0-9a-f-]{36}$/i.test(v) ? v : null);
 /** '' when the source names no coin: missing, empty or not text. */
 const symbolOf = (source: any): string => (typeof source?.tokenSymbol === 'string' ? source.tokenSymbol.trim() : '');
-const isPyusdCoin = (source: any): boolean => symbolOf(source).toUpperCase() === PYUSD || PINNED.has(String(source?.tokenAddress ?? '').toLowerCase());
+const isPyusdCoin = (source: any): boolean => symbolOf(source).toUpperCase() === PYUSD || PINNED.has(text(source?.tokenAddress).toLowerCase());
 /** Only a stated symbol names another coin; a missing one says nothing. */
 const namesOtherCoin = (source: any): boolean => symbolOf(source) !== '' && !isPyusdCoin(source);
 
@@ -159,17 +163,21 @@ const given = (v: unknown): boolean => v !== undefined && v !== null;
  */
 export function pyusdMark(...reads: any[]): 'order' | 'possible' | null {
   const all = carriers(reads);
-  if (all.some((c) => given(c.pyusd) || isPyusdCoin(c.source) || isPyusdCoin(c.existingOrder?.source))) return 'order';
+  if (all.some((c) => obj(c.pyusd) || isPyusdCoin(c.source) || isPyusdCoin(c.existingOrder?.source))) return 'order';
   return all.some((c) => c.pyusdPossible === true) ? 'possible' : null;
 }
+
+/** Every order id that an object states about itself, as given. */
+const statedIds = (c: any): unknown[] => [c.id, c.rozoPaymentId, c.rozo_payment_id].filter((v) => given(v) && v !== '');
+const sameId = (v: unknown, id: string): boolean => text(v).trim().toLowerCase() === id;
 
 /**
  * The stage of a PYUSD order; null when no answer gives one, or one gives a stage that is not known. Intents keeps the
  * payment status unpaid until the payment is collected, so the stage decides. Of several the one further along wins.
  */
-export function pyusdStage(...reads: any[]): PyusdStage | null {
+function stageOf(objects: any[]): PyusdStage | null {
   let at = -1;
-  for (const { pyusd: p } of carriers(reads)) {
+  for (const { pyusd: p } of objects) {
     if (!given(p)) continue;
     if (!obj(p)) return null;
     if (!p.exceptionKind && !given(p.stage)) continue;
@@ -197,6 +205,8 @@ export interface PyusdAsk {
 
 export interface PyusdDecision {
   rozoPaymentId: string | null;
+  /** The answers name different orders: nothing in them is to be reported about this one. */
+  conflict: boolean;
   stage: PyusdStage | null;
   /** Null when the payment itself bounced, was refunded or was seen elsewhere: `message` says what to do. */
   state: State | null;
@@ -219,11 +229,14 @@ export interface PyusdDecision {
  *   payment  the Intents order, null when only the router was read
  *   router   the router's answer about the same order (invoice-status or create-invoice), null when unread
  *   ask      the coin and chain wanted now; null to report progress only
+ *   wanted   the id of the order asked about; null to take the one the router names (a read by payment link)
+ * Identity first: two different ids in the answers give the neutral text and nothing else. Stage, address and amount are
+ * taken only from objects that state the id of this order; an object without an id can hold a payment back, no more.
  * Completed comes only from stage `completed`, expired only from stage `expired`: never from a settled invoice, a payment
  * status or a clock. A mark on either answer is enough to be held to this; details need the Intents order to state every
  * fact, and no answer may contradict it.
  */
-export function pyusdDecision(payment: any, router: any, ask: PyusdAsk | null, now: number): PyusdDecision | null {
+export function pyusdDecision(payment: any, router: any, ask: PyusdAsk | null, now: number, wanted: string | null): PyusdDecision | null {
   const reads = [payment, router];
   const row = obj(payment) ?? nested(router)[0] ?? {};
   const askedPyusd = ask?.token === PYUSD;
@@ -231,7 +244,18 @@ export function pyusdDecision(payment: any, router: any, ask: PyusdAsk | null, n
   if (!pyusdMark(...reads) && !(askedPyusd && !namesOtherCoin(row.source))) return null;
 
   const rows = [...(obj(payment) ? [payment] : []), ...nested(router)];
-  const stage = pyusdStage(...reads);
+  const all = carriers(reads);
+  const ids = [wanted, ...all.flatMap(statedIds)].filter(given);
+  const id = orderId(text(ids[0]).trim())?.toLowerCase() ?? null;
+  if (ids.length && (id === null || ids.some((v) => !sameId(v, id)))) {
+    return {
+      rozoPaymentId: orderId(wanted), conflict: true, stage: null, state: 'unknown', moneyDetected: false, amount: null, deadlineMs: null, deposit: null,
+      code: ask && 'DEPOSIT_INCOMPLETE', message: `The answers about this order do not name the same order. ${CHECKING}`,
+    };
+  }
+  const own = all.filter((c) => statedIds(c).length > 0);
+  const identified = own.includes(row);
+  const stage = stageOf(own);
   const settled = router?.coinbase?.settled === true;
   const seen = rows.some(fundsSeen);
   const bounced = rows.some((r) => isBounced(r.status));
@@ -240,12 +264,13 @@ export function pyusdDecision(payment: any, router: any, ask: PyusdAsk | null, n
   const problem = rows.some((r) => unsettledPayin(r) !== null) || ['manual_review', 'failed_provider'].includes(router?.routerState?.status);
   const money = seen || (router?.payin?.confirmed === true && !settled) || bounced || refunded || problem || rows.some((r) => moneyDetected(r.source, r.status));
   // `payable` is stated by the order, and no answer that speaks of it disagrees.
-  const payable = row.pyusd?.payable === true && carriers(reads).every((c) => !given(c.pyusd?.payable) || c.pyusd.payable === true);
+  const payable = identified && row.pyusd?.payable === true &&
+    all.every(({ pyusd: b }) => !given(b) || ((!given(b.payable) || b.payable === true) && (!given(b.stage) || b.stage === 'awaiting_payment')));
   const expiries = [row.expiresAt, ...rows.map((r) => r.expiresAt).filter(given)].map(parseTime);
   const expiry = expiries.includes(null) ? null : Math.min(...(expiries as number[]));
-  const raw = toBaseUnits(text(row.source?.amount), PYUSD_DECIMALS);
+  const raw = identified ? toBaseUnits(text(row.source?.amount), PYUSD_DECIMALS) : null;
   const amount = raw === null ? null : decimal(raw);
-  const facts = { rozoPaymentId: orderId(row.id) ?? orderId(router?.rozo_payment_id), stage, moneyDetected: money || touched(stage), amount };
+  const facts = { rozoPaymentId: id, conflict: false, stage, moneyDetected: money || touched(stage), amount };
 
   const elsewhere = seen ? FUNDS_SEEN_GUIDANCE : bounced ? BOUNCED_GUIDANCE : refunded ? REFUNDED_GUIDANCE : null;
   const progress: { state: State | null; guidance: string } =
@@ -266,16 +291,15 @@ export function pyusdDecision(payment: any, router: any, ask: PyusdAsk | null, n
   if (seen) return no('ORDER_ALREADY_FUNDED', FUNDS_SEEN_GUIDANCE);
   if (facts.moneyDetected) return no('ORDER_ALREADY_FUNDED', ALREADY);
   if (settled || row.status !== 'payment_unpaid' || rows.some((r) => given(r.status) && r.status !== 'payment_unpaid')) return no('ORDER_NOT_PAYABLE', `The order is not open for a payment. ${CHECKING}`);
-  if (!askedPyusd || String(row.source?.chainId ?? '') !== ask.chainId) {
+  if (!askedPyusd || plain(row.source?.chainId) !== ask.chainId) {
     return no('REUSED_SOURCE_MISMATCH', `This payment link already has an order that is, or may be, a PYUSD order, and it is not for the coin and chain asked for now. ${CHECKING}`);
   }
-  const why = detailsProblem(row, reads, stage, payable, raw, ask);
+  const why = !identified ? 'The order does not state its id.' : detailsProblem(row, all, stage, payable, raw, ask);
   if (why) return no('DEPOSIT_INCOMPLETE', `${why} ${CHECKING}`);
   if (deadlineMs === null || deadlineMs - now < Math.max(ask.floorMs, PYUSD_HIDE_BEFORE_EXPIRY_MS)) return no('NOT_ENOUGH_TIME', PYUSD_NEARLY_OVER);
   return { ...facts, state: progress.state, code: null, message: '', deadlineMs, deposit: { address: row.source.receiverAddress, amount: amount!, amountBaseUnits: raw!, deadlineMs } };
 }
 
-const text = (v: unknown): string => (typeof v === 'string' ? v : '');
 /** Exact decimal text of base units, always 6 decimals. */
 const decimal = (raw: string): string => raw.padStart(PYUSD_DECIMALS + 1, '0').replace(/(\d{6})$/, '.$1');
 
@@ -284,7 +308,7 @@ const decimal = (raw: string): string => raw.padStart(PYUSD_DECIMALS + 1, '0').r
  * coin, chain, pinned contract, address, amount, expected amount, stage and `payable`. A missing one is never assumed,
  * and one that another answer states differently is not used.
  */
-function detailsProblem(row: any, reads: any[], stage: PyusdStage | null, payable: boolean, raw: string | null, ask: PyusdAsk): string | null {
+function detailsProblem(row: any, all: any[], stage: PyusdStage | null, payable: boolean, raw: string | null, ask: PyusdAsk): string | null {
   const s = row.source ?? {};
   const contract = PYUSD_CONTRACTS[ask.chainId]?.toLowerCase();
   if (symbolOf(s).toUpperCase() !== PYUSD || !contract) return 'The order is not a PYUSD order on this chain.';
@@ -295,11 +319,11 @@ function detailsProblem(row: any, reads: any[], stage: PyusdStage | null, payabl
   if (!/^0x[0-9a-fA-F]{40}$/.test(text(s.receiverAddress)) || s.receiverMemo) return 'The order has no plain deposit address of its own.';
   const due = ask.callerPays === null ? null : toBaseUnits(ask.callerPays, PYUSD_DECIMALS);
   if (raw === null || raw === '0' || due === null || !given(row.pyusd.expectedRaw)) return 'The order or the invoice does not state its amount.';
-  if (raw !== due || String(row.pyusd.expectedRaw) !== raw) return 'The order amount does not match the invoice total.';
-  const fits = (v: unknown, want: string): boolean => !given(v) || String(v).toLowerCase() === want.toLowerCase();
-  const agrees = carriers(reads).every(({ source: c, pyusd }) =>
+  if (raw !== due || plain(row.pyusd.expectedRaw) !== raw) return 'The order amount does not match the invoice total.';
+  const fits = (v: unknown, want: string): boolean => !given(v) || plain(v).toLowerCase() === want.toLowerCase();
+  const agrees = all.every(({ source: c, pyusd }) =>
     fits(c?.tokenSymbol, PYUSD) && fits(c?.chainId, ask.chainId) && fits(c?.tokenAddress, contract) && fits(c?.receiverAddress, s.receiverAddress) && !c?.receiverMemo &&
-    (!given(c?.amount) || toBaseUnits(String(c.amount), PYUSD_DECIMALS) === raw) && fits(pyusd?.expectedRaw, raw));
+    (!given(c?.amount) || toBaseUnits(plain(c.amount), PYUSD_DECIMALS) === raw) && fits(pyusd?.expectedRaw, raw));
   return agrees ? null : 'Two answers about this order differ.';
 }
 

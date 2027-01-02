@@ -84,7 +84,7 @@ function pyusdFailure(asked: boolean, err: unknown, read: { httpStatus: number |
 
 /** The PYUSD decision about an order read by its payment link; null when the answer is for another link. */
 function pyusdByLink(body: any, linkId: string, now: number): PyusdDecision | null {
-  return typeof body?.pl_id === 'string' && canonicalLinkId(body.pl_id) === canonicalLinkId(linkId) ? pyusdDecision(null, body, null, now) : null;
+  return typeof body?.pl_id === 'string' && canonicalLinkId(body.pl_id) === canonicalLinkId(linkId) ? pyusdDecision(null, body, null, now, null) : null;
 }
 
 function str(v: unknown, max = 200): string | null {
@@ -290,12 +290,18 @@ async function createAlphaOrder(api: Api, now: () => number, link: ParsedLink, r
 
   // 2. Create or re-read the order (idempotent per link and coin on the router).
   const res = await api.alphaOption({ url: link.url, network: net, token });
-  const opt = res.status === 200 && !pyusdMark(res.json) ? alphaOptionFromBody(res.json, net, token) : null;
+  const t = now();
+  // The same decision as for every other address: an answer with a PYUSD mark gives none on TRON or TON.
+  const order = res.status === 200 ? pyusdDecision(null, res.json, { chainId: r.chainId, token, callerPays: null, linkExpiryMs: null, floorMs: MIN_REMAINING_MS }, t, null) : null;
+  if (order) {
+    return fail(order.code!, PYUSD_IN_THE_WAY, { ...base, ...(order.rozoPaymentId ? { rozoPaymentId: order.rozoPaymentId } : {}), orderExists: true, pyusdStage: order.stage, doNotPay: true });
+  }
+  const opt = res.status === 200 ? alphaOptionFromBody(res.json, net, token) : null;
   if (!opt) {
     const raw = res.status === 200 ? 'MALFORMED' : typeof res.json?.code === 'string' ? res.json.code : `HTTP_${res.status}`;
     const upstreamCode = UPSTREAM_CODE_RE.test(raw) ? raw : 'UNKNOWN';
     const pyusd = pyusdCreateFailure(false, { code: upstreamCode, message: '', httpStatus: res.status, body: res.json });
-    if (pyusd) return fail(upstreamCode === 'MALFORMED' ? 'DEPOSIT_INCOMPLETE' : upstreamCode, pyusd.message, { ...base, upstreamCode, httpStatus: res.status, doNotPay: true, ...pyusd.extra });
+    if (pyusd) return fail(upstreamCode, pyusd.message, { ...base, upstreamCode, httpStatus: res.status, doNotPay: true, ...pyusd.extra });
     const f = alphaFailure(upstreamCode);
     return fail(f.code, f.message, { ...base, upstreamCode, httpStatus: res.status, doNotPay: f.doNotPay });
   }
@@ -314,7 +320,6 @@ async function createAlphaOrder(api: Api, now: () => number, link: ParsedLink, r
 
   // 3. Time left, on our clock and on the router's (the deadline is shared by
   // every coin of this link and never renewed).
-  const t = now();
   let remaining = opt.expiresAtMs - t;
   if (opt.serverTimeMs !== null) remaining = Math.min(remaining, opt.expiresAtMs - opt.serverTimeMs);
   if (opt.expired || remaining <= 0) {
@@ -683,8 +688,10 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const status = str(payment?.status);
         const base = { rozoPaymentId, reused: Boolean(created?.reused), support: SUPPORT };
 
+        // One reading of the clock for every check of this order.
+        const at = now();
         // PYUSD on either side: one decision, and the details come from it alone.
-        const order = pyusdDecision(payment, created, { chainId, token, callerPays: snap.callerPays, linkExpiryMs: p.expiryMs ?? null, floorMs: MIN_REMAINING_MS }, now());
+        const order = pyusdDecision(payment, created, { chainId, token, callerPays: snap.callerPays, linkExpiryMs: p.expiryMs ?? null, floorMs: MIN_REMAINING_MS }, at, rozoPaymentId);
         if (order && !order.deposit) {
           return fail(order.code!, order.message, { ...base, ...(order.code === 'NOT_ENOUGH_TIME' && order.deadlineMs !== null ? { expiresAt: new Date(order.deadlineMs).toISOString() } : {}) });
         }
@@ -737,7 +744,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           if (quoteExp === null) {
             return fail('EXPIRY_UNPARSABLE', 'This native order carries no quoteExpiresAt (price lock); refusing to hand out a deposit address.', base);
           }
-          if (quoteExp - now() < MIN_REMAINING_MS) {
+          if (quoteExp - at < MIN_REMAINING_MS) {
             return fail(
               'QUOTE_EXPIRED',
               'The price lock on this native order has ended or has less than 10 minutes left. Do not fund it: a late payment is valued at the arrival price and may need manual review. Pay with USDC or USDT, or retry later for a fresh order.',
@@ -745,8 +752,9 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
             );
           }
         }
-        const deadline = Math.min(details?.deadlineMs ?? Infinity, intentExp, p.expiryMs ?? Infinity, quoteExp ?? Infinity);
-        if (!Number.isFinite(deadline) || deadline - now() < MIN_REMAINING_MS) {
+        const deadline = details ? details.deadlineMs : Math.min(intentExp, p.expiryMs ?? Infinity, quoteExp ?? Infinity);
+        // With details the decision has checked the time, and a fresh link is never its advice.
+        if (!details && (!Number.isFinite(deadline) || deadline - at < MIN_REMAINING_MS)) {
           return fail('NOT_ENOUGH_TIME', 'Less than 10 minutes remain on the order or the Coinbase link. Ask for a fresh link; do not fund this order.', base);
         }
         const deadlineIso = new Date(deadline).toISOString();
@@ -826,7 +834,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         if (url !== undefined && rozoPaymentId !== undefined) return fail('INVALID_INPUT', 'Pass either rozoPaymentId or url, not both.');
         if (url !== undefined) return await statusByLink(ctx.api, parseCoinbaseLink(url), now());
         const id = assertRozoPaymentId(rozoPaymentId);
-        const payment = await ctx.api.getPayment(id);
+        let payment = await ctx.api.getPayment(id);
         // A bridge order pays a wallet, not an invoice: the bridge rules decide, and they never ask for a top-up.
         // Never a PYUSD order: the bridge does not take that coin.
         const bothMarks = isBridgeOrder(payment) && !pyusdMark(payment);
@@ -838,7 +846,9 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           router = null;
         }
         // PYUSD on either answer: one decision gives the state and the text.
-        const pyusd = pyusdDecision(payment, router, null, now());
+        const pyusd = pyusdDecision(payment, router, null, now(), id);
+        // Two different orders in the answers: report none of their facts under this id.
+        if (pyusd?.conflict) payment = router = null;
         const settled = router?.coinbase?.settled === true;
         // With one mark only, an invoice that the router saw paid still counts: the general answer below says so.
         const routerPaid = marked && !settled && router?.payin?.confirmed === true;

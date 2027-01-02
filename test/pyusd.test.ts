@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { INTENTS_BASE, MPP_BASE } from '../src/api';
 import { handleMcp } from '../src/index';
 import baseline from './fixtures/pyusd-baseline.json';
@@ -33,9 +33,13 @@ function mock(o: Opt = {}) {
       return o.create ? json(o.create[1], o.create[0]) : json({ rozoPaymentId: ID, reused: false });
     }
     if (url === `${INTENTS_BASE}/payments/${ID}`) {
-      return json({ status: 'payment_unpaid', appId: 'merchant_openrouter', expiresAt: FUTURE, source: { chainId: '42161', tokenSymbol: 'PYUSD', tokenAddress: ARB, receiverAddress: ADDRESS, amount: '5.050000', amountReceived: null, txHash: null, ...o.source }, pyusd: { stage: 'awaiting_payment', expectedRaw: '5050000', payable: true }, ...o.payment });
+      return json({ id: ID, status: 'payment_unpaid', appId: 'merchant_openrouter', expiresAt: FUTURE, source: { chainId: '42161', tokenSymbol: 'PYUSD', tokenAddress: ARB, receiverAddress: ADDRESS, amount: '5.050000', amountReceived: null, txHash: null, ...o.source }, pyusd: { stage: 'awaiting_payment', expectedRaw: '5050000', payable: true }, ...o.payment });
     }
-    if (url.startsWith(`${MPP_BASE}/invoice-status`)) return json({ coinbase: { settled: false, status: 'ACTIVE' }, ...o.router });
+    if (url.startsWith(`${MPP_BASE}/invoice-status`)) {
+      // As the router answers: both the answer and its order name the order.
+      const row = o.router?.rozoPayment;
+      return json({ rozo_payment_id: ID, coinbase: { settled: false, status: 'ACTIVE' }, ...o.router, ...(row && typeof row === 'object' && !Array.isArray(row) ? { rozoPayment: { id: ID, ...row } } : {}) });
+    }
     if (o.alpha && url === `${MPP_BASE}/tron-ton-alpha/option`) return json(o.alpha[1], o.alpha[0]);
     return json({ error: 'unexpected' }, 500);
   };
@@ -335,6 +339,98 @@ describe('no upstream field stands for an internal result', () => {
   });
 });
 
+// Added after f2de025.
+describe('two answers that name different orders', () => {
+  const B = '99999999-2222-3333-4444-555555555555';
+  const block = (stage: string) => ({ stage, expectedRaw: '5050000', payable: stage === 'awaiting_payment' });
+  const raw = { id: ID, status: 'payment_unpaid', expiresAt: FUTURE, source: { chainId: '42161', tokenSymbol: 'PYUSD', tokenAddress: ARB, receiverAddress: ADDRESS, amount: '5.05' }, pyusd: block('awaiting_payment') };
+  it('create: the order read is not the order created, so no address', async () => {
+    const cases: Opt[] = [{ payment: { id: B } }, { payment: { id: 7 } }, { payment: { id: undefined } }, { create: [200, { rozoPaymentId: ID, raw: { ...raw, id: B } }] }, { create: [200, { rozoPaymentId: ID, rozo_payment_id: B }] }];
+    for (const o of cases) {
+      const r = await create('42161', { quote: LISTED, ...o });
+      expect([JSON.stringify(o), r.body.error?.code, r.text.includes(ADDRESS)]).toEqual([JSON.stringify(o), 'DEPOSIT_INCOMPLETE', false]);
+      expect(r.body.error.message).toContain('do NOT pay again');
+    }
+    expect((await create('42161', { quote: LISTED, create: [200, { rozoPaymentId: ID.toUpperCase(), raw }] })).body.deposit.receiverAddress).toBe(ADDRESS);
+  });
+  it('payment_status: another order never makes this one done or expired, and none of its facts are reported', async () => {
+    for (const stage of ['completed', 'expired', 'confirming']) for (const settled of [true, false]) {
+      const cases: Opt[] = [
+        { router: { rozo_payment_id: B, pyusd: block(stage) } }, { router: { rozoPayment: { id: B, pyusd: block(stage) } } }, { router: { rozo_payment_id: B, rozoPayment: { id: B, pyusd: block(stage) } } },
+        { payment: { id: B, status: 'payment_expired', pyusd: block(stage), destination: { txHash: '0xOTHER' } } },
+      ];
+      for (const o of cases) {
+        const r = await tool('payment_status', { rozoPaymentId: ID }, { ...o, router: { ...o.router, coinbase: { settled } } });
+        expect(r.body).toMatchObject({ rozoPaymentId: ID, state: 'unknown', pyusdStage: null, status: null, coinbaseSettled: null });
+        expect(r.body.guidance).toMatch(/We are checking.*do NOT pay again/);
+        expect(r.text).not.toMatch(/Done|[Ee]xpired|0xOTHER/);
+      }
+    }
+    const url = (await tool('payment_status', { url: LINK }, { router: { ok: true, pl_id: 'pl_01TEST', rozoPayment: { id: B, pyusd: block('completed') } } })).body;
+    expect([url.state, url.phase, url.settled]).toEqual(['unknown', 'pending', false]);
+  });
+  it('an object without an id cannot give a stage, only hold the payment back', async () => {
+    const r = await tool('payment_status', { rozoPaymentId: ID }, { router: { rozo_payment_id: undefined, pyusd: block('completed') } });
+    expect([r.body.state, r.body.pyusdStage, r.body.guidance.includes('cannot be paid right now')]).toEqual(['awaiting_payment', 'awaiting_payment', true]);
+  });
+});
+
+describe('an ordinary order with values of any type in the fields that the mark reads', () => {
+  const ODD = [{}, { toString: null }, { toString: null, valueOf: null }, JSON.parse('{"__proto__":null}'), [], [ARB], ['PYUSD'], [{ tokenSymbol: 'PYUSD' }], 0, 1, -1, 1e21, true, false, '', ' ', 'x', null];
+  const usdc = (source = {}, payment = {}, router = {}): Opt => ({ source: { tokenSymbol: 'USDC', tokenAddress: '', ...source }, payment: { pyusd: undefined, ...payment }, router });
+  const both = async (o: Opt) => [(await create('42161', o, 'USDC')).text, (await tool('payment_status', { rozoPaymentId: ID }, o)).text] as const;
+  // Before PYUSD no tool read these fields, so the answer is the one without them (whose hashes are in the baseline).
+  it('fields that were not read before change nothing', async () => {
+    const plain = await both(usdc());
+    expect([plain[0].includes(ADDRESS), plain[1].includes('Awaiting deposit')]).toEqual([true, true]);
+    for (const v of ODD) {
+      // An object in `pyusd` is a block, whatever is in it: a mark. Everything else is not.
+      const notBlock = v === null || typeof v !== 'object' || Array.isArray(v) ? [{ pyusd: v }, { rozoPayment: { pyusd: v } }, { raw: { pyusd: v } }] : [];
+      const fields = [{ pyusdPossible: v === true ? 'true' : v }, { existingOrder: v }, { existingOrder: { source: v } }, { existingOrder: { source: { tokenSymbol: v, tokenAddress: v } } }, { rozoPayment: v }, { raw: v }, { rozoPayment: { source: { tokenSymbol: v, tokenAddress: v } } }, { raw: { source: v } }, { id: v }, { rozoPaymentId: v }, { rozo_payment_id: v }, ...notBlock];
+      expect(await both(usdc({ tokenAddress: v })), JSON.stringify(v)).toEqual(plain);
+      for (const f of fields) {
+        expect(await both(usdc({}, f)), `order ${JSON.stringify(f)}`).toEqual(plain);
+        expect((await both(usdc({}, {}, f)))[1], `router ${JSON.stringify(f)}`).toBe(plain[1]);
+        if (!('rozoPaymentId' in f)) expect((await create('42161', { ...usdc(), create: [200, { rozoPaymentId: ID, reused: false, ...f }] }, 'USDC')).text, `create ${JSON.stringify(f)}`).toBe(plain[0]);
+      }
+    }
+  });
+  it('a refusal with such values stays the plain refusal', async () => {
+    for (const v of ODD) for (const f of [{ existingOrder: v }, { existingOrder: { source: { tokenSymbol: v, tokenAddress: v, chainId: v } } }, { reason: v }, { rozoPaymentId: v }, { raw: v }]) {
+      const r = await create('42161', { ...usdc(), create: [409, { code: 'ORDER_ALREADY_ACTIVE', message: 'm', ...f }] }, 'USDC');
+      expect([JSON.stringify(f), r.body]).toEqual([JSON.stringify(f), { error: { code: 'ORDER_ALREADY_ACTIVE', message: 'm' }, httpStatus: 409 }]);
+    }
+  });
+});
+
+describe('the time limit of a PYUSD order', () => {
+  it('a clock that passes the limit during the call never leads to "ask for a fresh link"', async () => {
+    const start = Date.parse('2027-01-02T00:00:00Z');
+    // The clock moves one second at every reading; the limit falls on each of the readings in turn.
+    for (let s = -2; s < 12; s++) {
+      let n = 0;
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => start + 1000 * n++);
+      const r = await create('42161', { quote: LISTED, payment: { expiresAt: new Date(start + 600_000 + s * 1000).toISOString() } });
+      clock.mockRestore();
+      expect(r.text, `limit at reading ${s}`).not.toMatch(/fresh link|new (payment )?link/i);
+      if (r.body.error) expect(r.body.error).toMatchObject({ code: 'NOT_ENOUGH_TIME', message: expect.stringContaining('has nearly ended') });
+      else expect(r.body.deposit.receiverAddress).toBe(ADDRESS);
+    }
+  });
+});
+
+describe('TRON / TON: a valid option goes through the same decision', () => {
+  const option = { ok: true, alpha: true, network: 'tron', tokenSymbol: 'USDT', expectedAmount: '5.37', expectedAmountAtomic: '5370000', receivingAddressDisplay: `T${'A'.repeat(33)}`, paymentReference: null, expiresAt: FUTURE, orderState: 'open' };
+  it('without a mark the address is given; with any mark it is not', async () => {
+    const go = (more: object) => create('728126428', { alpha: [200, { ...option, ...more }], router: { ok: true, pl_id: 'pl_01TEST' } }, 'USDT');
+    expect((await go({})).body.deposit.payTo).toBe(option.receivingAddressDisplay);
+    for (const more of [{ pyusdPossible: true }, { pyusd: { stage: 'expired' } }, { existingOrder: { source: { tokenSymbol: 'PYUSD' } } }, { rozoPayment: { id: ID, pyusd: { stage: 'awaiting_payment' } } }, { source: { tokenAddress: ARB } }]) {
+      const r = await go(more);
+      expect([r.text.includes(option.receivingAddressDisplay), r.body.doNotPay, /another coin|new (payment )?link|fresh link/i.test(r.text)]).toEqual([false, true, false]);
+    }
+  });
+});
+
 describe('a PYUSD mark on either answer: done and expired come from the stage alone', () => {
   const STAGES = ['awaiting_payment', 'expired', 'payin_seen', 'confirming', 'sweeping', 'paying_invoice', 'completed', 'needs_review', 'x', undefined];
   const DONE = /\bDone\b|is complete\b/;
@@ -428,7 +524,7 @@ describe('a marked refusal, and a reused order that is not for this request', ()
     }
   });
   it('the create answer contradicts the order: no address; the same facts in it change nothing', async () => {
-    const raw = { status: 'payment_unpaid', source: { chainId: 42161, tokenSymbol: 'PYUSD', tokenAddress: ARB.toLowerCase(), receiverAddress: ADDRESS, amount: '5.05' }, pyusd: { stage: 'awaiting_payment', expectedRaw: '5050000', payable: true } };
+    const raw = { id: ID, status: 'payment_unpaid', source: { chainId: 42161, tokenSymbol: 'PYUSD', tokenAddress: ARB.toLowerCase(), receiverAddress: ADDRESS, amount: '5.05' }, pyusd: { stage: 'awaiting_payment', expectedRaw: '5050000', payable: true } };
     const go = (more: object) => create('42161', { quote: LISTED, create: [200, { rozoPaymentId: ID, reused: false, source: { chainId: '42161', tokenSymbol: 'PYUSD', tokenAddress: ARB }, raw: { ...raw, ...more } }] });
     expect((await go({})).body.deposit.receiverAddress).toBe(ADDRESS);
     for (const more of [{ source: { ...raw.source, chainId: '1' } }, { source: { ...raw.source, receiverAddress: `0x${'cd'.repeat(20)}` } }, { source: { ...raw.source, amount: '6' } }, { source: { ...raw.source, tokenSymbol: 'USDC' } }, { pyusd: { ...raw.pyusd, payable: false } }, { pyusd: { ...raw.pyusd, expectedRaw: '1' } }, { pyusd: { ...raw.pyusd, stage: 'confirming' } }]) {
