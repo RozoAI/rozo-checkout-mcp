@@ -36,21 +36,33 @@ describe('listing', () => {
   it('a quote that lists PYUSD reads exactly like one that does not', async () => {
     const plain = { supportedSources: { '1': ['USDC', 'ETH'], '42161': ['USDC'] }, sourceMeta: rest, nativeMaxUsd: { '1': { ETH: 900 } }, nativeMinUsd: { '1': { ETH: 1 } } };
     for (const s of ['PYUSD', 'pyusd']) {
-      const quote = { supportedSources: { '1': ['USDC', s, 'ETH'], '42161': [s, 'USDC'] }, sourceMeta: { [`${s}@1`]: { max_raw: '1' }, ...rest, [`${s}@42161`]: {} }, nativeMaxUsd: { '1': { ETH: 900, [s]: 200 } }, nativeMinUsd: { '1': { ETH: 1, [s]: 1 } } };
+      const quote = { supportedSources: { '1': ['USDC', s, 'ETH'], '42161': [s, 'USDC'] }, sourceMeta: { [`${s}@1`]: { max_raw: '1' }, ...rest, [`${s}@42161`]: {} }, nativeMaxUsd: { '1': { ETH: 900 }, [s]: 200 }, nativeMinUsd: { '1': { ETH: 1 }, [s]: 1 } };
       expect((await tool('quote_invoice', { url: LINK }, { quote })).text).toBe((await tool('quote_invoice', { url: LINK }, { quote: plain })).text);
     }
+  });
+  it('the data of another coin is as the router sent it, also where it says PYUSD', async () => {
+    const sourceMeta = { 'USDC@1': { notes: ['PYUSD', 'USDC'] } };
+    expect((await tool('quote_invoice', { url: LINK }, { quote: { sourceMeta } })).body.sourceMeta).toEqual(sourceMeta);
+  });
+  it('a list of entries loses the PYUSD ones', async () => {
+    const usdc = { tokenSymbol: 'USDC', chainId: '1' };
+    expect((await tool('quote_invoice', { url: LINK }, { quote: { sourceMeta: [{ tokenSymbol: 'PYUSD', chainId: '1' }, usdc] } })).body.sourceMeta).toEqual([usdc]);
   });
   it('the static lists do not name it', async () => {
     for (const [name, args] of [['supported_coins', {}], ['payment_options', {}]] as const) expect((await tool(name, args)).text).not.toMatch(/pyusd/i);
   });
   it('everything else in a table stays as sent', () => {
+    const entries = { 'USDC@1': { notes: ['PYUSD', 'USDC'], PYUSD: 1, more: [{ tokenSymbol: 'PYUSD' }] }, '1': ['PYUSD'], x: 'PYUSD', note: { symbol: 'PYUSD' } };
+    expect(JSON.stringify(withoutPyusd({ 'PYUSD@1': {}, ...entries, pyusd: 1 }))).toBe(JSON.stringify(entries));
+    const items = [{ tokenSymbol: 'USDC', notes: ['PYUSD'] }, ['PYUSD'], 'USDC', null, 7];
+    expect(withoutPyusd(['PYUSD', { tokenSymbol: 'PYUSD', chainId: '1' }, { symbol: 'pyusd' }, ...items])).toEqual(items);
     for (const v of [{}, [], { a: null, b: [1, 'USDC', { c: [] }], '2': 1, '1': { 'X@1': '' } }, ['USDC', 7]]) expect(JSON.stringify(withoutPyusd(v))).toBe(JSON.stringify(v));
   });
 });
 
 it.each(['1', '42161', '728126428'])('create with PYUSD on %s: one local text, no request', async (chainId) => {
   for (const tokenSymbol of ['PYUSD', 'pyusd', ' PyUSD ']) {
-    const r = await tool('create_deposit_order', { url: LINK, chainId, tokenSymbol }, { quote: { supportedSources: { [chainId]: ['PYUSD'] } } });
+    const r = await tool('create_deposit_order', { url: LINK, chainId, tokenSymbol, email: 'not an email' }, { quote: { supportedSources: { [chainId]: ['PYUSD'] } } });
     expect(r.body).toEqual({ error: { code: 'UNSUPPORTED_SOURCE', message: 'PYUSD is not available through this tool yet. Pay on the order page of the link, or choose another listed coin.' } });
     expect(r.calls).toEqual([]);
   }
@@ -58,7 +70,7 @@ it.each(['1', '42161', '728126428'])('create with PYUSD on %s: one local text, n
 
 describe('status of an order in PYUSD', () => {
   const py = { source: { ...ORDER.source, tokenSymbol: 'PYUSD', txHash: '0xTX' }, pyusd: { stage: 'completed' } };
-  const TEXT = `This order is paid with PYUSD on the checkout page; check its status there: ${PAGE}. Do not pay again from here.`;
+  const TEXT = `This is a PYUSD order. Check its status on the checkout page: ${PAGE}. Do not pay again from here.`;
   it('one fixed answer, whatever else is stated', async () => {
     for (const status of ['payment_unpaid', 'payment_expired', 'payment_completed', 'payment_bounced', 'x']) for (const settled of [true, false]) {
       const router = { coinbase: { settled } };
@@ -67,11 +79,23 @@ describe('status of an order in PYUSD', () => {
       }
       expect((await tool('payment_status', { url: LINK }, { router: { ...router, rozoPayment: { ...py, status } } })).body).toEqual({ guidance: TEXT });
     }
-    const noId = await tool('payment_status', { url: LINK }, { router: { rozo_payment_id: null, rozoPayment: py } });
-    expect(noId.body).toEqual({ guidance: 'This order is paid with PYUSD on the checkout page; check its status there. Do not pay again from here.' });
+  });
+  it('the symbol counts in any letter case, on either answer', async () => {
+    for (const tokenSymbol of ['pyusd', 'PyUsd']) {
+      const order = { source: { tokenSymbol } };
+      for (const o of [{ payment: { ...order, status: 'payment_expired' } }, { router: { coinbase: { settled: true }, rozoPayment: order } }]) expect((await tool('payment_status', { rozoPaymentId: ID }, o)).body).toEqual({ guidance: TEXT });
+      expect((await tool('payment_status', { url: LINK }, { router: { coinbase: { settled: true }, rozoPayment: order } })).body).toEqual({ guidance: TEXT });
+    }
+    expect(TEXT).not.toMatch(/\bpaid\b/i);
+  });
+  it('by url: a link to the page only for a valid order id', async () => {
+    for (const rozo_payment_id of [null, '-'.repeat(36), ID.replace(/-/g, 'a'), 7]) {
+      const r = await tool('payment_status', { url: LINK }, { router: { rozo_payment_id, rozoPayment: py } });
+      expect(r.body).toEqual({ guidance: 'This is a PYUSD order. Check its status on the checkout page. Do not pay again from here.' });
+    }
   });
   it('any other symbol value keeps the general answer', async () => {
-    for (const tokenSymbol of ['USDC', 'pyusd', ['PYUSD'], null, 1]) {
+    for (const tokenSymbol of ['USDC', 'PYUSD2', ['PYUSD'], null, 1]) {
       const o = { payment: { source: { ...ORDER.source, tokenSymbol } }, router: { rozoPayment: { source: { tokenSymbol } } } };
       expect((await tool('payment_status', { rozoPaymentId: ID }, o)).body.guidance).toContain('Awaiting deposit');
       expect((await tool('payment_status', { url: LINK }, o)).body.phase).toBe('pending');

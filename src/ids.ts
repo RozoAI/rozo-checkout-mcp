@@ -47,8 +47,10 @@ export function parseCoinbaseLink(raw: unknown): ParsedLink {
   throw new InputError('BAD_LINK', 'Expected /payment-links/pl_* or /payment-sessions/paymentSession_*.');
 }
 
+export const isRozoPaymentId = (x: unknown): x is string => typeof x === 'string' && UUID_RE.test(x);
+
 export function assertRozoPaymentId(raw: unknown): string {
   const s = typeof raw === 'string' ? raw.trim() : '';
-  if (!UUID_RE.test(s)) throw new InputError('BAD_ROZO_PAYMENT_ID', 'rozoPaymentId must be a UUID.');
+  if (!isRozoPaymentId(s)) throw new InputError('BAD_ROZO_PAYMENT_ID', 'rozoPaymentId must be a UUID.');
   return s.toLowerCase();
 }

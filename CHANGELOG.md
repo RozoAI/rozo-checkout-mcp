@@ -8,8 +8,7 @@ text change the patch version. "Hidden" tools are not registered on the public s
 
 ### Changed
 
-- PYUSD is not offered here yet, also when MPP Router offers it: `quote_invoice` leaves it out of `sourceMeta` and the
-  limit tables, `create_deposit_order` refuses it with its own text before any request, and `payment_status` of an order
+- PYUSD is not offered here yet, also when MPP Router offers it: `quote_invoice` leaves it out of `sourceMeta`, `create_deposit_order` refuses it with its own text before any request, and `payment_status` of an order
   in PYUSD only points to the order page. Answers about every other coin are unchanged.
 - Agent Checkout tools (hidden): an empty `X-Rozo-Agent-Checkout-Credential` is refused instead of using `Authorization`.
 

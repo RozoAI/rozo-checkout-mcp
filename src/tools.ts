@@ -387,7 +387,7 @@ async function statusByLink(api: Api, link: ParsedLink): Promise<ToolResult> {
     return fail('STATUS_MISMATCH', 'The status answer is for a different link. Do not pay again; retry in a minute.', { linkId: link.linkId });
   }
   const rp = typeof d.rozo_payment_id === 'string' && /^[0-9a-f-]{36}$/i.test(d.rozo_payment_id) ? d.rozo_payment_id.toLowerCase() : null;
-  if (d.rozoPayment?.source?.tokenSymbol === 'PYUSD') return ok({ guidance: pyusdStatusText(rp) });
+  if (isPyusdSymbol(d.rozoPayment?.source?.tokenSymbol)) return ok({ guidance: pyusdStatusText(rp) });
   return ok({
     linkId: link.linkId,
     rozoPaymentId: rp,
@@ -531,12 +531,12 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     },
     async ({ url, chainId, tokenSymbol, email: rawEmail, refundAddress: rawRefund }) => {
       try {
+        if (isPyusdSymbol(tokenSymbol.trim())) return fail('UNSUPPORTED_SOURCE', PYUSD_NOT_HERE);
         const email = normalizeContactEmail(rawEmail);
         if (email === undefined) {
           return fail('INVALID_EMAIL', 'email must be a valid email address (name@example.com). It is optional: omit it to continue without one.');
         }
         const token = tokenSymbol.trim().toUpperCase();
-        if (isPyusdSymbol(token)) return fail('UNSUPPORTED_SOURCE', PYUSD_NOT_HERE);
         if (!isSupportedSource(chainId, token)) {
           return fail('UNSUPPORTED_SOURCE', `${token} on ${chainName(chainId) ?? chainId} is not supported.`, { supportedSources: ALL_SOURCES });
         }
@@ -758,7 +758,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         } catch {
           router = null;
         }
-        if ([payment, router?.rozoPayment].some((o) => o?.source?.tokenSymbol === 'PYUSD')) return ok({ guidance: pyusdStatusText(id) });
+        if ([payment, router?.rozoPayment].some((o) => isPyusdSymbol(o?.source?.tokenSymbol))) return ok({ guidance: pyusdStatusText(id) });
         const settled = router?.coinbase?.settled === true;
         // With one mark only, an invoice that the router saw paid still counts: the general answer below says so.
         const routerPaid = marked && !settled && router?.payin?.confirmed === true;
