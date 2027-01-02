@@ -49,6 +49,8 @@ export interface SourceRow {
   route?: 'tron_ton_alpha';
   /** tron_ton_alpha only: the router's network key. */
   network?: 'tron' | 'ton';
+  /** Only in a quote_invoice answer, for a token the quote opened (pyusd.ts): its contract on this chain. */
+  tokenContracts?: Record<string, string>;
   /** tron_ton_alpha only: the published fee wording; the exact fee comes with the order. */
   fee?: string;
 }
