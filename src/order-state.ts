@@ -8,6 +8,17 @@ function str(v: unknown, max = 200): string | null {
   return typeof v === 'string' && v ? v.slice(0, max) : typeof v === 'number' ? String(v) : null;
 }
 
+/** Milliseconds of a time in seconds, milliseconds or text; null when it is none of them. */
+export function parseTime(v: unknown): number | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return v < 1e12 ? v * 1000 : v;
+  if (typeof v === 'string' && v) {
+    if (/^\d+$/.test(v)) return parseTime(Number(v));
+    const ms = Date.parse(v);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
 export function moneyDetected(source: any, status: unknown): boolean {
   const received = Number(source?.amountReceived ?? 0);
   return Boolean(

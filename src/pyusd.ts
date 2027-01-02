@@ -4,6 +4,7 @@
  * that was already made with it. Pure functions, no reads.
  */
 import { toBaseUnits, type SourceRow } from './coins';
+import { BOUNCED_GUIDANCE, FUNDS_SEEN_GUIDANCE, REFUNDED_GUIDANCE, fundsSeen, isBounced, moneyDetected, parseTime, unsettledPayin } from './order-state';
 import { SUPPORT } from './support';
 
 export const PYUSD = 'PYUSD';
@@ -80,41 +81,46 @@ const REFUSALS: Record<string, string> = {
   PYUSD_PAYER_LIMIT: 'Too many unpaid PYUSD orders are open. Nothing was created. Wait for them to expire, or use another coin.',
 };
 
-/** The link has a PYUSD order, and a payment may be on its way to it: follow that order, never "make a new link" now. */
+/** The link has a PYUSD order, and a payment may be on its way to it: follow that order, nothing else. */
 const existing = (id: string | null, seen: boolean): string =>
   (seen
     ? 'A payment was seen on the PYUSD order of this payment link. Do NOT pay again. '
     : 'This payment link already has a PYUSD order. It cannot be switched, replaced or paid with this call. Do not send anything now, and do NOT pay again. ') +
-  (id ? 'Keep the order id (rozoPaymentId) and call payment_status with it. ' : '') +
-  'A new payment link helps only after this order has expired or completed.';
+  (id ? 'Keep the order id (rozoPaymentId) and call payment_status with it.' : `Call payment_status with the order id (rozoPaymentId) of the earlier create_deposit_order answer, or contact ${SUPPORT.email}.`);
 /** The router names an order without saying which coin it is in, and PYUSD is possible. */
 const possible = (id: string | null): string =>
-  'An order already exists on this payment link, and it may be a PYUSD order. Do NOT pay (again), and do not create a new payment link. ' +
+  'An order already exists on this payment link, and it may be a PYUSD order. Do NOT pay (again), and do not create another order. ' +
   (id ? 'Call payment_status with the order id (rozoPaymentId).' : `Call payment_status with the order id (rozoPaymentId) of the earlier create_deposit_order answer, or contact ${SUPPORT.email}.`);
+/** TRON / TON asked for, and the status of the link shows a PYUSD order. */
+export const PYUSD_IN_THE_WAY = 'This payment link already has an order that is, or may be, a PYUSD order. Do not pay anything else for it, and do NOT pay again if you already did. Check payment_status.';
 const FUNDED = `A payment was found on this order. Do NOT pay again. Contact ${SUPPORT.email} with the order id.`;
 const UNREAD = `This payment link already has an order, but its progress could not be read. Do NOT pay (again) and do not create another order. Check payment_status with rozoPaymentId, or retry in a few seconds. If a payment was sent and this stays so, contact ${SUPPORT.email}.`;
 const MAYBE =
   'No clear answer: a PYUSD order may exist for this payment link. Do not pay anything yet. Check the status before you retry: payment_status if you have a rozoPaymentId, otherwise quote_invoice to see that the invoice is still unpaid. Then retry with the same chain and token only, which returns the existing order instead of a second one.';
 
 /**
- * What to say when create-invoice failed and PYUSD is on either side: asked for, or the coin of the order in the way.
- * Null for every other create. "Nothing was created" only when the router names no order; the order id is passed on.
+ * What to say when a create failed and PYUSD is on either side: asked for, or the coin (or possible coin) of the order
+ * in the way. Every tool that makes an order for a payment link asks here first (create_deposit_order: create-invoice
+ * and the TRON / TON route). Null for every other failure. A marked refusal never names another coin or link as the
+ * way on. "Nothing was created" only when the router names no order; the order id is passed on.
  */
 export function pyusdCreateFailure(asked: boolean, err: { code: string; message: string; httpStatus: number | null; body: any }): { message: string; extra: Record<string, unknown> } | null {
-  const b = err.body && typeof err.body === 'object' ? err.body : {};
+  const b = obj(err.body) ?? {};
   const refusal = Object.hasOwn(REFUSALS, err.code);
-  const marked = isPyusdOrder({ source: b.existingOrder?.source, pyusd: b.pyusd });
+  const mark = pyusdMark(b);
+  const marked = mark === 'order';
   const src = b.existingOrder?.source;
-  const other = typeof src?.tokenSymbol === 'string' && !marked;
-  const maybe = b.pyusdPossible === true && !other;
+  const other = !marked && namesOtherCoin(src);
+  const maybe = mark === 'possible' && !other;
   if (!asked && !refusal && !marked && !maybe) return null;
-  const id = typeof b.rozoPaymentId === 'string' && /^[0-9a-f-]{36}$/i.test(b.rozoPaymentId) ? b.rozoPaymentId : null;
-  const exists = id !== null || b.orderExists === true;
+  const id = orderId(b.rozoPaymentId);
+  const exists = id !== null || b.orderExists === true || marked || maybe;
+  const named = symbolOf(src);
   const extra = {
     ...(id ? { rozoPaymentId: id } : {}),
     ...(exists ? { orderExists: true } : {}),
-    ...(typeof src?.tokenSymbol === 'string' ? { existingOrder: { tokenSymbol: src.tokenSymbol.slice(0, 12), chainId: String(src.chainId ?? '').slice(0, 12) } } : {}),
-    ...(b.pyusd ? { pyusdStage: pyusdStage({ pyusd: b.pyusd }) } : {}),
+    ...(named ? { existingOrder: { tokenSymbol: named.slice(0, 12), chainId: String(src.chainId ?? '').slice(0, 12) } } : {}),
+    ...(b.pyusd ? { pyusdStage: pyusdStage(b) } : {}),
   };
   const known = err.httpStatus !== null && err.httpStatus >= 400 && err.httpStatus < 500;
   if (!known) return { message: exists ? UNREAD : MAYBE, extra };
@@ -133,55 +139,168 @@ const STAGES = ['awaiting_payment', 'expired', 'payin_seen', 'confirming', 'swee
 export type PyusdStage = (typeof STAGES)[number];
 
 const PINNED = new Set(Object.values(PYUSD_CONTRACTS).map((a) => a.toLowerCase()));
-const hasSymbol = (payment: any): boolean => String(payment?.source?.tokenSymbol ?? '').toUpperCase() === PYUSD;
+const obj = (v: any): any => (v && typeof v === 'object' ? v : null);
+const orderId = (v: unknown): string | null => (typeof v === 'string' && /^[0-9a-f-]{36}$/i.test(v) ? v : null);
+/** '' when the source names no coin: missing, empty or not text. */
+const symbolOf = (source: any): string => (typeof source?.tokenSymbol === 'string' ? source.tokenSymbol.trim() : '');
+const isPyusdCoin = (source: any): boolean => symbolOf(source).toUpperCase() === PYUSD || PINNED.has(String(source?.tokenAddress ?? '').toLowerCase());
+/** Only a stated symbol names another coin; a missing one says nothing. */
+const namesOtherCoin = (source: any): boolean => symbolOf(source) !== '' && !isPyusdCoin(source);
 
-/** A PYUSD order by any of its marks, the same rule as the router: the symbol, a pinned contract, or a `pyusd` block. */
-export const isPyusdOrder = (payment: any): boolean =>
-  hasSymbol(payment) || PINNED.has(String(payment?.source?.tokenAddress ?? '').toLowerCase()) || (payment?.pyusd !== undefined && payment?.pyusd !== null);
+/** The order rows in an answer: an Intents order itself, `rozoPayment` of invoice-status, `raw` of create-invoice. */
+const nested = (read: any): any[] => [obj(read?.rozoPayment), obj(read?.raw)].filter(Boolean);
+/** Every object of the answers that can carry a mark. */
+const carriers = (reads: any[]): any[] => reads.flatMap((r) => (obj(r) ? [r, ...nested(r)] : []));
+const given = (v: unknown): boolean => v !== undefined && v !== null;
 
 /**
- * The stage of a PYUSD order; null when it gives none that is known. Intents keeps the payment status unpaid until the
- * payment is collected, so the stage decides. Of two reads the one further along wins.
+ * The PYUSD mark in any of these answers (an order, invoice-status, create-invoice, a refusal): 'order' by the symbol, a
+ * pinned contract or a `pyusd` block; 'possible' when only the router's `pyusdPossible` says so; null for none.
  */
-export function pyusdStage(payment: any, router: any = null): PyusdStage | null {
+export function pyusdMark(...reads: any[]): 'order' | 'possible' | null {
+  const all = carriers(reads);
+  if (all.some((c) => given(c.pyusd) || isPyusdCoin(c.source) || isPyusdCoin(c.existingOrder?.source))) return 'order';
+  return all.some((c) => c.pyusdPossible === true) ? 'possible' : null;
+}
+
+/**
+ * The stage of a PYUSD order; null when no answer gives one, or one gives a stage that is not known. Intents keeps the
+ * payment status unpaid until the payment is collected, so the stage decides. Of several the one further along wins.
+ */
+export function pyusdStage(...reads: any[]): PyusdStage | null {
   let at = -1;
-  for (const p of [payment?.pyusd, router?.pyusd]) {
-    if (p === undefined || p === null) continue;
-    const i = p.exceptionKind ? STAGES.indexOf('needs_review') : STAGES.indexOf(p.stage);
+  for (const { pyusd: p } of carriers(reads)) {
+    if (!given(p)) continue;
+    if (!obj(p)) return null;
+    if (!p.exceptionKind && !given(p.stage)) continue;
+    const i = STAGES.indexOf(p.exceptionKind ? 'needs_review' : p.stage);
     if (i < 0) return null;
     at = Math.max(at, i);
   }
   return STAGES[at] ?? null;
 }
 
-/** Intents says that the order can be paid now, and the router, when it says anything, agrees. Missing is no. */
-export const pyusdPayable = (payment: any, router: any = null): boolean => payment?.pyusd?.payable === true && (router?.pyusd?.payable ?? true) === true;
-
 /** Money was seen, or a person has the order. */
-export const pyusdTouched = (stage: PyusdStage | null): boolean => stage !== null && stage !== 'awaiting_payment' && stage !== 'expired';
+const touched = (stage: PyusdStage | null): boolean => stage !== null && stage !== 'awaiting_payment' && stage !== 'expired';
 
-const CHECKING = `Checking the order: do not pay now, and do NOT pay again if you already did. Check payment_status with rozoPaymentId, or retry in a few seconds.`;
+const CHECKING = `We are checking the order: do not pay now, and do NOT pay again if you already did. Check payment_status with rozoPaymentId, or retry in a few seconds.`;
+const ALREADY = 'This link already has a funded or in-flight Rozo order. Do NOT pay again; check payment_status.';
+
+/** What create_deposit_order was asked for. `linkExpiryMs`: the end of the payment link; `floorMs`: least time left. */
+export interface PyusdAsk {
+  chainId: string;
+  token: string;
+  callerPays: string | null;
+  linkExpiryMs: number | null;
+  floorMs: number;
+}
+
+export interface PyusdDecision {
+  rozoPaymentId: string | null;
+  stage: PyusdStage | null;
+  /** Null when the payment itself bounced, was refunded or was seen elsewhere: `message` says what to do. */
+  state: State | null;
+  moneyDetected: boolean;
+  /** The order amount, normalized to 6 decimals; null when it cannot be read. */
+  amount: string | null;
+  /** Error code of a create that gets no deposit; null without an `ask` or with a `deposit`. */
+  code: string | null;
+  /** The one text about this order: guidance without an `ask`, the refusal with one, '' with a `deposit`. */
+  message: string;
+  /** The end of the time to pay, for a create. */
+  deadlineMs: number | null;
+  /** Payment details: only here, and only when every fact holds for the coin and chain of `ask`. */
+  deposit: { address: string; amount: string; amountBaseUnits: string; deadlineMs: number } | null;
+}
+
+/**
+ * The one decision about what may be shown for an order that is, or may be, a PYUSD one: details, or a neutral text, or
+ * the sentence of its stage. Null: not such an order, and the general rules apply.
+ *   payment  the Intents order, null when only the router was read
+ *   router   the router's answer about the same order (invoice-status or create-invoice), null when unread
+ *   ask      the coin and chain wanted now; null to report progress only
+ * Completed comes only from stage `completed`, expired only from stage `expired`: never from a settled invoice, a payment
+ * status or a clock. A mark on either answer is enough to be held to this; details need the Intents order to state every
+ * fact, and no answer may contradict it.
+ */
+export function pyusdDecision(payment: any, router: any, ask: PyusdAsk | null, now: number): PyusdDecision | null {
+  const reads = [payment, router];
+  const row = obj(payment) ?? nested(router)[0] ?? {};
+  const askedPyusd = ask?.token === PYUSD;
+  // Asked for PYUSD and the order names no coin at all: it may be one.
+  if (!pyusdMark(...reads) && !(askedPyusd && !namesOtherCoin(row.source))) return null;
+
+  const rows = [...(obj(payment) ? [payment] : []), ...nested(router)];
+  const stage = pyusdStage(...reads);
+  const settled = router?.coinbase?.settled === true;
+  const seen = rows.some(fundsSeen);
+  const bounced = rows.some((r) => isBounced(r.status));
+  const refunded = rows.some((r) => r.status === 'payment_refunded');
+  // The router holds the order for a person, or has recorded a payment of the invoice itself.
+  const problem = rows.some((r) => unsettledPayin(r) !== null) || ['manual_review', 'failed_provider'].includes(router?.routerState?.status);
+  const money = seen || (router?.payin?.confirmed === true && !settled) || bounced || refunded || problem || rows.some((r) => moneyDetected(r.source, r.status));
+  // `payable` is stated by the order, and no answer that speaks of it disagrees.
+  const payable = row.pyusd?.payable === true && carriers(reads).every((c) => !given(c.pyusd?.payable) || c.pyusd.payable === true);
+  const expiries = [row.expiresAt, ...rows.map((r) => r.expiresAt).filter(given)].map(parseTime);
+  const expiry = expiries.includes(null) ? null : Math.min(...(expiries as number[]));
+  const raw = toBaseUnits(text(row.source?.amount), PYUSD_DECIMALS);
+  const amount = raw === null ? null : decimal(raw);
+  const facts = { rozoPaymentId: orderId(row.id) ?? orderId(router?.rozo_payment_id), stage, moneyDetected: money || touched(stage), amount };
+
+  const elsewhere = seen ? FUNDS_SEEN_GUIDANCE : bounced ? BOUNCED_GUIDANCE : refunded ? REFUNDED_GUIDANCE : null;
+  const progress: { state: State | null; guidance: string } =
+    elsewhere && stage !== 'needs_review'
+      ? { state: null, guidance: elsewhere }
+      : pyusdState(stage, {
+          settled,
+          problem,
+          money,
+          pastExpiry: expiry === null || expiry <= now || rows.some((r) => r.status === 'payment_expired'),
+          nearlyOver: expiry !== null && expiry - now <= PYUSD_HIDE_BEFORE_EXPIRY_MS,
+          payable,
+        });
+  if (!ask) return { ...facts, state: progress.state, code: null, message: progress.guidance, deadlineMs: null, deposit: null };
+
+  const deadlineMs = expiry === null ? null : Math.min(expiry, ask.linkExpiryMs ?? expiry);
+  const no = (code: string, message: string): PyusdDecision => ({ ...facts, state: progress.state, code, message, deadlineMs, deposit: null });
+  if (seen) return no('ORDER_ALREADY_FUNDED', FUNDS_SEEN_GUIDANCE);
+  if (facts.moneyDetected) return no('ORDER_ALREADY_FUNDED', ALREADY);
+  if (settled || row.status !== 'payment_unpaid' || rows.some((r) => given(r.status) && r.status !== 'payment_unpaid')) return no('ORDER_NOT_PAYABLE', `The order is not open for a payment. ${CHECKING}`);
+  if (!askedPyusd || String(row.source?.chainId ?? '') !== ask.chainId) {
+    return no('REUSED_SOURCE_MISMATCH', `This payment link already has an order that is, or may be, a PYUSD order, and it is not for the coin and chain asked for now. ${CHECKING}`);
+  }
+  const why = detailsProblem(row, reads, stage, payable, raw, ask);
+  if (why) return no('DEPOSIT_INCOMPLETE', `${why} ${CHECKING}`);
+  if (deadlineMs === null || deadlineMs - now < Math.max(ask.floorMs, PYUSD_HIDE_BEFORE_EXPIRY_MS)) return no('NOT_ENOUGH_TIME', PYUSD_NEARLY_OVER);
+  return { ...facts, state: progress.state, code: null, message: '', deadlineMs, deposit: { address: row.source.receiverAddress, amount: amount!, amountBaseUnits: raw!, deadlineMs } };
+}
+
+const text = (v: unknown): string => (typeof v === 'string' ? v : '');
+/** Exact decimal text of base units, always 6 decimals. */
+const decimal = (raw: string): string => raw.padStart(PYUSD_DECIMALS + 1, '0').replace(/(\d{6})$/, '.$1');
 
 /**
  * Why the details of a PYUSD order must not be handed out, or null. Every fact must be stated by the order and fit:
- * coin, chain, pinned contract, address, amount, expected amount, stage and `payable`. A missing one is never assumed.
+ * coin, chain, pinned contract, address, amount, expected amount, stage and `payable`. A missing one is never assumed,
+ * and one that another answer states differently is not used.
  */
-export function pyusdOrderProblem(payment: any, chainId: string, callerPays: string | null): string | null {
-  const s = payment?.source ?? {};
-  const p = payment?.pyusd ?? {};
-  const text = (v: unknown) => (typeof v === 'string' ? v : '');
-  const no = (why: string) => `${why} ${CHECKING}`;
-  if (!hasSymbol(payment) || String(s.chainId ?? '') !== chainId) return no('The order is not a PYUSD order on this chain.');
-  if (pyusdStage(payment) !== 'awaiting_payment' || p.exceptionKind) return no('The order does not say that it is waiting for a PYUSD payment.');
-  if (!pyusdPayable(payment)) return no('The order does not say that it can be paid now.');
-  if (!text(s.tokenAddress)) return no('The order does not name its token contract.');
-  if (text(s.tokenAddress).toLowerCase() !== PYUSD_CONTRACTS[chainId]?.toLowerCase()) return no('The order names another token contract.');
-  if (!/^0x[0-9a-fA-F]{40}$/.test(text(s.receiverAddress)) || s.receiverMemo) return no('The order has no plain deposit address of its own.');
-  const raw = toBaseUnits(text(s.amount), PYUSD_DECIMALS);
-  const due = callerPays === null ? null : toBaseUnits(callerPays, PYUSD_DECIMALS);
-  if (raw === null || raw === '0' || due === null || p.expectedRaw === undefined || p.expectedRaw === null) return no('The order or the invoice does not state its amount.');
-  if (raw !== due || String(p.expectedRaw) !== raw) return no('The order amount does not match the invoice total.');
-  return null;
+function detailsProblem(row: any, reads: any[], stage: PyusdStage | null, payable: boolean, raw: string | null, ask: PyusdAsk): string | null {
+  const s = row.source ?? {};
+  const contract = PYUSD_CONTRACTS[ask.chainId]?.toLowerCase();
+  if (symbolOf(s).toUpperCase() !== PYUSD || !contract) return 'The order is not a PYUSD order on this chain.';
+  if (stage !== 'awaiting_payment' || row.pyusd?.stage !== 'awaiting_payment') return 'The order does not say that it is waiting for a PYUSD payment.';
+  if (!payable) return 'The order does not say that it can be paid now.';
+  if (!text(s.tokenAddress)) return 'The order does not name its token contract.';
+  if (text(s.tokenAddress).toLowerCase() !== contract) return 'The order names another token contract.';
+  if (!/^0x[0-9a-fA-F]{40}$/.test(text(s.receiverAddress)) || s.receiverMemo) return 'The order has no plain deposit address of its own.';
+  const due = ask.callerPays === null ? null : toBaseUnits(ask.callerPays, PYUSD_DECIMALS);
+  if (raw === null || raw === '0' || due === null || !given(row.pyusd.expectedRaw)) return 'The order or the invoice does not state its amount.';
+  if (raw !== due || String(row.pyusd.expectedRaw) !== raw) return 'The order amount does not match the invoice total.';
+  const fits = (v: unknown, want: string): boolean => !given(v) || String(v).toLowerCase() === want.toLowerCase();
+  const agrees = carriers(reads).every(({ source: c, pyusd }) =>
+    fits(c?.tokenSymbol, PYUSD) && fits(c?.chainId, ask.chainId) && fits(c?.tokenAddress, contract) && fits(c?.receiverAddress, s.receiverAddress) && !c?.receiverMemo &&
+    (!given(c?.amount) || toBaseUnits(String(c.amount), PYUSD_DECIMALS) === raw) && fits(pyusd?.expectedRaw, raw));
+  return agrees ? null : 'Two answers about this order differ.';
 }
 
 type State = 'invoice_settled_elsewhere' | 'awaiting_payment' | 'started_unconfirmed' | 'processing' | 'completed' | 'needs_review' | 'expired' | 'unknown';
@@ -192,7 +311,7 @@ const REVIEW = `A person needs to check this PYUSD payment. Do NOT pay again and
  * comes first, also when the invoice was settled another way: this payment still needs a person. Only stage completed is
  * "completed": a settled invoice with an order that saw no money is its own state, neither paid nor to be paid.
  */
-export function pyusdState(stage: PyusdStage | null, f: { settled: boolean; problem: boolean; money: boolean; pastExpiry: boolean; nearlyOver: boolean; payable: boolean }): { state: State; guidance: string } {
+function pyusdState(stage: PyusdStage | null, f: { settled: boolean; problem: boolean; money: boolean; pastExpiry: boolean; nearlyOver: boolean; payable: boolean }): { state: State; guidance: string } {
   if (f.problem || stage === 'needs_review' || (stage === 'expired' && f.money)) return { state: 'needs_review', guidance: REVIEW };
   if (f.settled && !f.money && (stage === 'awaiting_payment' || stage === 'expired')) {
     return { state: 'invoice_settled_elsewhere', guidance: `The invoice is already settled outside this order. Do NOT pay this order. If you already paid it, do NOT pay again; contact ${SUPPORT.email} with the order id (rozoPaymentId).` };
@@ -216,6 +335,6 @@ export function pyusdState(stage: PyusdStage | null, f: { settled: boolean; prob
         ? { state: 'awaiting_payment', guidance: 'The time to pay has passed. Do not send anything now. If you already paid, do NOT pay again; poll again in about 60 seconds.' }
         : { state: 'awaiting_payment', guidance: `Awaiting deposit. ${PYUSD_LATE} PYUSD takes longer to confirm than USDC. If you already sent it, do NOT pay again. Poll again in about 60 seconds.` };
     default:
-      return { state: 'unknown', guidance: `The progress of this PYUSD order could not be read. Do not pay it now, and do NOT pay again. Poll again in about 60 seconds, or contact ${SUPPORT.email} with the order id (rozoPaymentId).` };
+      return { state: 'unknown', guidance: `We are checking this PYUSD order: its progress could not be read. Do not pay it now, and do NOT pay again. Poll again in about 60 seconds, or contact ${SUPPORT.email} with the order id (rozoPaymentId).` };
   }
 }
