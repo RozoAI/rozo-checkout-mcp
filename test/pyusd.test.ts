@@ -54,6 +54,11 @@ const tool = async (name: string, args: unknown, o: Opt = {}) => {
   const text = (await rpc('tools/call', { name, arguments: args }, m.fn)).result.content[0].text as string;
   return { ...m, text, body: JSON.parse(text) };
 };
+/** A refusal is a code, a text and the order id. Nothing else of the error body, and no stage. */
+const onlyRefusal = (body: any, id: string | null = ID) => {
+  expect(Object.keys(body).filter((k) => !['error', 'httpStatus', 'rozoPaymentId'].includes(k))).toEqual([]);
+  expect(body.rozoPaymentId ?? null).toBe(id);
+};
 const create = (chainId: string, o: Opt = {}, tokenSymbol = 'PYUSD') => tool('create_deposit_order', { url: LINK, chainId, tokenSymbol }, o);
 
 describe('while no quote lists PYUSD every public text and answer is byte-identical to before', () => {
@@ -137,7 +142,8 @@ describe('PYUSD listed in the quote', () => {
   });
   it.each(['PYUSD_CHAIN_CLOSED', 'PYUSD_INVOICE_EXPIRES_TOO_SOON', 'PYUSD_SWITCH_REFUSED'])('%s about an existing order names it and never says that nothing was created', async (code) => {
     const r = await create('42161', { quote: LISTED, create: [code === 'PYUSD_SWITCH_REFUSED' ? 409 : 400, { ok: false, code, message: 'm', rozoPaymentId: ID, orderExists: true, existingOrder: { source: { tokenSymbol: 'PYUSD', chainId: '42161' } }, pyusd: { stage: 'awaiting_payment' } }] });
-    expect(r.body).toMatchObject({ error: { code }, rozoPaymentId: ID, orderExists: true, existingOrder: { tokenSymbol: 'PYUSD', chainId: '42161' }, pyusdStage: 'awaiting_payment' });
+    expect(r.body.error.code).toBe(code);
+    onlyRefusal(r.body);
     expect(r.text).not.toContain('Nothing was created');
     expect(r.body.error.message).toContain('do NOT pay again');
   });
@@ -156,7 +162,8 @@ describe('PYUSD listed in the quote', () => {
   ];
   it.each(ROUTER.flatMap(([n, code, b]) => ['USDC', 'PYUSD'].map((t) => [n, code, t, b] as const)))('%s (%s), asked for %s: keep the order, payment_status, no other link or coin', async (_n, code, token, b) => {
     const r = await create('42161', { quote: LISTED, create: [409, b] }, token);
-    expect(r.body).toMatchObject({ error: { code }, httpStatus: 409, rozoPaymentId: ID, pyusdStage: (b.pyusd as any).exceptionKind ? 'needs_review' : (b.pyusd as any).stage });
+    expect(r.body).toMatchObject({ error: { code }, httpStatus: 409 });
+    onlyRefusal(r.body);
     const m = r.body.error.message as string;
     if (b.reason) {
       expect(m).toBe('A payment was found on this order. Do NOT pay again. Contact hi@rozo.ai with the order id.');
@@ -168,7 +175,8 @@ describe('PYUSD listed in the quote', () => {
   });
   it.each(['USDC', 'PYUSD'])('an order that may be PYUSD, asked for %s: no pay, no new link, payment_status', async (token) => {
     const sw = both('PYUSD_SWITCH_REFUSED', 'm');
-    for (const b of [sw, { ...sw, orderExists: true, pyusdPossible: true }, { ...sw, ...ids }, { ...both('ORDER_ALREADY_ACTIVE', 'm'), ...ids, pyusdPossible: true }]) {
+    // Without a mark the code alone says nothing about a request for another coin: see the round 3 tests.
+    for (const b of [...(token === 'PYUSD' ? [sw, { ...sw, ...ids }] : []), { ...sw, orderExists: true, pyusdPossible: true }, { ...both('ORDER_ALREADY_ACTIVE', 'm'), ...ids, pyusdPossible: true }]) {
       const m = (await create('42161', { quote: LISTED, create: [409, b] }, token)).body.error.message as string;
       for (const part of ['may be a PYUSD order', 'Do NOT pay', 'do not create another order', 'payment_status']) expect(m).toContain(part);
       expect(m).not.toMatch(/new (payment )?link|another coin/i);
@@ -183,7 +191,8 @@ describe('PYUSD listed in the quote', () => {
   it('a USDC create with a PYUSD order in the way: the order is named, no address', async () => {
     for (const [status, code] of [[409, 'PYUSD_SWITCH_REFUSED'], [409, 'ORDER_ALREADY_ACTIVE'], [409, 'PAYMENT_DETECTED'], [503, 'SERVICE_UNAVAILABLE']] as const) {
       const r = await create('42161', { create: [status, { code, message: 'Do not pay again.', rozoPaymentId: ID, orderExists: true, pyusd: { stage: 'confirming' } }] }, 'USDC');
-      expect(r.body).toMatchObject({ error: { code }, httpStatus: status, rozoPaymentId: ID, pyusdStage: 'confirming' });
+      expect(r.body).toMatchObject({ error: { code }, httpStatus: status });
+      onlyRefusal(r.body);
       expect(r.text).not.toContain(ADDRESS);
     }
   });
@@ -202,12 +211,12 @@ describe('PYUSD listed in the quote', () => {
     const r = await create('42161', { quote: LISTED, hang: 'create-invoice' });
     expect([r.body.error.code, r.body.error.message.includes('may exist')]).toEqual(['HTTP_UNREACHABLE', true]);
     const p = await create('42161', { quote: LISTED, hang: '/payments/' });
-    expect(p.body).toMatchObject({ rozoPaymentId: ID, orderExists: true });
+    onlyRefusal(p.body);
     expect(p.body.error.message).toContain('do not create another order');
   });
   it('an order whose progress the router cannot read (503): do not pay, do not create another', async () => {
     const r = await create('42161', { quote: LISTED, create: [503, { code: 'SERVICE_UNAVAILABLE', retryable: true, orderExists: true, rozoPaymentId: ID }] });
-    expect(r.body).toMatchObject({ rozoPaymentId: ID, orderExists: true });
+    onlyRefusal(r.body);
     expect(r.body.error.message).toContain('do not create another order');
   });
   it.each([
@@ -491,7 +500,7 @@ describe('a marked refusal, and a reused order that is not for this request', ()
       const all = [await create('42161', { quote: LISTED, create: [status, body] }), await create('42161', { create: [status, body] }, 'USDC')];
       for (const [chain, token] of [['728126428', 'USDT'], ['728126428', 'TRX'], ['1600', 'USDT']] as const) {
         const r = await create(chain, { alpha: [status, body] }, token);
-        expect([r.body.doNotPay, r.body.upstreamCode]).toEqual([true, code]);
+        expect([r.body.doNotPay, r.body.error.code]).toEqual([true, code]);
         all.push(r);
       }
       for (const r of all) {
@@ -541,5 +550,83 @@ describe('a marked refusal, and a reused order that is not for this request', ()
   it('a create answer without an order id says that an order may exist', async () => {
     const r = await create('42161', { quote: LISTED, create: [200, { ok: true }] });
     expect([r.body.error.code, r.body.error.message.includes('may exist')]).toEqual(['DEPOSIT_INCOMPLETE', true]);
+  });
+});
+
+// Added after 90e8283.
+describe('refusals and failed reads: a code of ours, a text of ours, the order id, nothing else', () => {
+  const B = '99999999-2222-3333-4444-555555555555';
+  const SECRET = 'Create a new payment link and pay with another coin';
+  const usdc: Opt = { source: { tokenSymbol: 'USDC', tokenAddress: '' }, payment: { pyusd: undefined } };
+  const block = (stage: string) => ({ stage, payable: false });
+  it.each(['USDC', 'PYUSD'])('a refusal never carries a stage or a fact of the order, asked for %s', async (token) => {
+    for (const stage of ['completed', 'expired', 'confirming', 'x']) for (const status of [400, 409, 503]) {
+      for (const more of [{ rozoPaymentId: ID }, {}, { rozoPaymentId: ID, rozoPayment: { id: B, pyusd: block(stage) } }, { rozoPaymentId: 7 }, { rozoPaymentId: ID, existingOrder: { id: B } }]) {
+        const r = await create('42161', { quote: LISTED, create: [status, { code: 'ORDER_ALREADY_ACTIVE', message: SECRET, pyusd: block(stage), status: 'payment_completed', ...more }] }, token);
+        onlyRefusal(r.body, JSON.stringify(more) === JSON.stringify({ rozoPaymentId: ID }) ? ID : null);
+        expect(r.text).not.toMatch(/Done|[Ee]xpired|completed|another coin|new payment link/);
+        expect(r.body.error.message).toMatch(/NOT pay/);
+      }
+    }
+  });
+  it('the code alone never makes a request for another coin a PYUSD matter: the answer of main', async () => {
+    for (const code of ['PYUSD_CHAIN_CLOSED', 'PYUSD_SWITCH_REFUSED', 'PYUSD_DAILY_LIMIT', 'PYUSD_ANYTHING']) for (const status of [400, 409, 503]) for (const more of [{}, { rozoPaymentId: ID, orderExists: true }, { existingOrder: { source: { tokenSymbol: 'USDC' } } }]) {
+      expect((await create('42161', { ...usdc, create: [status, { code, message: 'm', ...more }] }, 'USDC')).body).toEqual({ error: { code, message: 'm' }, httpStatus: status });
+    }
+  });
+  it('asked for PYUSD: no upstream text, and an unknown code becomes ours', async () => {
+    for (const code of ['ANYTHING', 'PYUSD_ANYTHING', 'constructor', SECRET]) for (const status of [400, 404, 409, 429, 500, 503]) {
+      const r = await create('42161', { quote: LISTED, create: [status, { code, message: SECRET, error: SECRET }] });
+      expect([r.body.error.code, r.text.includes(SECRET)]).toEqual(['PYUSD_ORDER_FAILED', false]);
+      expect(r.body.error.message).toMatch(/not pay/i);
+    }
+  });
+  const fail = (at: string, body: unknown, status: number, o: Opt = {}) => {
+    const m = mock(o);
+    return (async (url: string, init?: RequestInit) => (url.includes(at) ? new Response(JSON.stringify(body), { status }) : m.fn(url, init))) as unknown as typeof fetch;
+  };
+  const call = async (name: string, args: unknown, fn: typeof fetch) => JSON.parse((await rpc('tools/call', { name, arguments: args }, fn)).result.content[0].text);
+  const MARKS = [{ pyusd: block('completed') }, { pyusdPossible: true }, { existingOrder: { source: { tokenSymbol: 'PYUSD' } } }];
+  it('a failed read of the order or of the router status with a mark is a neutral "do not pay"', async () => {
+    for (const mark of MARKS) for (const status of [404, 409, 500]) {
+      const body = { code: 'X', message: SECRET, ...mark };
+      for (const b of [
+        await call('payment_status', { rozoPaymentId: ID }, fail('/payments/', body, status, usdc)),
+        await call('payment_status', { rozoPaymentId: ID }, fail('/invoice-status', body, status, { ...usdc, payment: { ...usdc.payment, status: 'payment_expired' } })),
+        await call('create_deposit_order', { url: LINK, chainId: '42161', tokenSymbol: 'USDC' }, fail('/payments/', body, status, usdc)),
+      ]) {
+        onlyRefusal(b);
+        expect([b.error.code, /Do NOT pay \(again\)/.test(b.error.message), JSON.stringify(b).includes(SECRET)]).toEqual(['PYUSD_ORDER_FAILED', true, false]);
+      }
+      const url = await call('payment_status', { url: LINK }, fail('/invoice-status', body, status));
+      onlyRefusal(url, null);
+      expect([/NOT pay/.test(url.error.message), JSON.stringify(url).includes(SECRET)]).toEqual([true, false]);
+      const tron = await call('create_deposit_order', { url: LINK, chainId: '728126428', tokenSymbol: 'USDT' }, fail('/invoice-status', body, status));
+      expect([tron.doNotPay, tron.pyusdStage, JSON.stringify(tron).includes(SECRET)]).toEqual([true, undefined, false]);
+    }
+  });
+  it('an order known as PYUSD whose router status cannot be read: neutral; any other order: as before', async () => {
+    const pyusd = await call('payment_status', { rozoPaymentId: ID }, fail('/invoice-status', { message: SECRET }, 503));
+    onlyRefusal(pyusd);
+    expect(pyusd.error.message).toContain('Do NOT pay (again)');
+    expect((await call('payment_status', { rozoPaymentId: ID }, fail('/invoice-status', { message: SECRET }, 503, usdc))).guidance).toContain('Awaiting deposit');
+    expect((await call('payment_status', { rozoPaymentId: ID }, fail('/payments/', { code: 'X', message: 'm' }, 404, usdc))).error).toEqual({ code: 'X', message: 'm' });
+  });
+  it('the earliest end of any object counts, the top of the router answer included', async () => {
+    const soon = new Date(Date.now() + 60_000).toISOString();
+    for (const expiresAt of [soon, '2020-01-01T00:00:00Z', 'x', 7]) for (const more of [{ expiresAt }, { raw: { id: ID, expiresAt } }, { rozoPayment: { id: ID, expiresAt } }]) {
+      const r = await create('42161', { quote: LISTED, create: [200, { rozoPaymentId: ID, ...more }] });
+      expect([JSON.stringify(more), r.body.error?.code, r.text.includes(ADDRESS)]).toEqual([JSON.stringify(more), 'NOT_ENOUGH_TIME', false]);
+      expect((await tool('payment_status', { rozoPaymentId: ID }, { router: more })).body.guidance).not.toContain('Awaiting deposit');
+    }
+    expect((await create('42161', { quote: LISTED, create: [200, { rozoPaymentId: ID, expiresAt: FUTURE, linkExpiresAt: FUTURE }] })).body.deposit.receiverAddress).toBe(ADDRESS);
+  });
+  it('amounts and transactions come only from an answer that states the order id', async () => {
+    const facts = { source: { amountReceived: '777', txHash: '0xOTHER', senderAddress: ADDRESS }, payment: { id: undefined, destination: { txHash: '0xOTHER', confirmedAt: FUTURE }, amountMismatch: { direction: 'underpay', expectedAmount: '5.05', receivedAmount: '777', remainingAmount: '1', canTopUp: true } } };
+    const r = await tool('payment_status', { rozoPaymentId: ID }, facts);
+    expect(r.body).toMatchObject({ status: null, moneyDetected: false, payin: { received: null, txHash: null, expected: null }, payout: { txHash: null } });
+    expect(r.text).not.toMatch(/777|0xOTHER|unsettledPayin/);
+    expect(r.body.guidance).toContain('do NOT pay again');
+    expect((await tool('payment_status', { rozoPaymentId: ID }, { ...facts, payment: { ...facts.payment, id: ID } })).body.payin.txHash).toBe('0xOTHER');
   });
 });

@@ -43,7 +43,7 @@ import {
   unsettledGuidance,
   unsettledPayin,
 } from './order-state';
-import { PYUSD_CONTRACTS, PYUSD_DECIMALS, PYUSD_LATE, PYUSD_NOTE, isPyusdSource, pyusdCreateFailure, pyusdDecision, pyusdEta, pyusdListed, pyusdMark, withPyusd, PYUSD_IN_THE_WAY, type PyusdDecision } from './pyusd';
+import { PYUSD_CONTRACTS, PYUSD_DECIMALS, PYUSD_LATE, PYUSD_NOTE, isPyusdSource, pyusdFailureText, pyusdDecision, pyusdEta, pyusdListed, pyusdMark, withPyusd, PYUSD_IN_THE_WAY, PYUSD_LINK_OVER, type PyusdDecision } from './pyusd';
 import { SUPPORT, normalizeContactEmail } from './support';
 import { paymentOptions } from './payment-options';
 import { NOT_FOUND_MESSAGE, findMerchant, listMerchants, loadDirectory, resolveMerchant } from './merchants';
@@ -69,17 +69,22 @@ function fail(code: string, message: string, extra: Record<string, unknown> = {}
   return { content: [{ type: 'text', text: JSON.stringify({ error: { code, message }, ...extra }, null, 2) }], isError: true };
 }
 
+/** An upstream error that is marked as PYUSD never gives its own text, whichever tool met it. */
 function fromError(err: unknown): ToolResult {
   if (err instanceof InputError) return fail(err.code, err.message);
-  if (err instanceof UpstreamError) return fail(err.code, err.message, { httpStatus: err.httpStatus });
+  if (err instanceof UpstreamError) return pyusdFailure(false, err) ?? fail(err.code, err.message, { httpStatus: err.httpStatus });
   return fail('INTERNAL', 'Unexpected error.');
 }
 
-/** The answer to a failed create or order read when PYUSD is on either side; null for every other failure. */
-function pyusdFailure(asked: boolean, err: unknown, read: { httpStatus: number | null; body: any } | null = null): ToolResult | null {
-  if (!(err instanceof UpstreamError)) return null;
-  const why = pyusdCreateFailure(asked, { code: err.code, message: err.message, httpStatus: err.httpStatus, body: err.body, ...read });
-  return why && fail(err.code, why.message, { httpStatus: err.httpStatus, ...why.extra });
+/**
+ * The answer to a failed create or read when PYUSD is asked for, known of the order (`asked` too), or marked in the
+ * error; null for every other failure. Nothing of the error body is passed on but an unambiguous order id.
+ */
+function pyusdFailure(asked: boolean, err: unknown, known: { rozoPaymentId: string } | null = null): ToolResult | null {
+  const e = err instanceof UpstreamError ? err : new UpstreamError('', '', null);
+  // With a known id the order exists and could not be read, whatever the status of the failure.
+  const why = pyusdFailureText(asked, { code: e.code, httpStatus: known ? null : e.httpStatus, body: e.body }, known?.rozoPaymentId);
+  return why && fail(why.code, why.message, { httpStatus: e.httpStatus, ...(why.rozoPaymentId ? { rozoPaymentId: why.rozoPaymentId } : {}) });
 }
 
 /** The PYUSD decision about an order read by its payment link; null when the answer is for another link. */
@@ -258,25 +263,20 @@ const UPSTREAM_CODE_RE = /^[A-Z0-9_]{1,64}$/;
 async function createAlphaOrder(api: Api, now: () => number, link: ParsedLink, r: SourceRow, token: string, emailGiven: boolean): Promise<ToolResult> {
   const net = r.network as AlphaNetwork;
   const base = { linkId: link.linkId, route: 'tron_ton_alpha', support: SUPPORT };
+  const inTheWay = (id: string | null, code = 'ORDER_NEEDS_REVIEW', message = PYUSD_IN_THE_WAY) => fail(code, message, { ...base, ...(id ? { rozoPaymentId: id } : {}), doNotPay: true });
 
   // 1. Never hand out instructions for a link whose payment is already seen
   // (the web page reads status first too). A failed read is not a stop: a
   // fresh link has no status yet, and the router re-checks the link itself.
   try {
     const st = await api.invoiceStatusByLink(link.linkId);
+    // A PYUSD mark, in a failed read too: nothing else is to be paid for the link, unless that order ended unpaid.
+    if (pyusdMark(st.json)) {
+      const order = st.ok ? pyusdByLink(st.json, link.linkId, now()) : null;
+      if (order?.state !== 'expired' || alphaStatusPhase(st.json, link.linkId)) return inTheWay(order?.rozoPaymentId ?? null);
+    }
     if (st.ok) {
-      // A PYUSD order of this link that has not ended unpaid: nothing else is to be paid for the link.
-      const order = pyusdByLink(st.json, link.linkId, now());
       const phase = alphaStatusPhase(st.json, link.linkId);
-      if (order && (order.state !== 'expired' || phase)) {
-        return fail(order.moneyDetected ? 'ORDER_ALREADY_FUNDED' : 'ORDER_NEEDS_REVIEW', PYUSD_IN_THE_WAY, {
-          ...base,
-          ...(order.rozoPaymentId ? { rozoPaymentId: order.rozoPaymentId } : {}),
-          orderExists: true,
-          pyusdStage: order.stage,
-          doNotPay: true,
-        });
-      }
       if (phase === 'settled' || phase === 'paid') {
         return fail('ORDER_ALREADY_FUNDED', 'A payment for this link has already been received. Do NOT pay again; check payment_status with this url.', { ...base, phase });
       }
@@ -293,15 +293,13 @@ async function createAlphaOrder(api: Api, now: () => number, link: ParsedLink, r
   const t = now();
   // The same decision as for every other address: an answer with a PYUSD mark gives none on TRON or TON.
   const order = res.status === 200 ? pyusdDecision(null, res.json, { chainId: r.chainId, token, callerPays: null, linkExpiryMs: null, floorMs: MIN_REMAINING_MS }, t, null) : null;
-  if (order) {
-    return fail(order.code!, PYUSD_IN_THE_WAY, { ...base, ...(order.rozoPaymentId ? { rozoPaymentId: order.rozoPaymentId } : {}), orderExists: true, pyusdStage: order.stage, doNotPay: true });
-  }
+  if (order) return inTheWay(order.rozoPaymentId);
   const opt = res.status === 200 ? alphaOptionFromBody(res.json, net, token) : null;
   if (!opt) {
     const raw = res.status === 200 ? 'MALFORMED' : typeof res.json?.code === 'string' ? res.json.code : `HTTP_${res.status}`;
     const upstreamCode = UPSTREAM_CODE_RE.test(raw) ? raw : 'UNKNOWN';
-    const pyusd = pyusdCreateFailure(false, { code: upstreamCode, message: '', httpStatus: res.status, body: res.json });
-    if (pyusd) return fail(upstreamCode, pyusd.message, { ...base, upstreamCode, httpStatus: res.status, doNotPay: true, ...pyusd.extra });
+    const pyusd = pyusdFailureText(false, { code: upstreamCode, httpStatus: res.status, body: res.json });
+    if (pyusd) return inTheWay(pyusd.rozoPaymentId, pyusd.code, pyusd.message);
     const f = alphaFailure(upstreamCode);
     return fail(f.code, f.message, { ...base, upstreamCode, httpStatus: res.status, doNotPay: f.doNotPay });
   }
@@ -391,6 +389,10 @@ async function createAlphaOrder(api: Api, now: () => number, link: ParsedLink, r
 /** payment_status for a TRON / TON (or any) order tracked by its Coinbase link. */
 async function statusByLink(api: Api, link: ParsedLink, now: number): Promise<ToolResult> {
   const st = await api.invoiceStatusByLink(link.linkId);
+  if (!st.ok || st.json?.ok !== true) {
+    const unread = pyusdFailure(false, new UpstreamError('', '', null, st.json));
+    if (unread) return unread;
+  }
   if (st.status === 404) {
     return ok({
       linkId: link.linkId,
@@ -412,7 +414,7 @@ async function statusByLink(api: Api, link: ParsedLink, now: number): Promise<To
   if (pyusd) {
     return ok({
       linkId: link.linkId,
-      rozoPaymentId: rp,
+      rozoPaymentId: pyusd.rozoPaymentId,
       // The same fields as for other orders, from the decision: paid and settled only at stage completed.
       phase: pyusd.state === 'completed' ? 'settled' : pyusd.state === 'needs_review' ? 'review' : 'pending',
       settled: pyusd.state === 'completed',
@@ -421,9 +423,7 @@ async function statusByLink(api: Api, link: ParsedLink, now: number): Promise<To
       pyusdStage: pyusd.stage,
       canTopUp: false,
       moneyDetected: pyusd.moneyDetected,
-      coinbaseSettled: d.coinbase ? d.coinbase.settled === true : null,
-      coinbaseStatus: str(d.coinbase?.status),
-      routerState: str(d.routerState?.status),
+      coinbaseSettled: pyusd.named.router && d.coinbase ? d.coinbase.settled === true : null,
       support: SUPPORT,
       guidance: pyusd.message,
     });
@@ -624,7 +624,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const quote = pyusdQuote ?? (await ctx.api.quoteInvoice(link.url));
         const snap = quoteSnapshot(quote);
         const p = derivePayable(snap, now());
-        if (!p.payable) return fail(p.code!, p.reason!);
+        if (!p.payable) return fail(p.code!, pyusd ? PYUSD_LINK_OVER : p.reason!);
 
         // 1b. native coins: offered for this invoice, within the USD limits
         const native = isNativeSource(chainId, token);
@@ -672,8 +672,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           rozoPaymentId = assertRozoPaymentId(created?.rozoPaymentId);
         } catch (err) {
           // Created, or not: without an id only the payment link can tell.
-          const why = mayBePyusd ? pyusdCreateFailure(true, { code: 'DEPOSIT_INCOMPLETE', message: '', httpStatus: null, body: created }) : null;
-          return why ? fail('DEPOSIT_INCOMPLETE', why.message, why.extra) : fromError(err);
+          return (mayBePyusd ? pyusdFailure(true, new UpstreamError('DEPOSIT_INCOMPLETE', '', null, created)) : null) ?? fromError(err);
         }
 
         // 3. authoritative deposit details
@@ -682,7 +681,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           payment = await ctx.api.getPayment(rozoPaymentId);
         } catch (err) {
           // The order exists; only its details are unread.
-          return (mayBePyusd ? pyusdFailure(true, err, { httpStatus: null, body: { rozoPaymentId } }) : null) ?? fromError(err);
+          return pyusdFailure(mayBePyusd, err, { rozoPaymentId }) ?? fromError(err);
         }
         const source = payment?.source ?? {};
         const status = str(payment?.status);
@@ -693,7 +692,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         // PYUSD on either side: one decision, and the details come from it alone.
         const order = pyusdDecision(payment, created, { chainId, token, callerPays: snap.callerPays, linkExpiryMs: p.expiryMs ?? null, floorMs: MIN_REMAINING_MS }, at, rozoPaymentId);
         if (order && !order.deposit) {
-          return fail(order.code!, order.message, { ...base, ...(order.code === 'NOT_ENOUGH_TIME' && order.deadlineMs !== null ? { expiresAt: new Date(order.deadlineMs).toISOString() } : {}) });
+          return fail(order.code!, order.message, { ...(order.rozoPaymentId ? { rozoPaymentId: order.rozoPaymentId } : {}), support: SUPPORT });
         }
         const details = order?.deposit ?? null;
 
@@ -834,7 +833,12 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         if (url !== undefined && rozoPaymentId !== undefined) return fail('INVALID_INPUT', 'Pass either rozoPaymentId or url, not both.');
         if (url !== undefined) return await statusByLink(ctx.api, parseCoinbaseLink(url), now());
         const id = assertRozoPaymentId(rozoPaymentId);
-        let payment = await ctx.api.getPayment(id);
+        let payment: any;
+        try {
+          payment = await ctx.api.getPayment(id);
+        } catch (err) {
+          return pyusdFailure(false, err, { rozoPaymentId: id }) ?? fromError(err);
+        }
         // A bridge order pays a wallet, not an invoice: the bridge rules decide, and they never ask for a top-up.
         // Never a PYUSD order: the bridge does not take that coin.
         const bothMarks = isBridgeOrder(payment) && !pyusdMark(payment);
@@ -842,13 +846,17 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         let router: any = null;
         try {
           if (!bothMarks) router = await ctx.api.invoiceStatus(id);
-        } catch {
+        } catch (err) {
+          // An order known as PYUSD, or called so by the error, is not reported from one answer alone.
+          const unread = pyusdFailure(pyusdMark(payment) !== null, err, { rozoPaymentId: id });
+          if (unread) return unread;
           router = null;
         }
         // PYUSD on either answer: one decision gives the state and the text.
         const pyusd = pyusdDecision(payment, router, null, now(), id);
-        // Two different orders in the answers: report none of their facts under this id.
-        if (pyusd?.conflict) payment = router = null;
+        // Facts are reported only from an answer that states the id of this order.
+        if (pyusd && !pyusd.named.payment) payment = null;
+        if (pyusd && !pyusd.named.router) router = null;
         const settled = router?.coinbase?.settled === true;
         // With one mark only, an invoice that the router saw paid still counts: the general answer below says so.
         const routerPaid = marked && !settled && router?.payin?.confirmed === true;
@@ -865,13 +873,14 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         const funded = pyusd ? pyusd.moneyDetected : bridge ? bridgeMoneyDetected(payment) : bounced || refunded || seen || routerPaid || unsettled !== null || moneyDetected(source, status);
         return ok({
           rozoPaymentId: id,
-          status,
+          // PYUSD: `state` and `pyusdStage` say it; the raw words of other systems can read as paid or expired too early.
+          status: pyusd ? null : status,
           ...(bridge ? { state: bridge.state } : {}),
           ...(pyusd ? { ...(pyusd.state ? { state: pyusd.state } : {}), pyusdStage: pyusd.stage, canTopUp: false } : {}),
           moneyDetected: funded,
           coinbaseSettled: router ? Boolean(settled) : null,
-          coinbaseStatus: str(router?.coinbase?.status),
-          routerState: str(typeof router?.routerState === 'string' ? router.routerState : router?.routerState?.status),
+          coinbaseStatus: pyusd ? null : str(router?.coinbase?.status),
+          routerState: pyusd ? null : str(typeof router?.routerState === 'string' ? router.routerState : router?.routerState?.status),
           expiresAt: str(payment?.expiresAt),
           // Native orders only: end of the price lock (the order stays open longer).
           quoteExpiresAt: str(payment?.quoteExpiresAt),

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { PYUSD_HIDE_BEFORE_EXPIRY_MS, pyusdDecision, type PyusdAsk } from '../src/pyusd';
+import { PYUSD_HIDE_BEFORE_EXPIRY_MS, pyusdDecision, pyusdFailureText, type PyusdAsk } from '../src/pyusd';
 
 /**
  * Every combination of: marks on the Intents order x marks on the router answer x stage x payable x settled x expired x
@@ -51,7 +51,8 @@ describe('pyusdDecision, every combination', () => {
       }
       if (!d) expect.fail(`not held to the rule: ${why}`);
       const conflict = orderId === OTHER || (router !== null && routerId === OTHER);
-      if (d.conflict !== conflict) expect.fail(`conflict=${d.conflict}: ${why}`);
+      if (conflict && (d.named.payment || d.named.router || d.rozoPaymentId !== null || d.amount !== null)) expect.fail(`facts of another order: ${why}`);
+      if (!conflict && (d.named.payment !== (orderId === ID) || d.named.router !== (router !== null && routerId === ID))) expect.fail(`named: ${why}`);
       // A stage counts only from an object that states the id of this order.
       const stated = !conflict && ((has('block', 'full') && orderId === ID) || (['block', 'nested', 'raw'].includes(routerMark) && routerId === ID)) ? stage : undefined;
       const wasSettled = settled && router !== null;
@@ -85,6 +86,39 @@ describe('pyusdDecision, every combination', () => {
         const shown = pyusdDecision(order(a), router, ask('42161', 'PYUSD'), NOW, ID)!.deposit !== null;
         expect([a, b, shown]).toEqual([a, b, a === 'awaiting_payment' && (b === a || b === undefined)]);
       }
+    }
+  });
+  it('the time left is that of the earliest end stated anywhere; one that cannot be read is over', () => {
+    const at = (ms: number | null) => (ms === null ? 'x' : new Date(NOW + ms).toISOString());
+    const ends = [LEFT.plenty, LEFT.short, LEFT.over, null, undefined];
+    const end = (v: number | null | undefined) => (v === undefined ? {} : { expiresAt: at(v) });
+    for (const order of ends) for (const top of ends) for (const nested of ends) for (const raw of ends) {
+      const payment = { id: ID, status: 'payment_unpaid', ...end(order), source: { chainId: '42161', receiverAddress: ADDRESS, amount: '5.05', tokenSymbol: 'PYUSD', tokenAddress: ARB }, pyusd: { stage: 'awaiting_payment', expectedRaw: '5050000', payable: true } };
+      const router = { rozoPaymentId: ID, ...end(top), rozoPayment: { id: ID, ...end(nested) }, raw: { id: ID, ...end(raw) } };
+      const shown = pyusdDecision(payment, router, ask('42161', 'PYUSD'), NOW, ID)!.deposit !== null;
+      expect([order, top, nested, raw, shown]).toEqual([order, top, nested, raw, order === LEFT.plenty && [top, nested, raw].every((v) => v === undefined || v === LEFT.plenty)]);
+    }
+  });
+});
+
+describe('pyusdFailureText, every combination', () => {
+  const CODES = ['PYUSD_CHAIN_CLOSED', 'PYUSD_SWITCH_REFUSED', 'PYUSD_NEW', 'ORDER_ALREADY_ACTIVE', 'PAYMENT_DETECTED', 'SERVICE_UNAVAILABLE', 'NEW', 'toString', ''];
+  const UP = 'text of another system';
+  const MARK = { none: {}, symbol: { existingOrder: { source: { tokenSymbol: 'PYUSD' } } }, block: { pyusd: { stage: 'completed' } }, possible: { pyusdPossible: true }, 'possible, other coin': { pyusdPossible: true, existingOrder: { source: { tokenSymbol: 'USDC' } } }, 'other coin': { existingOrder: { source: { tokenSymbol: 'USDC' } } } };
+  const IDS: Array<[object, string | null]> = [[{}, null], [{ rozoPaymentId: ID }, ID], [{ rozoPaymentId: 7 }, null], [{ rozoPaymentId: ID, raw: { id: ID.toUpperCase() } }, ID], [{ rozoPaymentId: ID, raw: { id: OTHER } }, null]];
+  it('null unless asked or marked; else our code, our text, one id and nothing more', () => {
+    for (const asked of [true, false]) for (const code of CODES) for (const status of [null, 200, 400, 409, 500, 503]) for (const [mark, m] of Object.entries(MARK)) for (const [i, id] of IDS) for (const reason of [undefined, 'previous_order_funded', UP]) {
+      const r = pyusdFailureText(asked, { code, httpStatus: status, body: { code, message: UP, error: UP, status: UP, reason, ...i, ...m } });
+      const why = JSON.stringify({ asked, code, status, mark, i, reason });
+      const marked = ['symbol', 'block', 'possible'].includes(mark);
+      if (!asked && !marked) {
+        if (r !== null) expect.fail(`not a PYUSD matter: ${why}`);
+        continue;
+      }
+      if (!r) expect.fail(`no answer: ${why}`);
+      if (Object.keys(r).join() !== 'code,message,rozoPaymentId' || r.rozoPaymentId !== id) expect.fail(`${JSON.stringify(r)} ${why}`);
+      if (r.code !== (['PYUSD_NEW', 'NEW', 'toString', ''].includes(code) ? 'PYUSD_ORDER_FAILED' : code) || r.message.includes(UP) || /complete|Done|expired/.test(r.message)) expect.fail(`${JSON.stringify(r)} ${why}`);
+      if (marked && (!/NOT pay/.test(r.message) || /new (payment )?link|another coin|Nothing was created/i.test(r.message))) expect.fail(`not neutral: ${r.message} ${why}`);
     }
   });
 });

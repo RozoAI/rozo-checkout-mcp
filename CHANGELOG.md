@@ -11,8 +11,9 @@ text change the patch version. "Hidden" tools are not registered on the public s
 - PYUSD on Arbitrum and Ethereum, only for an invoice whose live quote lists it. Then `quote_invoice` adds it to
   `supportedSources` with its token contract, `create_deposit_order` makes an order of its own for it, and
   `payment_status` returns `state`, `pyusdStage` and `canTopUp: false` for such an order. Its `state` is `completed`
-  only when the order itself completed; an invoice settled another way reads `invoice_settled_elsewhere`. A failed create says whether an
-  order already exists (`orderExists`, `rozoPaymentId`), may exist, or was not created. Both tools say that a late payment is
+  only when the order itself completed; an invoice settled another way reads `invoice_settled_elsewhere`. A failed create or
+  read gives one of our own codes and texts and, when it is stated without a contradiction, `rozoPaymentId`; no stage and
+  no text of another system. Both tools say that a late payment is
   not applied automatically, and near `expiresAt` they say not to pay the order any more. A PYUSD mark on the order or on
   the router's answer is enough: then an address is given only for a payable order of the coin and chain asked for, and
   no text, the TRON / TON answers included, points to another coin or link. While no quote lists it, no tool,

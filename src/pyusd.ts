@@ -98,39 +98,43 @@ const UNREAD = `This payment link already has an order, but its progress could n
 const MAYBE =
   'No clear answer: a PYUSD order may exist for this payment link. Do not pay anything yet. Check the status before you retry: payment_status if you have a rozoPaymentId, otherwise quote_invoice to see that the invoice is still unpaid. Then retry with the same chain and token only, which returns the existing order instead of a second one.';
 
+const REFUSED =
+  'This PYUSD order could not be made. Do not pay anything for it now, and do NOT pay again if you already did. Check payment_status if you have a rozoPaymentId; otherwise call quote_invoice again, or retry in a minute.';
+/** PYUSD asked for and the payment link itself is over: used, settled or past its end. */
+export const PYUSD_LINK_OVER = 'This payment link cannot be paid now. If you already paid, do NOT pay again; check payment_status.';
+
+/** The only codes that leave the PYUSD path. An upstream code that is not here becomes PYUSD_ORDER_FAILED. */
+const CODES = new Set([
+  ...Object.keys(REFUSALS), 'ORDER_ALREADY_ACTIVE', 'PAYMENT_DETECTED', 'PAYMENT_EXPIRED', 'INTENTS_API_FAILED', 'SERVICE_UNAVAILABLE', 'RATE_LIMITED', 'LINK_EXPIRES_TOO_SOON',
+  'DEPOSIT_INCOMPLETE', 'HTTP_TIMEOUT', 'HTTP_UNREACHABLE', 'HTTP_BAD_JSON',
+]);
+
 /**
- * What to say when a create failed and PYUSD is on either side: asked for, or the coin (or possible coin) of the order
- * in the way. Every tool that makes an order for a payment link asks here first (create_deposit_order: create-invoice
- * and the TRON / TON route). Null for every other failure. A marked refusal never names another coin or link as the
- * way on. "Nothing was created" only when the router names no order; the order id is passed on.
+ * What to say when a create or a read failed and PYUSD is on either side: asked for, or marked in the error body. Null
+ * for every other failure, whatever its code is called. The answer is a code of the list above, a text written here and
+ * the order id when one is stated without a contradiction: no stage, no text and no other field of the error body. A
+ * marked refusal never names another coin or link as the way on. "Nothing was created" only when no order is named.
+ * `known`: the id of the order, when the caller has one.
  */
-export function pyusdCreateFailure(asked: boolean, err: { code: string; message: string; httpStatus: number | null; body: any }): { message: string; extra: Record<string, unknown> } | null {
+export function pyusdFailureText(asked: boolean, err: { code: string; httpStatus: number | null; body: any }, known: string | null = null): { code: string; message: string; rozoPaymentId: string | null } | null {
   const b = obj(err.body) ?? {};
-  const refusal = Object.hasOwn(REFUSALS, err.code);
   const mark = pyusdMark(b);
   const marked = mark === 'order';
-  const src = b.existingOrder?.source;
-  const other = !marked && namesOtherCoin(src);
+  const other = !marked && namesOtherCoin(b.existingOrder?.source);
   const maybe = mark === 'possible' && !other;
-  if (!asked && !refusal && !marked && !maybe) return null;
-  const id = orderId(b.rozoPaymentId);
-  const exists = id !== null || b.orderExists === true || marked || maybe;
-  const named = symbolOf(src);
-  const extra = {
-    ...(id ? { rozoPaymentId: id } : {}),
-    ...(exists ? { orderExists: true } : {}),
-    ...(named ? { existingOrder: { tokenSymbol: named.slice(0, 12), chainId: plain(src.chainId).slice(0, 12) } } : {}),
-    ...(b.pyusd ? { pyusdStage: stageOf([b]) } : {}),
-  };
-  const known = err.httpStatus !== null && err.httpStatus >= 400 && err.httpStatus < 500;
-  if (!known) return { message: exists ? UNREAD : MAYBE, extra };
+  if (!asked && !marked && !maybe) return null;
+  const refusal = Object.hasOwn(REFUSALS, err.code);
+  const stated = [known, ...carriers([b]).flatMap(statedIds), ...statedIds(obj(b.existingOrder) ?? {})].filter(given);
+  const id = soleId(stated);
+  const exists = stated.length > 0 || b.orderExists === true || marked || maybe;
+  const say = (message: string) => ({ code: CODES.has(err.code) ? err.code : 'PYUSD_ORDER_FAILED', message, rozoPaymentId: id });
+  if (err.httpStatus === null || err.httpStatus < 400 || err.httpStatus >= 500) return say(exists ? UNREAD : MAYBE);
   // Money found on an earlier order of the link: a person has to look at it, no wait for an expiry helps.
-  if ((marked || maybe) && text(b.reason).startsWith('previous_order_fund')) return { message: FUNDED, extra };
-  if (marked) return { message: existing(id, err.code === 'PAYMENT_DETECTED'), extra };
-  // A switch is only refused because of an order. The other codes mean one only when the answer says so, or when PYUSD
-  // was not asked for; else nothing was created.
-  if (maybe || (refusal && !other && (exists || !asked || err.code === 'PYUSD_SWITCH_REFUSED'))) return { message: possible(id), extra };
-  return { message: refusal ? REFUSALS[err.code]! : err.message, extra };
+  if ((marked || maybe) && text(b.reason).startsWith('previous_order_fund')) return say(FUNDED);
+  if (marked) return say(existing(id, err.code === 'PAYMENT_DETECTED'));
+  // A switch is only refused because of an order. The other codes mean one only when the answer says so.
+  if (!other && (exists || err.code === 'PYUSD_SWITCH_REFUSED')) return say(possible(id));
+  return say(refusal ? REFUSALS[err.code]! : REFUSED);
 }
 
 // ---------------------------------------------------------------- the order
@@ -169,7 +173,11 @@ export function pyusdMark(...reads: any[]): 'order' | 'possible' | null {
 
 /** Every order id that an object states about itself, as given. */
 const statedIds = (c: any): unknown[] => [c.id, c.rozoPaymentId, c.rozo_payment_id].filter((v) => given(v) && v !== '');
-const sameId = (v: unknown, id: string): boolean => text(v).trim().toLowerCase() === id;
+/** The one id that all of these state; null when they differ, one is no id, or there is none. */
+const soleId = (stated: unknown[]): string | null => {
+  const id = orderId(text(stated[0]).trim())?.toLowerCase() ?? null;
+  return stated.every((v) => text(v).trim().toLowerCase() === id) ? id : null;
+};
 
 /**
  * The stage of a PYUSD order; null when no answer gives one, or one gives a stage that is not known. Intents keeps the
@@ -205,8 +213,8 @@ export interface PyusdAsk {
 
 export interface PyusdDecision {
   rozoPaymentId: string | null;
-  /** The answers name different orders: nothing in them is to be reported about this one. */
-  conflict: boolean;
+  /** Which answers state the id of this order. Facts of the other ones are not to be reported; neither when the ids differ. */
+  named: { payment: boolean; router: boolean };
   stage: PyusdStage | null;
   /** Null when the payment itself bounced, was refunded or was seen elsewhere: `message` says what to do. */
   state: State | null;
@@ -246,31 +254,40 @@ export function pyusdDecision(payment: any, router: any, ask: PyusdAsk | null, n
   const rows = [...(obj(payment) ? [payment] : []), ...nested(router)];
   const all = carriers(reads);
   const ids = [wanted, ...all.flatMap(statedIds)].filter(given);
-  const id = orderId(text(ids[0]).trim())?.toLowerCase() ?? null;
-  if (ids.length && (id === null || ids.some((v) => !sameId(v, id)))) {
+  const id = soleId(ids);
+  if (ids.length && id === null) {
     return {
-      rozoPaymentId: orderId(wanted), conflict: true, stage: null, state: 'unknown', moneyDetected: false, amount: null, deadlineMs: null, deposit: null,
+      rozoPaymentId: null, named: { payment: false, router: false }, stage: null, state: 'unknown', moneyDetected: false, amount: null, deadlineMs: null, deposit: null,
       code: ask && 'DEPOSIT_INCOMPLETE', message: `The answers about this order do not name the same order. ${CHECKING}`,
     };
   }
   const own = all.filter((c) => statedIds(c).length > 0);
   const identified = own.includes(row);
   const stage = stageOf(own);
-  const settled = router?.coinbase?.settled === true;
-  const seen = rows.some(fundsSeen);
-  const bounced = rows.some((r) => isBounced(r.status));
-  const refunded = rows.some((r) => r.status === 'payment_refunded');
+  const named = { payment: own.includes(payment), router: carriers([router]).some((c) => own.includes(c)) };
+  const mine = rows.filter((r) => own.includes(r));
+  const moneyOn = (r: any): boolean => fundsSeen(r) || isBounced(r.status) || r.status === 'payment_refunded' || unsettledPayin(r) !== null || moneyDetected(r.source, r.status);
+  const routerSettled = router?.coinbase?.settled === true;
+  const routerReview = ['manual_review', 'failed_provider'].includes(router?.routerState?.status);
+  const routerPaid = router?.payin?.confirmed === true;
+  // An answer that does not name the order says nothing about it, but what it shows holds a payment back.
+  const held = rows.some((r) => !own.includes(r) && moneyOn(r)) || (!named.router && (routerSettled || routerReview || routerPaid));
+  const settled = named.router && routerSettled;
+  const seen = mine.some(fundsSeen);
+  const bounced = mine.some((r) => isBounced(r.status));
+  const refunded = mine.some((r) => r.status === 'payment_refunded');
   // The router holds the order for a person, or has recorded a payment of the invoice itself.
-  const problem = rows.some((r) => unsettledPayin(r) !== null) || ['manual_review', 'failed_provider'].includes(router?.routerState?.status);
-  const money = seen || (router?.payin?.confirmed === true && !settled) || bounced || refunded || problem || rows.some((r) => moneyDetected(r.source, r.status));
+  const problem = mine.some((r) => unsettledPayin(r) !== null) || (named.router && routerReview);
+  const money = problem || (named.router && routerPaid && !settled) || mine.some(moneyOn);
   // `payable` is stated by the order, and no answer that speaks of it disagrees.
-  const payable = identified && row.pyusd?.payable === true &&
+  const payable = identified && !held && row.pyusd?.payable === true &&
     all.every(({ pyusd: b }) => !given(b) || ((!given(b.payable) || b.payable === true) && (!given(b.stage) || b.stage === 'awaiting_payment')));
-  const expiries = [row.expiresAt, ...rows.map((r) => r.expiresAt).filter(given)].map(parseTime);
+  // The earliest end that any object states, the top of the router answer included. None, or one that cannot be read: over.
+  const expiries = [row.expiresAt, ...all.map((c) => c.expiresAt).filter(given)].map(parseTime);
   const expiry = expiries.includes(null) ? null : Math.min(...(expiries as number[]));
   const raw = identified ? toBaseUnits(text(row.source?.amount), PYUSD_DECIMALS) : null;
   const amount = raw === null ? null : decimal(raw);
-  const facts = { rozoPaymentId: id, conflict: false, stage, moneyDetected: money || touched(stage), amount };
+  const facts = { rozoPaymentId: id, named, stage, moneyDetected: money || touched(stage), amount };
 
   const elsewhere = seen ? FUNDS_SEEN_GUIDANCE : bounced ? BOUNCED_GUIDANCE : refunded ? REFUNDED_GUIDANCE : null;
   const progress: { state: State | null; guidance: string } =
