@@ -26,6 +26,7 @@ import {
   toBaseUnits,
   tokenDecimals,
 } from './coins';
+import { PYUSD_NOT_HERE, isPyusdSymbol, pyusdStatusText, withoutPyusd } from './pyusd';
 import { InputError, assertRozoPaymentId, parseCoinbaseLink, type ParsedLink } from './ids';
 import {
   BOUNCED_GUIDANCE,
@@ -386,6 +387,7 @@ async function statusByLink(api: Api, link: ParsedLink): Promise<ToolResult> {
     return fail('STATUS_MISMATCH', 'The status answer is for a different link. Do not pay again; retry in a minute.', { linkId: link.linkId });
   }
   const rp = typeof d.rozo_payment_id === 'string' && /^[0-9a-f-]{36}$/i.test(d.rozo_payment_id) ? d.rozo_payment_id.toLowerCase() : null;
+  if (isPyusdSymbol(d.rozoPayment?.source?.tokenSymbol)) return ok({ guidance: pyusdStatusText(rp) });
   return ok({
     linkId: link.linkId,
     rozoPaymentId: rp,
@@ -470,13 +472,13 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
           linkKind: link.kind,
           supportedSources: [...offered, ...alphaRows],
           tronTon,
-          nativeMinUsd: quote?.nativeMinUsd && typeof quote.nativeMinUsd === 'object' ? quote.nativeMinUsd : null,
+          nativeMinUsd: quote?.nativeMinUsd && typeof quote.nativeMinUsd === 'object' ? withoutPyusd(quote.nativeMinUsd) : null,
           // Live from MPP Router quote-invoice when it sends them, else the ORDER_CAP_USD fallback.
           nativeMaxUsd: liveNativeMaxUsd(quote, '8453', 'ETH') ?? NATIVE_MAX_USD,
           nativeMaxUsdPol: liveNativeMaxUsd(quote, '137', 'POL') ?? nativeMaxUsdFor('POL'),
-          nativeMaxUsdBySource: quote?.nativeMaxUsd && typeof quote.nativeMaxUsd === 'object' ? quote.nativeMaxUsd : null,
+          nativeMaxUsdBySource: quote?.nativeMaxUsd && typeof quote.nativeMaxUsd === 'object' ? withoutPyusd(quote.nativeMaxUsd) : null,
           // Per-coin facts from MPP Router (eta_seconds, refund_address_required, beta, address_single_use), as sent.
-          sourceMeta: quote?.sourceMeta && typeof quote.sourceMeta === 'object' ? quote.sourceMeta : null,
+          sourceMeta: quote?.sourceMeta && typeof quote.sourceMeta === 'object' ? withoutPyusd(quote.sourceMeta) : null,
           next: p.payable ? 'Call create_deposit_order with this url and the coin you hold.' : null,
         });
       } catch (err) {
@@ -529,6 +531,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     },
     async ({ url, chainId, tokenSymbol, email: rawEmail, refundAddress: rawRefund }) => {
       try {
+        if (isPyusdSymbol(tokenSymbol.trim())) return fail('UNSUPPORTED_SOURCE', PYUSD_NOT_HERE);
         const email = normalizeContactEmail(rawEmail);
         if (email === undefined) {
           return fail('INVALID_EMAIL', 'email must be a valid email address (name@example.com). It is optional: omit it to continue without one.');
@@ -755,6 +758,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
         } catch {
           router = null;
         }
+        if ([payment, router?.rozoPayment].some((o) => isPyusdSymbol(o?.source?.tokenSymbol))) return ok({ guidance: pyusdStatusText(id) });
         const settled = router?.coinbase?.settled === true;
         // With one mark only, an invoice that the router saw paid still counts: the general answer below says so.
         const routerPaid = marked && !settled && router?.payin?.confirmed === true;

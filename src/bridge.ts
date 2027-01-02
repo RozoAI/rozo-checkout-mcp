@@ -38,7 +38,7 @@ import { SUPPORT } from './support';
 export { BRIDGE_APP_ID, bridgeState };
 
 export const HORIZON_BASE = 'https://horizon.stellar.org';
-const PAY_PAGE = 'https://invoice.rozo.ai/checkout?id=';
+export const PAY_PAGE = 'https://invoice.rozo.ai/checkout?id=';
 
 interface Chain {
   id: string;
